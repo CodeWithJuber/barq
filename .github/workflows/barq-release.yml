@@ -27,6 +27,8 @@ jobs:
             -p barq_codegraph \
             -p barq_sandbox \
             -p barq_ui
+      - name: Check license compliance
+        run: ./script/check-licenses
 
   build-release:
     name: Build (${{ matrix.target }})

@@ -18,6 +18,7 @@ pub const GEMINI_ID: &str = "gemini";
 pub const CLAUDE_AGENT_ID: &str = "claude-acp";
 pub const CODEX_ID: &str = "codex-acp";
 pub const CURSOR_ID: &str = "cursor";
+pub const BARQ_DAEMON_ID: &str = "barq-daemon";
 
 /// A generic agent server implementation for custom user-defined agents
 pub struct CustomAgentServer {
@@ -230,6 +231,9 @@ impl AgentServer for CustomAgentServer {
         let mut extra_env = load_proxy_env(cx);
         if delegate.store.read(cx).no_browser() {
             extra_env.insert("NO_BROWSER".to_owned(), "1".to_owned());
+        }
+        if agent_id.as_ref() == BARQ_DAEMON_ID {
+            extra_env.insert("BARQ_SURFACE".to_owned(), "barq".to_owned());
         }
         if is_registry_agent {
             match agent_id.as_ref() {

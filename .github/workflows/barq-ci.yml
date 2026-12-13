@@ -61,3 +61,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Check license compliance
         run: ./script/check-licenses
+
+  zed-hooks-check:
+    name: Zed Hooks & Integration Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libssl-dev libasound2-dev libwayland-dev libxkbcommon-dev
+      - name: Run Zed integration hook checks
+        run: |
+          cargo test -p multi_buffer governance
+          cargo check -p agent_servers
+          cargo check -p cli --bin barq

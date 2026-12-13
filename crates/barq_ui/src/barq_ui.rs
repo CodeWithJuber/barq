@@ -1,3 +1,5 @@
+use gpui::BorrowAppContext as _;
+
 pub mod cockpit;
 pub mod sdd;
 
@@ -24,8 +26,61 @@ gpui::actions!(
     ]
 );
 
-/// Initializes Barq UI subsystems and registers keybindings/panels with GPUI `App`.
-pub fn init(_cx: &mut gpui::App) {}
+/// Global UI state for Barq's Cockpit (`forge dash`) and Spec-Driven Development panes.
+#[derive(Debug, Clone, Default)]
+pub struct BarqUiGlobalState {
+    pub cockpit_visible: bool,
+    pub sdd_visible: bool,
+    pub cockpit: CockpitState,
+    pub active_sdd: Option<SddSpecDocument>,
+}
+
+impl gpui::Global for BarqUiGlobalState {}
+
+impl BarqUiGlobalState {
+    pub fn toggle_cockpit(&mut self) {
+        self.cockpit_visible = !self.cockpit_visible;
+    }
+
+    pub fn toggle_sdd(&mut self) {
+        self.sdd_visible = !self.sdd_visible;
+    }
+
+    pub fn pause_agent(&mut self) {
+        self.cockpit.control.pause();
+    }
+
+    pub fn stop_agent(&mut self) {
+        self.cockpit.control.stop_by_user();
+    }
+}
+
+fn update_global_state(cx: &mut gpui::App, update: impl FnOnce(&mut BarqUiGlobalState)) {
+    if !cx.has_global::<BarqUiGlobalState>() {
+        cx.set_global(BarqUiGlobalState::default());
+    }
+    cx.update_global::<BarqUiGlobalState, _>(|state, _cx| update(state));
+}
+
+/// Initializes Barq UI subsystems and registers global state and action handlers with GPUI `App`.
+pub fn init(cx: &mut gpui::App) {
+    if !cx.has_global::<BarqUiGlobalState>() {
+        cx.set_global(BarqUiGlobalState::default());
+    }
+
+    cx.on_action(|_: &ToggleBarqCockpit, cx| {
+        update_global_state(cx, BarqUiGlobalState::toggle_cockpit);
+    });
+    cx.on_action(|_: &ToggleSddPane, cx| {
+        update_global_state(cx, BarqUiGlobalState::toggle_sdd);
+    });
+    cx.on_action(|_: &PauseActiveAgent, cx| {
+        update_global_state(cx, BarqUiGlobalState::pause_agent);
+    });
+    cx.on_action(|_: &StopActiveAgent, cx| {
+        update_global_state(cx, BarqUiGlobalState::stop_agent);
+    });
+}
 
 #[cfg(test)]
 mod tests {
@@ -192,5 +247,44 @@ mod tests {
         assert!(req_md.contains("## Non-Goals"));
         assert!(tasks_md.contains("## Wave 1"));
         assert!(tasks_md.contains("## Wave 2"));
+    }
+
+    #[test]
+    fn barq_ui_global_state_transitions_and_external_control_enforcement() {
+        let mut state = BarqUiGlobalState::default();
+        assert!(!state.cockpit_visible);
+        assert!(!state.sdd_visible);
+        assert!(state.active_sdd.is_none());
+        assert!(state.cockpit.control.can_dispatch_turn());
+
+        state.toggle_cockpit();
+        assert!(state.cockpit_visible);
+        state.toggle_cockpit();
+        assert!(!state.cockpit_visible);
+
+        state.toggle_sdd();
+        assert!(state.sdd_visible);
+        state.toggle_sdd();
+        assert!(!state.sdd_visible);
+
+        state.pause_agent();
+        assert_eq!(state.cockpit.control.state, AgentRunState::Paused);
+        assert!(!state.cockpit.control.can_dispatch_turn());
+
+        state.cockpit.control.resume().expect("resume from pause");
+        assert_eq!(state.cockpit.control.state, AgentRunState::Running);
+        assert!(state.cockpit.control.can_dispatch_turn());
+
+        state.stop_agent();
+        assert_eq!(state.cockpit.control.state, AgentRunState::StoppedByUser);
+        assert!(!state.cockpit.control.can_dispatch_turn());
+        assert!(state.cockpit.control.resume().is_err());
+
+        // Pausing after a user stop must not override StoppedByUser.
+        state.pause_agent();
+        assert_eq!(state.cockpit.control.state, AgentRunState::StoppedByUser);
+
+        // Verify init matches the GPUI app initialization signature.
+        let _init_fn: fn(&mut gpui::App) = init;
     }
 }

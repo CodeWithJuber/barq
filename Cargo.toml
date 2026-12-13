@@ -300,6 +300,7 @@ barq_harness = { path = "crates/barq_harness" }
 barq_memory = { path = "crates/barq_memory" }
 barq_router = { path = "crates/barq_router" }
 barq_sandbox = { path = "crates/barq_sandbox" }
+barq_ui = { path = "crates/barq_ui" }
 barq_worktree = { path = "crates/barq_worktree" }
 bedrock = { path = "crates/bedrock" }
 breadcrumbs = { path = "crates/breadcrumbs" }

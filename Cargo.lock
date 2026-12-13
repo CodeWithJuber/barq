@@ -2159,6 +2159,7 @@ dependencies = [
  "sqlez",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tree-sitter",
  "tree-sitter-go",
  "tree-sitter-python",
@@ -2207,6 +2208,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -23287,6 +23289,7 @@ dependencies = [
  "audio",
  "auto_update",
  "auto_update_ui",
+ "barq_ui",
  "breadcrumbs",
  "call",
  "call_hierarchy",
