@@ -6,6 +6,10 @@ on:
   push:
     branches: [barq-main]
 
+concurrency:
+  group: barq-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -29,6 +33,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bubblewrap cmake pkg-config libssl-dev libasound2-dev libwayland-dev libxkbcommon-dev
       - name: Run Barq unit & integration tests
+        shell: bash
         run: |
           cargo test \
             -p barq_memory \
@@ -40,6 +45,7 @@ jobs:
             -p barq_sandbox \
             -p barq_ui
       - name: Run Barq strict Clippy gate
+        shell: bash
         run: |
           cargo clippy \
             -p barq_memory \
@@ -52,6 +58,7 @@ jobs:
             -p barq_ui \
             --all-targets -- -D warnings
       - name: Run Sandbox Red-Team Suite
+        shell: bash
         run: cargo test -p barq_sandbox redteam -- --nocapture
 
   license-audit:
