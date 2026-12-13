@@ -31,6 +31,9 @@ pub enum RouterError {
     #[error("local inference failed: {0}")]
     LocalInferenceFailed(String),
 
+    #[error("http provider error ({status}): {body}")]
+    HttpStatus { status: u16, body: String },
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 

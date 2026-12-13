@@ -7,8 +7,8 @@ pub use diagnostics::{
     BreakerDecision, DiagnosticSeverity, DoomLoopBreaker, LspDiagnostic, format_edit_diagnostics,
 };
 pub use edit_router::{
-    EditIntent, EditRoute, HashlineOp, apply_hashline_edits, line_hash, render_hashlines,
-    select_edit_route,
+    EditIntent, EditRoute, HashlineOp, LspPosition, LspRange, LspTextEdit, apply_hashline_edits,
+    apply_lsp_text_edits, line_hash, render_hashlines, select_edit_route,
 };
 pub use error::HarnessError;
 pub use loop_engine::{EditStepReport, HarnessPhase, HarnessStateMachine, VerifyOutcome};
@@ -138,5 +138,175 @@ mod tests {
         machine
             .advance(HarnessPhase::Ship)
             .expect("ship allowed on pass");
+    }
+
+    #[test]
+    fn lsp_text_edits_apply_across_lines_with_utf16_and_preserve_trailing_newline() {
+        let source = "pub fn old_name() -> i32 { 1 }\n// 🦀 emoji\npub fn caller() -> i32 { old_name() + old_name() }\n";
+        let edits = vec![
+            LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 2,
+                        character: 38,
+                    },
+                    end: LspPosition {
+                        line: 2,
+                        character: 46,
+                    },
+                },
+                new_text: "renamed_fn".to_string(),
+            },
+            LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 7,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 15,
+                    },
+                },
+                new_text: "renamed_fn".to_string(),
+            },
+            LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 2,
+                        character: 25,
+                    },
+                    end: LspPosition {
+                        line: 2,
+                        character: 33,
+                    },
+                },
+                new_text: "renamed_fn".to_string(),
+            },
+            // UTF-16 column check after 🦀 (which takes 2 UTF-16 code units: "// " = 3, "🦀" = 2, " " = 1 => col 6)
+            LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 1,
+                        character: 6,
+                    },
+                    end: LspPosition {
+                        line: 1,
+                        character: 11,
+                    },
+                },
+                new_text: "crab".to_string(),
+            },
+        ];
+
+        let updated = apply_lsp_text_edits(source, &edits).expect("lsp edits succeed");
+        assert_eq!(
+            updated,
+            "pub fn renamed_fn() -> i32 { 1 }\n// 🦀 crab\npub fn caller() -> i32 { renamed_fn() + renamed_fn() }\n"
+        );
+    }
+
+    #[test]
+    fn lsp_text_edits_reject_inverted_out_of_bounds_and_overlapping_ranges() {
+        let source = "fn alpha() {}\nfn beta() {}\n";
+
+        let inverted = apply_lsp_text_edits(
+            source,
+            &[LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 8,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 3,
+                    },
+                },
+                new_text: "x".to_string(),
+            }],
+        );
+        assert!(matches!(
+            inverted,
+            Err(HarnessError::InvalidLspEditRange { .. })
+        ));
+
+        let out_of_bounds_line = apply_lsp_text_edits(
+            source,
+            &[LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 5,
+                        character: 0,
+                    },
+                    end: LspPosition {
+                        line: 5,
+                        character: 1,
+                    },
+                },
+                new_text: "x".to_string(),
+            }],
+        );
+        assert!(matches!(
+            out_of_bounds_line,
+            Err(HarnessError::LspPositionOutOfBounds { .. })
+        ));
+
+        let out_of_bounds_col = apply_lsp_text_edits(
+            source,
+            &[LspTextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 99,
+                    },
+                },
+                new_text: "x".to_string(),
+            }],
+        );
+        assert!(matches!(
+            out_of_bounds_col,
+            Err(HarnessError::LspPositionOutOfBounds { .. })
+        ));
+
+        let overlapping = apply_lsp_text_edits(
+            source,
+            &[
+                LspTextEdit {
+                    range: LspRange {
+                        start: LspPosition {
+                            line: 0,
+                            character: 3,
+                        },
+                        end: LspPosition {
+                            line: 0,
+                            character: 8,
+                        },
+                    },
+                    new_text: "one".to_string(),
+                },
+                LspTextEdit {
+                    range: LspRange {
+                        start: LspPosition {
+                            line: 0,
+                            character: 6,
+                        },
+                        end: LspPosition {
+                            line: 0,
+                            character: 10,
+                        },
+                    },
+                    new_text: "two".to_string(),
+                },
+            ],
+        );
+        assert!(matches!(
+            overlapping,
+            Err(HarnessError::OverlappingLspEdits { .. })
+        ));
     }
 }

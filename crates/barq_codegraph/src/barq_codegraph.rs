@@ -1,11 +1,17 @@
 pub mod error;
 pub mod graph;
+pub mod lsp_client;
 pub mod merkle;
 pub mod parser;
 pub mod search;
 
 pub use error::CodeGraphError;
 pub use graph::{CodeGraph, EditPreview, ImpactReport, IndexStats, SymbolRecord};
+pub use lsp_client::{
+    LspLocation, LspPosition, LspPublishedDiagnostic, LspRange, LspStdioClient,
+    LspTextDocumentEdit, LspTextEdit, LspVersionedTextDocumentIdentifier, LspWorkspaceEdit,
+    PublishedDiagnostics,
+};
 pub use merkle::{MerkleDiff, MerkleSnapshot, diff_merkle, scan_workspace_merkle};
 pub use parser::{ParsedFile, SupportedLanguage, SymbolChunk, parse_source_file};
 pub use search::{CompressionLevel, HybridHit};

@@ -2,6 +2,7 @@ pub mod airgap;
 pub mod budget;
 pub mod error;
 pub mod eval;
+pub mod http_provider;
 pub mod keychain;
 pub mod local;
 pub mod prompt;
@@ -19,7 +20,13 @@ pub use eval::{
     CalibrationOutcome, CalibrationScorecard, CalibrationStatus, EvalSummary, EvalTaskRun,
     HIKMAH_CALIBRATION_MIN_OUTCOMES, evaluate_suite, score_calibration,
 };
-pub use keychain::{CredentialBackend, LocalVaultFallback, VerifiedCredentialStore};
+pub use http_provider::{
+    ChatCompletionResponse, HttpLocalModelProvider, InlineCompletionResponse,
+    OpenAiCompatHttpClient,
+};
+pub use keychain::{
+    AsyncOsKeychain, CredentialBackend, LocalVaultFallback, VerifiedCredentialStore,
+};
 pub use local::{LocalBackend, LocalInferenceScheduler, ZetaPredictionConfig};
 pub use prompt::{
     AssembledPrompt, CacheAuditReport, CacheAuditor, HistoryTurn, PromptAssembler, ToolIndexEntry,

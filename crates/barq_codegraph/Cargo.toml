@@ -19,6 +19,7 @@ serde_json.workspace = true
 sha2.workspace = true
 sqlez.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tree-sitter.workspace = true
 tree-sitter-go.workspace = true
 tree-sitter-python.workspace = true

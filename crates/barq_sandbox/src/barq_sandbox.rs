@@ -1,8 +1,10 @@
+pub mod egress_proxy;
 pub mod error;
 pub mod path_guard;
 pub mod policy;
 pub mod runner;
 
+pub use egress_proxy::{EgressProxyServer, SecretBroker};
 pub use error::SandboxError;
 pub use path_guard::HostFilesystemLocation;
 pub use policy::{SandboxPolicy, is_secret_env_name};

@@ -28,6 +28,9 @@ pub enum SandboxError {
     #[error("sandboxed command timed out after {timeout_ms}ms")]
     CommandTimeout { timeout_ms: u64 },
 
+    #[error("egress proxy error: {0}")]
+    ProxyError(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

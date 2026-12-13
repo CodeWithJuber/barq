@@ -4,6 +4,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 
 /// Abstraction over OS Keychain / Secret Service / encrypted vault storage.
 pub trait CredentialBackend {
@@ -214,5 +217,417 @@ impl CredentialBackend for LocalVaultFallback {
         let mut vault = self.load_file()?;
         vault.entries.remove(&Self::entry_key(service, account));
         self.save_file(&vault)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OsKeychainFlavor {
+    MacosSecurity,
+    LinuxSecretTool,
+}
+
+/// Fail-loud async OS keychain wrapper (`security` on macOS, `secret-tool` on Linux)
+/// enforcing mandatory read-back verification after every write (Zed #64756).
+#[derive(Debug, Clone)]
+pub struct AsyncOsKeychain {
+    binary: PathBuf,
+    flavor: OsKeychainFlavor,
+}
+
+impl Default for AsyncOsKeychain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncOsKeychain {
+    pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                binary: PathBuf::from("/usr/bin/security"),
+                flavor: OsKeychainFlavor::MacosSecurity,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                binary: PathBuf::from("secret-tool"),
+                flavor: OsKeychainFlavor::LinuxSecretTool,
+            }
+        }
+    }
+
+    pub fn with_binary(binary: impl Into<PathBuf>) -> Self {
+        #[cfg(target_os = "macos")]
+        let flavor = OsKeychainFlavor::MacosSecurity;
+        #[cfg(not(target_os = "macos"))]
+        let flavor = OsKeychainFlavor::LinuxSecretTool;
+        Self {
+            binary: binary.into(),
+            flavor,
+        }
+    }
+
+    pub fn with_macos_security_binary(binary: impl Into<PathBuf>) -> Self {
+        Self {
+            binary: binary.into(),
+            flavor: OsKeychainFlavor::MacosSecurity,
+        }
+    }
+
+    pub fn with_linux_secret_tool_binary(binary: impl Into<PathBuf>) -> Self {
+        Self {
+            binary: binary.into(),
+            flavor: OsKeychainFlavor::LinuxSecretTool,
+        }
+    }
+
+    pub async fn store_and_verify(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), RouterError> {
+        if secret.is_empty() {
+            return Err(RouterError::KeychainVerificationFailed {
+                service: service.to_string(),
+                account: account.to_string(),
+                detail: "refusing to store empty credential".to_string(),
+            });
+        }
+
+        self.write_raw(service, account, secret).await?;
+        let read_back = self.read(service, account).await?;
+        match read_back {
+            Some(ref stored) if stored == secret => Ok(()),
+            Some(_) => Err(RouterError::KeychainVerificationFailed {
+                service: service.to_string(),
+                account: account.to_string(),
+                detail: "read-back value mismatched written secret".to_string(),
+            }),
+            None => Err(RouterError::KeychainVerificationFailed {
+                service: service.to_string(),
+                account: account.to_string(),
+                detail: "write reported success but read-back returned empty output".to_string(),
+            }),
+        }
+    }
+
+    async fn write_raw(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), RouterError> {
+        let mut command = Command::new(&self.binary);
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        match self.flavor {
+            OsKeychainFlavor::MacosSecurity => {
+                command.args([
+                    "add-generic-password",
+                    "-U",
+                    "-a",
+                    account,
+                    "-s",
+                    service,
+                    "-w",
+                    secret,
+                ]);
+                let output = command.output().await.map_err(|err| {
+                    RouterError::KeychainVerificationFailed {
+                        service: service.to_string(),
+                        account: account.to_string(),
+                        detail: format!(
+                            "failed to execute keychain CLI '{}': {err}",
+                            self.binary.display()
+                        ),
+                    }
+                })?;
+                if !output.status.success() {
+                    return Err(RouterError::KeychainVerificationFailed {
+                        service: service.to_string(),
+                        account: account.to_string(),
+                        detail: format!(
+                            "keychain write exited with {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ),
+                    });
+                }
+            }
+            OsKeychainFlavor::LinuxSecretTool => {
+                let label = format!("{service}/{account}");
+                command
+                    .args([
+                        "store", "--label", &label, "service", service, "account", account,
+                    ])
+                    .stdin(Stdio::piped());
+                let mut child =
+                    command
+                        .spawn()
+                        .map_err(|err| RouterError::KeychainVerificationFailed {
+                            service: service.to_string(),
+                            account: account.to_string(),
+                            detail: format!(
+                                "failed to spawn keychain CLI '{}': {err}",
+                                self.binary.display()
+                            ),
+                        })?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(secret.as_bytes()).await.map_err(|err| {
+                        RouterError::KeychainVerificationFailed {
+                            service: service.to_string(),
+                            account: account.to_string(),
+                            detail: format!("failed writing secret to keychain stdin: {err}"),
+                        }
+                    })?;
+                    stdin.shutdown().await.map_err(|err| {
+                        RouterError::KeychainVerificationFailed {
+                            service: service.to_string(),
+                            account: account.to_string(),
+                            detail: format!("failed closing keychain stdin: {err}"),
+                        }
+                    })?;
+                }
+                let output = child.wait_with_output().await.map_err(|err| {
+                    RouterError::KeychainVerificationFailed {
+                        service: service.to_string(),
+                        account: account.to_string(),
+                        detail: format!("failed waiting on keychain CLI: {err}"),
+                    }
+                })?;
+                if !output.status.success() {
+                    return Err(RouterError::KeychainVerificationFailed {
+                        service: service.to_string(),
+                        account: account.to_string(),
+                        detail: format!(
+                            "keychain write exited with {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn read(&self, service: &str, account: &str) -> Result<Option<String>, RouterError> {
+        let mut command = Command::new(&self.binary);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        match self.flavor {
+            OsKeychainFlavor::MacosSecurity => {
+                command.args(["find-generic-password", "-a", account, "-s", service, "-w"]);
+            }
+            OsKeychainFlavor::LinuxSecretTool => {
+                command.args(["lookup", "service", service, "account", account]);
+            }
+        }
+
+        let output =
+            command
+                .output()
+                .await
+                .map_err(|err| RouterError::KeychainVerificationFailed {
+                    service: service.to_string(),
+                    account: account.to_string(),
+                    detail: format!(
+                        "failed to execute keychain CLI '{}': {err}",
+                        self.binary.display()
+                    ),
+                })?;
+
+        if !output.status.success() {
+            return Err(RouterError::KeychainVerificationFailed {
+                service: service.to_string(),
+                account: account.to_string(),
+                detail: format!(
+                    "keychain read exited with {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            });
+        }
+
+        let raw_text = String::from_utf8(output.stdout).map_err(|err| {
+            RouterError::KeychainVerificationFailed {
+                service: service.to_string(),
+                account: account.to_string(),
+                detail: format!("keychain output was not valid UTF-8: {err}"),
+            }
+        })?;
+        let trimmed = raw_text.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+
+    pub async fn delete(&self, service: &str, account: &str) -> Result<(), RouterError> {
+        let mut command = Command::new(&self.binary);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        match self.flavor {
+            OsKeychainFlavor::MacosSecurity => {
+                command.args(["delete-generic-password", "-a", account, "-s", service]);
+            }
+            OsKeychainFlavor::LinuxSecretTool => {
+                command.args(["clear", "service", service, "account", account]);
+            }
+        }
+
+        let output =
+            command
+                .output()
+                .await
+                .map_err(|err| RouterError::KeychainVerificationFailed {
+                    service: service.to_string(),
+                    account: account.to_string(),
+                    detail: format!(
+                        "failed to execute keychain CLI '{}': {err}",
+                        self.binary.display()
+                    ),
+                })?;
+
+        if !output.status.success() {
+            return Err(RouterError::KeychainVerificationFailed {
+                service: service.to_string(),
+                account: account.to_string(),
+                detail: format!(
+                    "keychain delete exited with {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn async_os_keychain_fails_loud_when_binary_missing_or_empty_readback() {
+        let missing = AsyncOsKeychain::with_binary("/nonexistent/barq-keychain-cli");
+        let missing_err = missing
+            .store_and_verify("barq", "openai", "sk-test-123")
+            .await;
+        assert!(matches!(
+            missing_err,
+            Err(RouterError::KeychainVerificationFailed { .. })
+        ));
+
+        let empty_readback = AsyncOsKeychain::with_binary("/usr/bin/true");
+        let empty_err = empty_readback
+            .store_and_verify("barq", "openai", "sk-test-123")
+            .await;
+        assert!(matches!(
+            empty_err,
+            Err(RouterError::KeychainVerificationFailed { ref detail, .. })
+                if detail.contains("empty output")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn async_os_keychain_detects_nonzero_exit_and_mismatch_and_verifies_roundtrip() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let failing_script = temp_dir.path().join("fail_keychain.sh");
+        fs::write(
+            &failing_script,
+            "#!/bin/sh\necho 'keychain locked' >&2\nexit 1\n",
+        )
+        .expect("write fail script");
+        fs::set_permissions(&failing_script, fs::Permissions::from_mode(0o755))
+            .expect("chmod fail script");
+
+        let failing_kc = AsyncOsKeychain::with_binary(&failing_script);
+        let fail_err = failing_kc.read("barq", "anthropic").await;
+        assert!(matches!(
+            fail_err,
+            Err(RouterError::KeychainVerificationFailed { ref detail, .. })
+                if detail.contains("keychain locked")
+        ));
+
+        let mismatch_script = temp_dir.path().join("mismatch_keychain.sh");
+        fs::write(
+            &mismatch_script,
+            "#!/bin/sh\nif [ \"$1\" = \"find-generic-password\" ] || [ \"$1\" = \"lookup\" ]; then\n  echo \"wrong-secret\"\nfi\nexit 0\n",
+        )
+        .expect("write mismatch script");
+        fs::set_permissions(&mismatch_script, fs::Permissions::from_mode(0o755))
+            .expect("chmod mismatch script");
+
+        let mismatch_kc = AsyncOsKeychain::with_binary(&mismatch_script);
+        let mismatch_err = mismatch_kc
+            .store_and_verify("barq", "anthropic", "expected-secret")
+            .await;
+        assert!(matches!(
+            mismatch_err,
+            Err(RouterError::KeychainVerificationFailed { ref detail, .. })
+                if detail.contains("mismatched")
+        ));
+
+        // Working file-backed mock script verifying store_and_verify + read + delete for both flavors.
+        let backing_file = temp_dir.path().join("stored_secret.txt");
+        let working_script = temp_dir.path().join("ok_keychain.sh");
+        fs::write(
+            &working_script,
+            format!(
+                "#!/bin/sh\nSTORE=\"{}\"\ncase \"$1\" in\n  add-generic-password)\n    printf '%s' \"$8\" > \"$STORE\"\n    ;;\n  store)\n    cat > \"$STORE\"\n    ;;\n  find-generic-password|lookup)\n    if [ -f \"$STORE\" ]; then cat \"$STORE\"; echo ''; fi\n    ;;\n  delete-generic-password|clear)\n    rm -f \"$STORE\"\n    ;;\nesac\nexit 0\n",
+                backing_file.display()
+            ),
+        )
+        .expect("write working script");
+        fs::set_permissions(&working_script, fs::Permissions::from_mode(0o755))
+            .expect("chmod working script");
+
+        for ok_kc in [
+            AsyncOsKeychain::with_macos_security_binary(&working_script),
+            AsyncOsKeychain::with_linux_secret_tool_binary(&working_script),
+        ] {
+            ok_kc
+                .store_and_verify("barq", "anthropic", "sk-live-verified")
+                .await
+                .expect("store and verify succeeds");
+            assert_eq!(
+                ok_kc
+                    .read("barq", "anthropic")
+                    .await
+                    .expect("read succeeds"),
+                Some("sk-live-verified".to_string())
+            );
+            ok_kc
+                .delete("barq", "anthropic")
+                .await
+                .expect("delete succeeds");
+            assert_eq!(
+                ok_kc
+                    .read("barq", "anthropic")
+                    .await
+                    .expect("read after delete"),
+                None
+            );
+        }
     }
 }
