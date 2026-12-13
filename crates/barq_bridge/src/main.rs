@@ -1,11 +1,14 @@
 use anyhow::Result;
+use barq_bridge::acp::{build_cockpit_snapshot, evaluate_scorecard_json, list_repo_worktrees};
 use barq_bridge::{
     AcpServer, BridgeConfig, DigestPinStore, SubprocessSupervisor, run_forge_verify,
     run_verify_ledger,
 };
 use barq_codegraph::{CodeGraph, CompressionLevel};
 use barq_memory::{BarqMemory, DEFAULT_STATE_MAX_BYTES};
+use barq_router::{AsyncOsKeychain, CacheAuditor, HardBudgetBreaker, RouterError};
 use barq_sandbox::{SandboxPolicy, probe_sandbox_support, run_sandboxed};
+use barq_worktree::ParallelWorktreeManager;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
@@ -104,6 +107,36 @@ enum Command {
     SandboxRun {
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
+    },
+    /// Emit a CockpitDaemonSnapshot JSON or status summary.
+    CockpitStatus {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate a benchmark suite JSON file and return pass@k / pass^k + calibration scorecard.
+    Eval {
+        #[arg(long)]
+        suite: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        k: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Provision an isolated parallel agent git worktree for a task.
+    WorktreeCreate {
+        task_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List provisioned parallel agent worktrees for the repository.
+    WorktreeList {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect OS keychain backend availability without writing credentials.
+    KeychainCheck {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -326,7 +359,130 @@ async fn main() -> Result<()> {
                 std::process::exit(output.exit_code.unwrap_or(1));
             }
         }
+        Command::CockpitStatus { json } => {
+            let budget_breaker = HardBudgetBreaker::new(5.00, 25.00)?;
+            let cache_auditor = CacheAuditor::default();
+            let snapshot =
+                build_cockpit_snapshot(&repo_root, &budget_breaker, &cache_auditor, Vec::new())
+                    .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            }
+        }
+        Command::Eval { suite, k, json } => {
+            let raw_json = std::fs::read_to_string(&suite)?;
+            let scorecard = evaluate_scorecard_json(&raw_json, k)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&scorecard)?);
+            } else {
+                println!(
+                    "eval: tasks={} k={} pass@k={:.3} pass^k={:.3} mean_cost_usd={:.4} calibration={:?}",
+                    scorecard.eval.task_count,
+                    scorecard.eval.k,
+                    scorecard.eval.pass_at_k,
+                    scorecard.eval.pass_pow_k,
+                    scorecard.eval.mean_cost_usd,
+                    scorecard.calibration.status
+                );
+            }
+        }
+        Command::WorktreeCreate { task_id, json } => {
+            let manager = ParallelWorktreeManager::for_repo(&repo_root);
+            let provisioned = manager.provision(&task_id, &task_id).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&provisioned)?);
+            } else {
+                println!(
+                    "worktree created: task_id={} branch={} path={} port={}",
+                    provisioned.task_id,
+                    provisioned.branch_name,
+                    provisioned.worktree_path.display(),
+                    provisioned.port
+                );
+            }
+        }
+        Command::WorktreeList { json } => {
+            let worktrees = list_repo_worktrees(&repo_root).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&worktrees)?);
+            } else if worktrees.is_empty() {
+                println!("no worktrees found");
+            } else {
+                for card in &worktrees {
+                    println!(
+                        "{} [{}] path={} state={}",
+                        card.task_id,
+                        card.branch_name,
+                        card.worktree_path.display(),
+                        card.action_state
+                    );
+                }
+            }
+        }
+        Command::KeychainCheck { json } => {
+            let keychain = AsyncOsKeychain::new();
+            #[cfg(target_os = "macos")]
+            let (platform, backend, binary_present) = (
+                "macos",
+                "/usr/bin/security",
+                std::path::Path::new("/usr/bin/security").is_file(),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let (platform, backend, binary_present) = (
+                std::env::consts::OS,
+                "secret-tool",
+                find_in_path("secret-tool").is_some(),
+            );
+
+            let (available, detail) = match keychain
+                .read("barq-daemon-healthcheck", "nonexistent-probe")
+                .await
+            {
+                Ok(Some(_)) => (true, "keychain backend responded".to_string()),
+                Ok(None) => (
+                    binary_present,
+                    "keychain CLI returned empty probe".to_string(),
+                ),
+                Err(RouterError::KeychainVerificationFailed { detail, .. }) => {
+                    let spawned =
+                        binary_present && !detail.starts_with("failed to execute keychain CLI");
+                    (spawned, detail)
+                }
+                Err(err) => (false, err.to_string()),
+            };
+
+            let payload = serde_json::json!({
+                "platform": platform,
+                "backend": backend,
+                "binary_present": binary_present,
+                "available": available,
+                "read_only_probe": true,
+                "detail": detail,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "keychain-check: platform={} backend={} binary_present={} available={}",
+                    platform, backend, binary_present, available
+                );
+            }
+        }
     }
 
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }

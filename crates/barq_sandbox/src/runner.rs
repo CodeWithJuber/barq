@@ -1,3 +1,4 @@
+use crate::egress_proxy::{EgressProxyServer, SecretBroker};
 use crate::error::SandboxError;
 use crate::policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,14 @@ impl SandboxedOutput {
     pub fn success(&self) -> bool {
         self.exit_code == Some(0)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SandboxedProxyRunReport {
+    pub output: SandboxedOutput,
+    pub allowed_requests: usize,
+    pub blocked_requests: usize,
+    pub proxy_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,6 +108,13 @@ pub fn probe_sandbox_support() -> SandboxDoctorReport {
 }
 
 pub fn build_macos_seatbelt_profile(policy: &SandboxPolicy) -> String {
+    build_macos_seatbelt_profile_with_proxy(policy, None)
+}
+
+pub fn build_macos_seatbelt_profile_with_proxy(
+    policy: &SandboxPolicy,
+    loopback_proxy_port: Option<u16>,
+) -> String {
     let mut profile = String::from(
         "(version 1)\n\
          (deny default)\n\
@@ -140,6 +156,11 @@ pub fn build_macos_seatbelt_profile(policy: &SandboxPolicy) -> String {
         profile.push_str("(allow network-outbound)\n");
     } else {
         profile.push_str("(deny network-outbound)\n");
+        if let Some(port) = loopback_proxy_port {
+            profile.push_str(&format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+            ));
+        }
     }
 
     profile
@@ -196,6 +217,56 @@ pub async fn run_sandboxed(
     program: &str,
     args: &[&str],
 ) -> Result<SandboxedOutput, SandboxError> {
+    run_sandboxed_inner(policy, None, program, args).await
+}
+
+pub async fn run_sandboxed_with_egress_proxy(
+    policy: &SandboxPolicy,
+    broker: SecretBroker,
+    program: &str,
+    args: &[&str],
+) -> Result<SandboxedProxyRunReport, SandboxError> {
+    let doctor = probe_sandbox_support();
+    if !doctor.available {
+        return Err(SandboxError::SandboxUnavailable {
+            platform: doctor.platform,
+            remediation: doctor
+                .remediation
+                .unwrap_or_else(|| "fail-closed sandbox unavailable".to_string()),
+        });
+    }
+
+    let proxy = EgressProxyServer::start(policy.clone(), broker).await?;
+    let proxy_url = proxy.proxy_url();
+    let proxy_port = proxy.addr().port();
+
+    let mut proxied_policy = policy.clone();
+    proxied_policy
+        .extra_env
+        .insert("HTTP_PROXY".to_string(), proxy_url.clone());
+    proxied_policy
+        .extra_env
+        .insert("http_proxy".to_string(), proxy_url.clone());
+
+    let output = run_sandboxed_inner(&proxied_policy, Some(proxy_port), program, args).await?;
+    let allowed_requests = proxy.allowed_count();
+    let blocked_requests = proxy.blocked_count();
+    proxy.shutdown();
+
+    Ok(SandboxedProxyRunReport {
+        output,
+        allowed_requests,
+        blocked_requests,
+        proxy_url,
+    })
+}
+
+async fn run_sandboxed_inner(
+    policy: &SandboxPolicy,
+    loopback_proxy_port: Option<u16>,
+    program: &str,
+    args: &[&str],
+) -> Result<SandboxedOutput, SandboxError> {
     let doctor = probe_sandbox_support();
     if !doctor.available {
         return Err(SandboxError::SandboxUnavailable {
@@ -207,7 +278,7 @@ pub async fn run_sandboxed(
     }
 
     let sanitized_env = policy.build_sanitized_env()?;
-    let mut command = build_platform_command(policy, program, args);
+    let mut command = build_platform_command(policy, loopback_proxy_port, program, args);
     command
         .current_dir(&policy.workspace_root)
         .env_clear()
@@ -232,10 +303,15 @@ pub async fn run_sandboxed(
     })
 }
 
-fn build_platform_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Command {
+fn build_platform_command(
+    policy: &SandboxPolicy,
+    loopback_proxy_port: Option<u16>,
+    program: &str,
+    args: &[&str],
+) -> Command {
     #[cfg(target_os = "macos")]
     {
-        let profile = build_macos_seatbelt_profile(policy);
+        let profile = build_macos_seatbelt_profile_with_proxy(policy, loopback_proxy_port);
         let mut command = Command::new("/usr/bin/sandbox-exec");
         command.arg("-p").arg(profile).arg(program).args(args);
         command
@@ -243,6 +319,7 @@ fn build_platform_command(policy: &SandboxPolicy, program: &str, args: &[&str]) 
 
     #[cfg(target_os = "linux")]
     {
+        let _ = loopback_proxy_port;
         let bwrap_args = build_linux_bwrap_args(policy, program, args);
         let mut command = Command::new("bwrap");
         command.args(bwrap_args);
@@ -251,7 +328,7 @@ fn build_platform_command(policy: &SandboxPolicy, program: &str, args: &[&str]) 
 
     #[cfg(target_os = "windows")]
     {
-        let _ = policy;
+        let _ = (policy, loopback_proxy_port);
         let mut command = Command::new(program);
         command.args(args);
         command

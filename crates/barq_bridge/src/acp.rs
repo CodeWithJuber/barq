@@ -5,15 +5,23 @@ use crate::supervisor::SubprocessSupervisor;
 use crate::tools::{read_handoff_summary, run_forge_verify, run_verify_ledger};
 use agent_client_protocol::v1::schema as acp;
 use barq_codegraph::{CodeGraph, CompressionLevel};
-use barq_harness::{EditIntent, render_hashlines, select_edit_route};
+use barq_harness::{
+    EditIntent, LspTextEdit, apply_lsp_text_edits, render_hashlines, select_edit_route,
+};
 use barq_memory::{BarqMemory, DEFAULT_STATE_MAX_BYTES, SessionStartContext};
-use barq_router::{CacheAuditor, HardBudgetBreaker};
+use barq_router::{
+    CacheAuditor, CalibrationOutcome, CalibrationScorecard, EvalSummary, EvalTaskRun,
+    HardBudgetBreaker, evaluate_suite, score_calibration,
+};
 use barq_sandbox::{HostFilesystemLocation, SandboxPolicy, probe_sandbox_support, run_sandboxed};
 use barq_worktree::{CheckpointStore, ParallelWorktreeManager, RewindMode};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::Command;
 
 #[derive(Debug, Deserialize)]
 struct InboundMessage {
@@ -56,6 +64,72 @@ struct OutboundNotification<'a, T: Serialize> {
 struct AcpSessionState {
     cwd: PathBuf,
     session_start: Option<SessionStartContext>,
+    pub pending_steers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeCardSnapshot {
+    pub task_id: String,
+    pub branch_name: String,
+    pub port: u16,
+    pub verify_verdict: String,
+    pub lean_warning: bool,
+    pub changed_files: Vec<String>,
+    pub action_state: String,
+    pub worktree_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "resolution", rename_all = "snake_case")]
+pub enum ConflictResolutionSnapshot {
+    Pending,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictItemSnapshot {
+    pub claim_key: String,
+    pub competing_values: BTreeMap<String, Vec<String>>,
+    pub resolution: ConflictResolutionSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CockpitStatusSnapshot {
+    pub task_spent_usd: f64,
+    pub per_task_limit_usd: f64,
+    pub daily_spent_usd: f64,
+    pub daily_limit_usd: f64,
+    pub cache_hit_ratio: f64,
+    pub thinking_tokens: u64,
+    pub worktrees: Vec<WorktreeCardSnapshot>,
+    pub conflicts: Vec<ConflictItemSnapshot>,
+    pub pending_steers: Vec<String>,
+    pub sandbox_available: bool,
+    pub ledger_ok: bool,
+    pub control_state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EvalScorecardRequest {
+    #[serde(default)]
+    suite_sha256: Option<String>,
+    #[serde(default)]
+    tasks: Vec<EvalTaskRun>,
+    #[serde(default)]
+    outcomes: Vec<CalibrationOutcome>,
+    #[serde(default)]
+    k: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EvalScorecardOutput {
+    pub eval: EvalSummary,
+    pub calibration: CalibrationScorecard,
+}
+
+#[derive(Debug, Deserialize)]
+struct LspApplyEditsRequest {
+    source: String,
+    edits: Vec<LspTextEdit>,
 }
 
 pub struct AcpServer {
@@ -197,8 +271,14 @@ impl AcpServer {
                     let session_start = BarqMemory::for_repo(&cwd)
                         .session_start_context(None, 5, DEFAULT_STATE_MAX_BYTES)
                         .ok();
-                    self.sessions
-                        .insert(session_id.clone(), AcpSessionState { cwd, session_start });
+                    self.sessions.insert(
+                        session_id.clone(),
+                        AcpSessionState {
+                            cwd,
+                            session_start,
+                            pending_steers: Vec::new(),
+                        },
+                    );
                     let response = acp::NewSessionResponse::new(acp::SessionId::new(session_id));
                     write_result(writer, request_id, response).await
                 }
@@ -227,6 +307,7 @@ impl AcpServer {
                                 .session_start_context(None, 5, DEFAULT_STATE_MAX_BYTES)
                                 .ok(),
                             cwd,
+                            pending_steers: Vec::new(),
                         });
                     write_result(writer, request_id, acp::LoadSessionResponse::new()).await
                 }
@@ -526,6 +607,56 @@ impl AcpServer {
             }
         }
 
+        if lower == "/cockpit-status" {
+            let pending_steers = self
+                .sessions
+                .get(session_id)
+                .map(|state| state.pending_steers.clone())
+                .unwrap_or_default();
+            let snapshot = build_cockpit_snapshot(
+                repo_root,
+                &self.budget_breaker,
+                &self.cache_auditor,
+                pending_steers,
+            )
+            .await?;
+            return Ok(serde_json::to_string_pretty(&snapshot)?);
+        }
+
+        if lower == "/steer" || lower.starts_with("/steer ") {
+            let instruction = trimmed.get(6..).unwrap_or_default().trim();
+            let queued = !instruction.is_empty();
+            let pending_steers = if let Some(state) = self.sessions.get_mut(session_id) {
+                if queued {
+                    state.pending_steers.push(instruction.to_string());
+                }
+                state.pending_steers.clone()
+            } else {
+                let mut steers = Vec::new();
+                if queued {
+                    steers.push(instruction.to_string());
+                }
+                steers
+            };
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "queued": queued,
+                "pending_steers": pending_steers
+            }))?);
+        }
+
+        if let Some(raw_json) = trimmed.strip_prefix("/eval-scorecard ") {
+            let scorecard = evaluate_scorecard_json(raw_json.trim(), 1)?;
+            return Ok(serde_json::to_string_pretty(&scorecard)?);
+        }
+
+        if let Some(raw_json) = trimmed.strip_prefix("/lsp-apply-edits ") {
+            let req: LspApplyEditsRequest = serde_json::from_str(raw_json.trim())?;
+            let updated = apply_lsp_text_edits(&req.source, &req.edits)?;
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "updated": updated
+            }))?);
+        }
+
         if let Some(rest) = trimmed.strip_prefix("/worktree-provision ") {
             let mut parts = rest.split_whitespace();
             let task_id = parts.next().unwrap_or("task-1");
@@ -560,6 +691,10 @@ impl AcpServer {
                 "/hashline-render <relative_path>",
                 "/edit-route <rename|patch|refactor> <tokens> <lines>",
                 "/budget-status",
+                "/cockpit-status",
+                "/steer <instruction>",
+                "/eval-scorecard <json>",
+                "/lsp-apply-edits <json>",
                 "/sandbox-doctor",
                 "/sandbox-run <program> [args...]",
                 "/worktree-provision <task_id> <slug>",
@@ -573,6 +708,168 @@ impl AcpServer {
         });
         Ok(serde_json::to_string_pretty(&status_summary)?)
     }
+}
+
+pub async fn build_cockpit_snapshot(
+    repo_root: &Path,
+    budget_breaker: &HardBudgetBreaker,
+    cache_auditor: &CacheAuditor,
+    pending_steers: Vec<String>,
+) -> Result<CockpitStatusSnapshot, BridgeError> {
+    let ledger_report = run_verify_ledger(repo_root, None)?;
+    let conflicts = collect_memory_conflicts(repo_root)?;
+    let worktrees = list_repo_worktrees(repo_root).await;
+    let sandbox_available = probe_sandbox_support().available;
+    let cache_hit_ratio = cache_auditor.report().hit_ratio;
+    let control_state = if budget_breaker.check_before_dispatch(0.0).is_err() {
+        "stopped_by_budget"
+    } else {
+        "running"
+    }
+    .to_string();
+
+    Ok(CockpitStatusSnapshot {
+        task_spent_usd: budget_breaker.task_spent_usd,
+        per_task_limit_usd: budget_breaker.per_task_limit_usd,
+        daily_spent_usd: budget_breaker.daily_spent_usd,
+        daily_limit_usd: budget_breaker.daily_limit_usd,
+        cache_hit_ratio,
+        thinking_tokens: budget_breaker.total_thinking_tokens,
+        worktrees,
+        conflicts,
+        pending_steers,
+        sandbox_available,
+        ledger_ok: ledger_report.ok,
+        control_state,
+    })
+}
+
+pub fn collect_memory_conflicts(
+    repo_root: &Path,
+) -> Result<Vec<ConflictItemSnapshot>, BridgeError> {
+    let memory = BarqMemory::for_repo(repo_root);
+    if !memory.hikmah_ledger_path().is_file() {
+        return Ok(Vec::new());
+    }
+    let ledger = memory.open_existing_ledger()?;
+    let conflicts = ledger
+        .conflicts()
+        .into_iter()
+        .map(|conflict| {
+            let competing_values = conflict
+                .values
+                .into_iter()
+                .map(|group| (group.value, group.trace_ids))
+                .collect();
+            ConflictItemSnapshot {
+                claim_key: conflict.claim_key,
+                competing_values,
+                resolution: ConflictResolutionSnapshot::Pending,
+            }
+        })
+        .collect();
+    Ok(conflicts)
+}
+
+pub async fn list_repo_worktrees(repo_root: &Path) -> Vec<WorktreeCardSnapshot> {
+    let _manager = ParallelWorktreeManager::for_repo(repo_root);
+    let worktrees_root = repo_root.join(".barq").join("worktrees");
+    let Ok(entries) = std::fs::read_dir(&worktrees_root) else {
+        return Vec::new();
+    };
+
+    let branch_by_path = read_git_worktree_branches(repo_root).await;
+    let mut cards = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let task_id = entry.file_name().to_string_lossy().into_owned();
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let branch_name = branch_by_path
+            .get(&canonical)
+            .cloned()
+            .unwrap_or_else(|| format!("agent/{task_id}"));
+        cards.push(WorktreeCardSnapshot {
+            task_id,
+            branch_name,
+            port: 0,
+            verify_verdict: "PENDING".to_string(),
+            lean_warning: false,
+            changed_files: Vec::new(),
+            action_state: "pending".to_string(),
+            worktree_path: path,
+        });
+    }
+    cards.sort_by(|left, right| left.task_id.cmp(&right.task_id));
+    cards
+}
+
+async fn read_git_worktree_branches(repo_root: &Path) -> HashMap<PathBuf, String> {
+    let mut map = HashMap::new();
+    let Ok(output) = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(repo_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return map;
+    };
+    if !output.status.success() {
+        return map;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut current_path: Option<PathBuf> = None;
+    for line in stdout.lines() {
+        if let Some(raw_path) = line.strip_prefix("worktree ") {
+            let raw = PathBuf::from(raw_path.trim());
+            current_path = Some(std::fs::canonicalize(&raw).unwrap_or(raw));
+        } else if let Some(raw_branch) = line.strip_prefix("branch ") {
+            if let Some(path) = current_path.as_ref() {
+                let branch = raw_branch
+                    .trim()
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or_else(|| raw_branch.trim())
+                    .to_string();
+                map.insert(path.clone(), branch);
+            }
+        } else if line.trim().is_empty() {
+            current_path = None;
+        }
+    }
+    map
+}
+
+pub fn evaluate_scorecard_json(
+    raw_json: &str,
+    default_k: usize,
+) -> Result<EvalScorecardOutput, BridgeError> {
+    let trimmed = raw_json.trim();
+    let req = if trimmed.starts_with('[') {
+        let tasks: Vec<EvalTaskRun> = serde_json::from_str(trimmed)?;
+        EvalScorecardRequest {
+            suite_sha256: None,
+            tasks,
+            outcomes: Vec::new(),
+            k: None,
+        }
+    } else {
+        serde_json::from_str::<EvalScorecardRequest>(trimmed)?
+    };
+
+    let suite_sha256 = req.suite_sha256.unwrap_or_else(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(trimmed.as_bytes());
+        hex::encode(hasher.finalize())
+    });
+    let eval = evaluate_suite(suite_sha256, &req.tasks, req.k.unwrap_or(default_k));
+    let calibration = score_calibration(&req.outcomes);
+    Ok(EvalScorecardOutput { eval, calibration })
 }
 
 fn extract_prompt_text(blocks: &[acp::ContentBlock]) -> String {
