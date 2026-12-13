@@ -7,9 +7,10 @@
     allow(dead_code)
 )]
 
+#[path = "completions.rs"]
 mod completions;
 
-use crate::completions::Shell;
+use self::completions::Shell;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory, Parser};
@@ -431,7 +432,7 @@ fn parse_path_in_wsl(source: &str, wsl: &str) -> Result<String> {
     Ok(source.to_string(&|path| path.to_string_lossy().into_owned()))
 }
 
-fn main() {
+pub(crate) fn main() {
     #[cfg(target_os = "windows")]
     sandbox::run_windows_sandbox_launcher_if_invoked();
 
@@ -499,7 +500,7 @@ fn run() -> Result<()> {
         let mut cmd = Args::command();
         cmd.set_bin_name(file_name);
         cmd.build();
-        crate::completions::main(&cmd, shell);
+        self::completions::main(&cmd, shell);
         return Ok(());
     }
 
@@ -856,7 +857,7 @@ mod linux {
     use cli::FORCE_CLI_MODE_ENV_VAR_NAME;
     use fork::Fork;
 
-    use crate::{Detect, InstalledApp};
+    use super::{Detect, InstalledApp};
 
     struct App(PathBuf);
 
@@ -1095,9 +1096,10 @@ mod flatpak {
         fn test_restart_cli_args() {
             let flatpak_dir = Path::new("/flatpak");
             let args = restart_cli_args(flatpak_dir, &["project".into()]);
-            let parsed =
-                crate::Args::try_parse_from(std::iter::once(OsString::from("zed")).chain(args))
-                    .unwrap();
+            let parsed = super::super::Args::try_parse_from(
+                std::iter::once(OsString::from("zed")).chain(args),
+            )
+            .unwrap();
 
             assert_eq!(parsed.zed, Some(flatpak_dir.join("libexec/zed-editor")));
             assert_eq!(parsed.paths_with_position, ["project"]);
@@ -1126,7 +1128,7 @@ mod windows {
         core::HSTRING,
     };
 
-    use crate::{Detect, InstalledApp};
+    use super::{Detect, InstalledApp};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{ExitStatus, Stdio};
@@ -1262,7 +1264,7 @@ mod mac_os {
 
     use cli::FORCE_CLI_MODE_ENV_VAR_NAME;
 
-    use crate::{Detect, InstalledApp};
+    use super::{Detect, InstalledApp};
 
     #[derive(Debug, Deserialize)]
     struct InfoPlist {

@@ -1,4 +1,4 @@
-use gpui::BorrowAppContext as _;
+use gpui::{AppContext as _, BorrowAppContext as _};
 
 pub mod badges;
 pub mod cockpit;
@@ -35,6 +35,8 @@ pub struct BarqUiGlobalState {
     pub sdd_visible: bool,
     pub cockpit: CockpitState,
     pub active_sdd: Option<SddSpecDocument>,
+    pub cockpit_window: Option<gpui::WindowHandle<BarqCockpitView>>,
+    pub sdd_window: Option<gpui::WindowHandle<SddSpecPaneView>>,
 }
 
 impl gpui::Global for BarqUiGlobalState {}
@@ -57,30 +59,268 @@ impl BarqUiGlobalState {
     }
 }
 
-fn update_global_state(cx: &mut gpui::App, update: impl FnOnce(&mut BarqUiGlobalState)) {
+/// Returns a default EARS spec document when no feature spec is currently active.
+pub fn default_sdd_document() -> SddSpecDocument {
+    SddSpecDocument {
+        feature_name: "Barq SDD Workspace".to_string(),
+        active_role: SprintContractRole::Planner,
+        requirements: vec![EarsRequirement {
+            id: "REQ-1".to_string(),
+            when_condition: "a multi-file task is opened in Barq".to_string(),
+            system_shall: "enforce EARS requirements and parallel wave contracts".to_string(),
+        }],
+        non_goals: vec!["No unverified speculative edits outside scope".to_string()],
+        design_interfaces: vec!["SddSpecPaneView::new".to_string()],
+        tasks: vec![SddTaskNode {
+            id: "T1".to_string(),
+            title: "Define requirements, design interfaces, and task waves".to_string(),
+            depends_on: Vec::new(),
+            completed: false,
+        }],
+    }
+}
+
+fn default_sdd_complexity() -> TaskComplexity {
+    TaskComplexity {
+        files_touched: 3,
+        touches_public_api: false,
+        touches_schema_or_db: false,
+        touches_auth_or_security: false,
+    }
+}
+
+fn ensure_global_state(cx: &mut gpui::App) {
     if !cx.has_global::<BarqUiGlobalState>() {
         cx.set_global(BarqUiGlobalState::default());
     }
+}
+
+fn update_global_state(cx: &mut gpui::App, update: impl FnOnce(&mut BarqUiGlobalState)) {
+    ensure_global_state(cx);
     cx.update_global::<BarqUiGlobalState, _>(|state, _cx| update(state));
+}
+
+fn barq_window_options(
+    title: &'static str,
+    width: f32,
+    height: f32,
+    cx: &gpui::App,
+) -> gpui::WindowOptions {
+    let display_id = cx.active_display().map(|display| display.id());
+    let window_size = gpui::size(gpui::px(width), gpui::px(height));
+    gpui::WindowOptions {
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some(title.into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        window_bounds: Some(gpui::WindowBounds::centered(display_id, window_size, cx)),
+        display_id,
+        focus: true,
+        show: true,
+        ..Default::default()
+    }
+}
+
+fn close_window_if_open<V: 'static + gpui::Render>(
+    window: Option<gpui::WindowHandle<V>>,
+    cx: &mut gpui::App,
+) -> bool {
+    let Some(handle) = window else {
+        return false;
+    };
+    handle
+        .update(cx, |_, window, _| {
+            window.remove_window();
+        })
+        .is_ok()
+}
+
+/// Opens (or focuses if already open) the native GPUI Barq Cockpit window.
+pub fn open_cockpit_window(cx: &mut gpui::App) {
+    ensure_global_state(cx);
+    let (existing_window, cockpit_state) = {
+        let state = cx.global::<BarqUiGlobalState>();
+        (state.cockpit_window, state.cockpit.clone())
+    };
+
+    if let Some(handle) = existing_window {
+        let cockpit_state_for_update = cockpit_state.clone();
+        if handle
+            .update(cx, |view, window, cx| {
+                view.state = cockpit_state_for_update;
+                window.activate_window();
+                cx.notify();
+            })
+            .is_ok()
+        {
+            update_global_state(cx, |state| {
+                state.cockpit_visible = true;
+            });
+            return;
+        }
+        update_global_state(cx, |state| {
+            state.cockpit_window = None;
+        });
+    }
+
+    let options = barq_window_options("Barq Cockpit", 840.0, 640.0, cx);
+    let open_task = cx.open_window(options, move |window, cx| {
+        window.set_window_title("Barq Cockpit");
+        cx.new(|_| BarqCockpitView::new(cockpit_state))
+    });
+
+    cx.spawn(async move |cx| match open_task.await {
+        Ok(handle) => {
+            cx.update(|cx| {
+                update_global_state(cx, |state| {
+                    state.cockpit_window = Some(handle);
+                    state.cockpit_visible = true;
+                });
+            });
+        }
+        Err(error) => {
+            eprintln!("barq_ui: failed to open Barq Cockpit window: {error:#}");
+            cx.update(|cx| {
+                update_global_state(cx, |state| {
+                    state.cockpit_window = None;
+                    state.cockpit_visible = false;
+                });
+            });
+        }
+    })
+    .detach();
+}
+
+/// Opens (or focuses if already open) the native GPUI Barq SDD Spec Pane window.
+pub fn open_sdd_window(cx: &mut gpui::App) {
+    ensure_global_state(cx);
+    let (existing_window, doc) = {
+        let state = cx.global::<BarqUiGlobalState>();
+        (
+            state.sdd_window,
+            state
+                .active_sdd
+                .clone()
+                .unwrap_or_else(default_sdd_document),
+        )
+    };
+    let complexity = default_sdd_complexity();
+
+    if let Some(handle) = existing_window {
+        let doc_for_update = doc.clone();
+        if handle
+            .update(cx, |view, window, cx| {
+                view.mode = select_workflow_mode(&complexity);
+                view.spec = doc_for_update;
+                window.activate_window();
+                cx.notify();
+            })
+            .is_ok()
+        {
+            update_global_state(cx, |state| {
+                state.sdd_visible = true;
+            });
+            return;
+        }
+        update_global_state(cx, |state| {
+            state.sdd_window = None;
+        });
+    }
+
+    let options = barq_window_options("Barq SDD Spec Pane", 780.0, 600.0, cx);
+    let open_task = cx.open_window(options, move |window, cx| {
+        window.set_window_title("Barq SDD Spec Pane");
+        cx.new(|_| SddSpecPaneView::new(&complexity, doc))
+    });
+
+    cx.spawn(async move |cx| match open_task.await {
+        Ok(handle) => {
+            cx.update(|cx| {
+                update_global_state(cx, |state| {
+                    state.sdd_window = Some(handle);
+                    state.sdd_visible = true;
+                });
+            });
+        }
+        Err(error) => {
+            eprintln!("barq_ui: failed to open Barq SDD Spec Pane window: {error:#}");
+            cx.update(|cx| {
+                update_global_state(cx, |state| {
+                    state.sdd_window = None;
+                    state.sdd_visible = false;
+                });
+            });
+        }
+    })
+    .detach();
 }
 
 /// Initializes Barq UI subsystems and registers global state and action handlers with GPUI `App`.
 pub fn init(cx: &mut gpui::App) {
-    if !cx.has_global::<BarqUiGlobalState>() {
-        cx.set_global(BarqUiGlobalState::default());
-    }
+    ensure_global_state(cx);
 
     cx.on_action(|_: &ToggleBarqCockpit, cx| {
-        update_global_state(cx, BarqUiGlobalState::toggle_cockpit);
+        ensure_global_state(cx);
+        let existing = cx.global::<BarqUiGlobalState>().cockpit_window;
+        if close_window_if_open(existing, cx) {
+            update_global_state(cx, |state| {
+                state.cockpit_window = None;
+                state.cockpit_visible = false;
+            });
+        } else {
+            update_global_state(cx, |state| {
+                state.cockpit_window = None;
+                state.cockpit_visible = true;
+            });
+            open_cockpit_window(cx);
+        }
     });
     cx.on_action(|_: &ToggleSddPane, cx| {
-        update_global_state(cx, BarqUiGlobalState::toggle_sdd);
+        ensure_global_state(cx);
+        let existing = cx.global::<BarqUiGlobalState>().sdd_window;
+        if close_window_if_open(existing, cx) {
+            update_global_state(cx, |state| {
+                state.sdd_window = None;
+                state.sdd_visible = false;
+            });
+        } else {
+            update_global_state(cx, |state| {
+                state.sdd_window = None;
+                state.sdd_visible = true;
+            });
+            open_sdd_window(cx);
+        }
     });
     cx.on_action(|_: &PauseActiveAgent, cx| {
         update_global_state(cx, BarqUiGlobalState::pause_agent);
+        if let Some(window) = cx.global::<BarqUiGlobalState>().cockpit_window
+            && let Err(error) = window.update(cx, |view, _window, cx| {
+                view.state.control.pause();
+                view.state.last_control_error = None;
+                cx.notify();
+            })
+        {
+            eprintln!("barq_ui: failed to sync cockpit window on pause: {error:#}");
+            update_global_state(cx, |state| {
+                state.cockpit_window = None;
+            });
+        }
     });
     cx.on_action(|_: &StopActiveAgent, cx| {
         update_global_state(cx, BarqUiGlobalState::stop_agent);
+        if let Some(window) = cx.global::<BarqUiGlobalState>().cockpit_window
+            && let Err(error) = window.update(cx, |view, _window, cx| {
+                view.state.control.stop_by_user();
+                view.state.last_control_error = None;
+                cx.notify();
+            })
+        {
+            eprintln!("barq_ui: failed to sync cockpit window on stop: {error:#}");
+            update_global_state(cx, |state| {
+                state.cockpit_window = None;
+            });
+        }
     });
 }
 
@@ -462,5 +702,49 @@ mod tests {
         assert!(!reloaded.tasks[0].completed);
         assert!(reloaded.tasks[1].completed);
         assert!(!reloaded.tasks[2].completed);
+    }
+
+    #[test]
+    fn default_sdd_document_fallback_and_window_toggle_state_transitions() {
+        let doc = default_sdd_document();
+        let complexity = default_sdd_complexity();
+        assert!(!doc.feature_name.is_empty());
+        assert_eq!(doc.active_role, SprintContractRole::Planner);
+        assert!(!doc.requirements.is_empty());
+        assert!(!doc.tasks.is_empty());
+        assert!(complexity.files_touched >= 3);
+        assert_eq!(select_workflow_mode(&complexity), WorkflowMode::SpecDriven);
+
+        let pane_view = SddSpecPaneView::new(&complexity, doc.clone());
+        assert_eq!(pane_view.mode, WorkflowMode::SpecDriven);
+        assert_eq!(pane_view.spec, doc);
+
+        let mut state = BarqUiGlobalState::default();
+        assert!(state.cockpit_window.is_none());
+        assert!(state.sdd_window.is_none());
+        assert!(!state.cockpit_visible);
+        assert!(!state.sdd_visible);
+
+        state.toggle_cockpit();
+        assert!(state.cockpit_visible);
+        assert!(state.cockpit_window.is_none());
+
+        state.toggle_sdd();
+        assert!(state.sdd_visible);
+        assert!(state.sdd_window.is_none());
+
+        let fallback_doc = state
+            .active_sdd
+            .clone()
+            .unwrap_or_else(default_sdd_document);
+        assert_eq!(fallback_doc, default_sdd_document());
+
+        state.toggle_cockpit();
+        state.toggle_sdd();
+        assert!(!state.cockpit_visible);
+        assert!(!state.sdd_visible);
+
+        let _open_cockpit_fn: fn(&mut gpui::App) = open_cockpit_window;
+        let _open_sdd_fn: fn(&mut gpui::App) = open_sdd_window;
     }
 }

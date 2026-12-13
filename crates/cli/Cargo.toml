@@ -19,8 +19,9 @@ required-features = ["cli"]
 
 [[bin]]
 name = "barq"
-path = "src/main.rs"
+path = "src/barq_main.rs"
 required-features = ["cli"]
+test = false
 
 [features]
 no-bundled-uninstall = ["cli"]

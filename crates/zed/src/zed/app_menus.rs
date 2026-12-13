@@ -49,6 +49,19 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
 
     if !DisableAiSettings::get_global(cx).disable_ai {
         view_items.push(MenuItem::action("Agent Panel", assistant::ToggleFocus));
+        view_items.push(MenuItem::action("Barq Cockpit", barq_ui::ToggleBarqCockpit));
+        view_items.push(MenuItem::action(
+            "Barq SDD Spec Pane",
+            barq_ui::ToggleSddPane,
+        ));
+        view_items.push(MenuItem::action(
+            "Pause Barq Agent",
+            barq_ui::PauseActiveAgent,
+        ));
+        view_items.push(MenuItem::action(
+            "Stop Barq Agent",
+            barq_ui::StopActiveAgent,
+        ));
     }
 
     view_items.extend([
