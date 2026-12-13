@@ -5,6 +5,11 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+#[cfg(windows)]
+const PYTHON_BIN: &str = "python";
+#[cfg(not(windows))]
+const PYTHON_BIN: &str = "python3";
+
 #[tokio::test]
 async fn barq_daemon_stdio_acp_v1_roundtrip_exits_cleanly() {
     let temp_dir = TempDir::new().expect("create temp repo");
@@ -353,11 +358,6 @@ for raw in sys.stdin:
 "#;
     std::fs::write(&script_path, script).expect("write mock mcp script");
 
-    #[cfg(windows)]
-    const PYTHON_BIN: &str = "python";
-    #[cfg(not(windows))]
-    const PYTHON_BIN: &str = "python3";
-
     let barq_dir = repo_root.join(".barq");
     std::fs::create_dir_all(&barq_dir).expect("create .barq dir");
     let bridge_config = barq_bridge::BridgeConfig {
@@ -508,4 +508,240 @@ for raw in sys.stdin:
     let broken_preview: serde_json::Value =
         serde_json::from_slice(&broken_preview_output.stdout).expect("parse broken preview JSON");
     assert_eq!(broken_preview["has_syntax_error"], true);
+}
+
+#[tokio::test]
+async fn barq_daemon_stdio_lsp_rename_preview_roundtrip() {
+    let temp_dir = TempDir::new().expect("create temp repo");
+    let repo_root = temp_dir.path();
+    let repo_arg = repo_root.to_str().expect("temp repo path is valid UTF-8");
+
+    let mock_lsp_script = r#"import json, sys
+
+def read_msg():
+    content_length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        stripped = line.strip()
+        if not stripped:
+            break
+        if b":" in stripped:
+            k, v = stripped.split(b":", 1)
+            if k.strip().lower() == b"content-length":
+                content_length = int(v.strip())
+    if content_length is None:
+        return None
+    body = sys.stdin.buffer.read(content_length)
+    return json.loads(body.decode("utf-8"))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    header = f"Content-Length: {len(data)}\r\n\r\n".encode("ascii")
+    sys.stdout.buffer.write(header + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"capabilities": {"renameProvider": True}},
+        })
+    elif method == "textDocument/didOpen":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "version": 1,
+                "diagnostics": [{
+                    "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}},
+                    "severity": 2,
+                    "code": "W001",
+                    "message": "mock warning before rename"
+                }]
+            }
+        })
+    elif method == "textDocument/rename":
+        uri = msg["params"]["textDocument"]["uri"]
+        new_name = msg["params"]["newName"]
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "changes": {
+                    uri: [
+                        {"range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}, "newText": new_name},
+                        {"range": {"start": {"line": 1, "character": 25}, "end": {"line": 1, "character": 33}}, "newText": new_name}
+                    ]
+                }
+            }
+        })
+    elif method == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+    elif method == "exit":
+        break
+"#;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args(["--repo", repo_arg, "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn barq-daemon");
+
+    let mut stdin = child.stdin.take().expect("daemon stdin");
+    let stdout = child.stdout.take().expect("daemon stdout");
+    let mut stdout_lines = BufReader::new(stdout).lines();
+
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": acp::InitializeRequest::new(agent_client_protocol::schema::ProtocolVersion::V1),
+    });
+    stdin
+        .write_all(format!("{init_req}\n").as_bytes())
+        .await
+        .expect("write initialize");
+    stdin.flush().await.expect("flush initialize");
+    let _init_line = tokio::time::timeout(Duration::from_secs(5), stdout_lines.next_line())
+        .await
+        .expect("initialize timed out")
+        .expect("read initialize")
+        .expect("initialize line");
+
+    let new_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": acp::NewSessionRequest::new(repo_root.to_path_buf()),
+    });
+    stdin
+        .write_all(format!("{new_req}\n").as_bytes())
+        .await
+        .expect("write session/new");
+    stdin.flush().await.expect("flush session/new");
+    let new_line = tokio::time::timeout(Duration::from_secs(5), stdout_lines.next_line())
+        .await
+        .expect("session/new timed out")
+        .expect("read session/new")
+        .expect("session/new line");
+    let new_json: serde_json::Value =
+        serde_json::from_str(&new_line).expect("parse session/new JSON");
+    let new_resp: acp::NewSessionResponse =
+        serde_json::from_value(new_json["result"].clone()).expect("valid NewSessionResponse");
+
+    let repo_norm = repo_root.to_string_lossy().replace('\\', "/");
+    let root_uri = if repo_norm.starts_with('/') {
+        format!("file://{repo_norm}")
+    } else {
+        format!("file:///{repo_norm}")
+    };
+    let file_uri = format!("{root_uri}/src/lib.rs");
+    let rename_payload = serde_json::json!({
+        "program": PYTHON_BIN,
+        "args": ["-u", "-c", mock_lsp_script],
+        "root_uri": root_uri,
+        "file_uri": file_uri,
+        "language_id": "rust",
+        "source": "pub fn old_name() -> i32 { 1 }\npub fn caller() -> i32 { old_name() }\n",
+        "line": 0,
+        "character": 7,
+        "new_name": "renamed_fn"
+    });
+    let prompt_cmd = format!("/lsp-rename-preview {rename_payload}");
+    let prompt_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": acp::PromptRequest::new(
+            new_resp.session_id.clone(),
+            vec![prompt_cmd.into()],
+        ),
+    });
+    stdin
+        .write_all(format!("{prompt_req}\n").as_bytes())
+        .await
+        .expect("write session/prompt");
+    stdin.flush().await.expect("flush session/prompt");
+
+    let notif_line = tokio::time::timeout(Duration::from_secs(10), stdout_lines.next_line())
+        .await
+        .expect("notification timed out")
+        .expect("read notification")
+        .expect("notification line");
+    let notif_json: serde_json::Value =
+        serde_json::from_str(&notif_line).expect("parse notification JSON");
+    assert_eq!(notif_json["method"], "session/update");
+    let notif_text = notif_json["params"]["update"]["content"]["text"]
+        .as_str()
+        .expect("notification text payload");
+    let parsed_payload: serde_json::Value =
+        serde_json::from_str(notif_text).expect("command reply is valid JSON");
+    assert_eq!(
+        parsed_payload["updated_source"],
+        "pub fn renamed_fn() -> i32 { 1 }\npub fn caller() -> i32 { renamed_fn() }\n"
+    );
+    assert!(
+        parsed_payload["edits_applied"]
+            .as_u64()
+            .is_some_and(|count| count >= 1),
+        "expected edits_applied >= 1, got {parsed_payload}"
+    );
+    assert!(
+        parsed_payload["diagnostics_count"]
+            .as_u64()
+            .is_some_and(|count| count >= 1),
+        "expected diagnostics_count >= 1, got {parsed_payload}"
+    );
+
+    let resp_line = tokio::time::timeout(Duration::from_secs(5), stdout_lines.next_line())
+        .await
+        .expect("prompt response timed out")
+        .expect("read prompt response")
+        .expect("prompt response line");
+    let resp_json: serde_json::Value =
+        serde_json::from_str(&resp_line).expect("parse prompt response JSON");
+    assert_eq!(resp_json["id"], 3);
+    let prompt_resp: acp::PromptResponse =
+        serde_json::from_value(resp_json["result"].clone()).expect("valid PromptResponse");
+    assert_eq!(prompt_resp.stop_reason, acp::StopReason::EndTurn);
+
+    let close_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "session/close",
+        "params": acp::CloseSessionRequest::new(new_resp.session_id),
+    });
+    stdin
+        .write_all(format!("{close_req}\n").as_bytes())
+        .await
+        .expect("write session/close");
+    stdin.flush().await.expect("flush session/close");
+    let _close_line = tokio::time::timeout(Duration::from_secs(5), stdout_lines.next_line())
+        .await
+        .expect("session/close timed out")
+        .expect("read session/close")
+        .expect("session/close line");
+
+    stdin.shutdown().await.expect("shutdown stdin");
+    drop(stdin);
+    drop(stdout_lines);
+
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("daemon wait timed out")
+        .expect("wait on barq-daemon");
+    assert_eq!(status.code(), Some(0));
 }

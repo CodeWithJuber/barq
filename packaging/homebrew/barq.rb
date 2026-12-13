@@ -11,6 +11,6 @@ cask "barq" do
   homepage "https://github.com/CodeWithJuber/barq"
 
   app "Barq.app"
-  binary "#{appdir}/Barq.app/Contents/MacOS/barq"
+  binary "#{appdir}/Barq.app/Contents/MacOS/barq-cli", target: "barq"
   binary "#{appdir}/Barq.app/Contents/MacOS/barq-daemon"
 end

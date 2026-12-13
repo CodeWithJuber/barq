@@ -150,4 +150,99 @@ mod tests {
         assert!(!tight_budget_hits.is_empty());
         assert_ne!(tight_budget_hits[0].level, CompressionLevel::L0FullBody);
     }
+
+    #[test]
+    fn ingest_lsp_references_feeds_change_impact_and_find_callers() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        fs::create_dir_all(temp_dir.path().join("src")).expect("mkdir src");
+        fs::write(
+            temp_dir.path().join("src/target.rs"),
+            "pub fn compute_token(input: &str) -> usize {\n    input.len()\n}\n",
+        )
+        .expect("write src/target.rs");
+        // Reference via function value rather than direct call expression so tree-sitter AST
+        // alone does not extract an edge before LSP references are ingested.
+        fs::write(
+            temp_dir.path().join("src/caller.rs"),
+            "pub fn indirect_dispatch() -> fn(&str) -> usize {\n    compute_token\n}\n",
+        )
+        .expect("write src/caller.rs");
+
+        let graph = CodeGraph::open_in_memory().expect("open graph");
+        graph.index_directory(temp_dir.path()).expect("index");
+        assert!(
+            graph
+                .find_callers("compute_token")
+                .expect("find_callers before lsp")
+                .is_empty()
+        );
+
+        let caller_abs = temp_dir
+            .path()
+            .join("src")
+            .join("caller.rs")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let caller_uri = if caller_abs.starts_with('/') {
+            format!("file://{caller_abs}")
+        } else {
+            format!("file:///{caller_abs}")
+        };
+
+        let locations = vec![
+            // Declaration inside src/target.rs should not create a self-edge.
+            LspLocation {
+                uri: "file:///workspace/src/target.rs".to_string(),
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 7,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 20,
+                    },
+                },
+            },
+            // Line 1 (0-based) => 1-based line 2 inside indirect_dispatch.
+            LspLocation {
+                uri: caller_uri,
+                range: LspRange {
+                    start: LspPosition {
+                        line: 1,
+                        character: 4,
+                    },
+                    end: LspPosition {
+                        line: 1,
+                        character: 17,
+                    },
+                },
+            },
+        ];
+
+        let inserted = graph
+            .ingest_lsp_references("compute_token", &locations)
+            .expect("ingest lsp references");
+        assert_eq!(inserted, 1);
+
+        // Idempotent on re-ingestion.
+        let inserted_again = graph
+            .ingest_lsp_references("compute_token", &locations)
+            .expect("re-ingest lsp references");
+        assert_eq!(inserted_again, 0);
+
+        let callers = graph.find_callers("compute_token").expect("find_callers");
+        assert_eq!(callers.len(), 1);
+        assert_eq!(callers[0].name, "indirect_dispatch");
+
+        let impact = graph
+            .get_change_impact("compute_token", 4)
+            .expect("get_change_impact");
+        assert!(
+            impact
+                .affected_symbols
+                .contains(&"indirect_dispatch".to_string())
+        );
+        assert!(impact.affected_files.contains(&"src/caller.rs".to_string()));
+    }
 }

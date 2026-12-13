@@ -4,9 +4,10 @@ use crate::error::BridgeError;
 use crate::supervisor::SubprocessSupervisor;
 use crate::tools::{read_handoff_summary, run_forge_verify, run_verify_ledger};
 use agent_client_protocol::v1::schema as acp;
-use barq_codegraph::{CodeGraph, CompressionLevel};
+use barq_codegraph::{CodeGraph, CompressionLevel, LspStdioClient};
 use barq_harness::{
-    EditIntent, LspTextEdit, apply_lsp_text_edits, render_hashlines, select_edit_route,
+    EditIntent, LspPosition, LspRange, LspTextEdit, apply_lsp_text_edits, render_hashlines,
+    select_edit_route,
 };
 use barq_memory::{BarqMemory, DEFAULT_STATE_MAX_BYTES, SessionStartContext};
 use barq_router::{
@@ -130,6 +131,20 @@ pub struct EvalScorecardOutput {
 struct LspApplyEditsRequest {
     source: String,
     edits: Vec<LspTextEdit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LspRenamePreviewRequest {
+    program: String,
+    #[serde(default)]
+    args: Vec<String>,
+    root_uri: String,
+    file_uri: String,
+    language_id: String,
+    source: String,
+    line: u32,
+    character: u32,
+    new_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -663,6 +678,48 @@ impl AcpServer {
             }))?);
         }
 
+        if let Some(raw_json) = trimmed.strip_prefix("/lsp-rename-preview ") {
+            let req: LspRenamePreviewRequest = serde_json::from_str(raw_json.trim())?;
+            let args_refs: Vec<&str> = req.args.iter().map(String::as_str).collect();
+            let mut client = LspStdioClient::spawn(&req.program, &args_refs, &req.root_uri).await?;
+            client.initialize().await?;
+            client
+                .did_open(&req.file_uri, &req.language_id, &req.source)
+                .await?;
+            let workspace_edit = client
+                .rename(&req.file_uri, req.line, req.character, &req.new_name)
+                .await?;
+            let diagnostics = client.drain_diagnostics().await?;
+            client.shutdown().await?;
+
+            let mut edits: Vec<LspTextEdit> = Vec::new();
+            if let Some(file_edits) = workspace_edit.changes.get(&req.file_uri) {
+                for edit in file_edits {
+                    edits.push(convert_lsp_text_edit(edit));
+                }
+            }
+            for doc_edit in &workspace_edit.document_changes {
+                if doc_edit.text_document.uri == req.file_uri {
+                    for edit in &doc_edit.edits {
+                        edits.push(convert_lsp_text_edit(edit));
+                    }
+                }
+            }
+
+            let edits_applied = edits.len();
+            let updated_source = apply_lsp_text_edits(&req.source, &edits)?;
+            let diagnostics_count: usize = diagnostics
+                .iter()
+                .map(|published| published.diagnostics.len())
+                .sum();
+
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "updated_source": updated_source,
+                "edits_applied": edits_applied,
+                "diagnostics_count": diagnostics_count,
+            }))?);
+        }
+
         if let Some(raw_json) = trimmed.strip_prefix("/preview-edit ") {
             let req: PreviewEditRequest = serde_json::from_str(raw_json.trim())?;
             let location = HostFilesystemLocation::capture(repo_root, Path::new(&req.file_path))?;
@@ -716,6 +773,7 @@ impl AcpServer {
                 "/steer <instruction>",
                 "/eval-scorecard <json>",
                 "/lsp-apply-edits <json>",
+                "/lsp-rename-preview <json>",
                 "/preview-edit <json>",
                 "/sandbox-doctor",
                 "/sandbox-run <program> [args...]",
@@ -902,6 +960,22 @@ fn extract_prompt_text(blocks: &[acp::ContentBlock]) -> String {
         }
     }
     parts.join("\n")
+}
+
+fn convert_lsp_text_edit(edit: &barq_codegraph::LspTextEdit) -> LspTextEdit {
+    LspTextEdit {
+        range: LspRange {
+            start: LspPosition {
+                line: edit.range.start.line,
+                character: edit.range.start.character,
+            },
+            end: LspPosition {
+                line: edit.range.end.line,
+                character: edit.range.end.character,
+            },
+        },
+        new_text: edit.new_text.clone(),
+    }
 }
 
 async fn write_result<W: AsyncWrite + Unpin, T: Serialize>(

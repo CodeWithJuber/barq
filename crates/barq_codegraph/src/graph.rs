@@ -95,6 +95,7 @@ impl CodeGraph {
                 caller_id TEXT NOT NULL,
                 caller_name TEXT NOT NULL,
                 callee_name TEXT NOT NULL,
+                edge_kind TEXT NOT NULL DEFAULT 'ast_call',
                 PRIMARY KEY (caller_id, callee_name)
             );",
             "CREATE INDEX IF NOT EXISTS idx_edges_callee ON edges(callee_name);",
@@ -111,6 +112,13 @@ impl CodeGraph {
             );",
         ] {
             self.conn.exec(ddl)?()?;
+        }
+        let edge_columns: Vec<(i32, String, String, i32, Option<String>, i32)> =
+            self.conn.select("PRAGMA table_info(edges)")?()?;
+        if !edge_columns.iter().any(|(_, name, ..)| name == "edge_kind") {
+            self.conn
+                .exec("ALTER TABLE edges ADD COLUMN edge_kind TEXT NOT NULL DEFAULT 'ast_call'")?(
+            )?;
         }
         Ok(())
     }
@@ -198,7 +206,7 @@ impl CodeGraph {
         )?;
         let mut insert_edge = Statement::prepare(
             &self.conn,
-            "INSERT OR IGNORE INTO edges (caller_id, caller_name, callee_name) VALUES (?, ?, ?)",
+            "INSERT OR IGNORE INTO edges (caller_id, caller_name, callee_name, edge_kind) VALUES (?, ?, ?, 'ast_call')",
         )?;
 
         for symbol in &parsed.symbols {
@@ -286,6 +294,64 @@ impl CodeGraph {
             "INSERT OR IGNORE INTO test_coverage (symbol_name, test_file) VALUES (?, ?)",
         )?((symbol_name, test_file))?;
         Ok(())
+    }
+
+    /// Resolves LSP `textDocument/references` locations into verified `lsp_ref` edges.
+    pub fn ingest_lsp_references(
+        &self,
+        target_symbol: &str,
+        locations: &[crate::lsp_client::LspLocation],
+    ) -> Result<usize, CodeGraphError> {
+        let target_ids: Vec<String> = self
+            .conn
+            .select_bound::<&str, String>("SELECT id FROM symbols WHERE name = ?")?(
+            target_symbol
+        )?;
+        if target_ids.is_empty() || locations.is_empty() {
+            return Ok(0);
+        }
+
+        let indexed_files: Vec<String> =
+            self.conn
+                .select::<String>("SELECT DISTINCT file_path FROM symbols")?()?;
+        if indexed_files.is_empty() {
+            return Ok(0);
+        }
+
+        let mut edges_inserted = 0usize;
+        for location in locations {
+            let normalized_uri = normalize_lsp_uri(&location.uri);
+            let matched_files = match_indexed_file_paths(&indexed_files, &normalized_uri);
+            if matched_files.is_empty() {
+                continue;
+            }
+
+            let line = location.range.start.line.saturating_add(1) as i32;
+            for file_path in matched_files {
+                let callers: Vec<(String, String)> = self.conn.select_bound::<(&str, i32, i32), (String, String)>(
+                    "SELECT id, name FROM symbols WHERE file_path = ? AND start_line <= ? AND end_line >= ?",
+                )?((file_path.as_str(), line, line))?;
+
+                for (caller_id, caller_name) in callers {
+                    if target_ids.contains(&caller_id) || caller_name == target_symbol {
+                        continue;
+                    }
+                    let already_exists: Option<i64> =
+                        self.conn.select_row_bound::<(&str, &str), i64>(
+                            "SELECT 1 FROM edges WHERE caller_id = ? AND callee_name = ? LIMIT 1",
+                        )?((caller_id.as_str(), target_symbol))?;
+                    if already_exists.is_some() {
+                        continue;
+                    }
+                    self.conn.exec_bound::<(&str, &str, &str)>(
+                        "INSERT OR IGNORE INTO edges (caller_id, caller_name, callee_name, edge_kind) VALUES (?, ?, ?, 'lsp_ref')",
+                    )?((caller_id.as_str(), caller_name.as_str(), target_symbol))?;
+                    edges_inserted += 1;
+                }
+            }
+        }
+
+        Ok(edges_inserted)
     }
 
     /// Transitive blast radius via SQLite recursive CTE with explicit cycle detection.
@@ -489,4 +555,44 @@ fn sanitize_fts_query(query: &str) -> String {
         .map(|token| format!("\"{token}\""))
         .collect();
     tokens.join(" OR ")
+}
+
+fn normalize_lsp_uri(uri: &str) -> String {
+    let stripped = uri.strip_prefix("file://").unwrap_or(uri);
+    let normalized = stripped.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        normalized[1..].to_string()
+    } else {
+        normalized
+    }
+}
+
+fn match_indexed_file_paths(indexed_files: &[String], normalized_uri: &str) -> Vec<String> {
+    let exact: Vec<String> = indexed_files
+        .iter()
+        .filter(|file_path| file_path.replace('\\', "/") == normalized_uri)
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+
+    let mut suffix_matches: Vec<(usize, String)> = indexed_files
+        .iter()
+        .filter_map(|file_path| {
+            let norm_file = file_path.replace('\\', "/");
+            let trimmed = norm_file.trim_start_matches('/');
+            if !trimmed.is_empty() && normalized_uri.ends_with(&format!("/{trimmed}")) {
+                Some((trimmed.len(), file_path.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let Some(max_len) = suffix_matches.iter().map(|(len, _)| *len).max() else {
+        return Vec::new();
+    };
+    suffix_matches.retain(|(len, _)| *len == max_len);
+    suffix_matches.into_iter().map(|(_, path)| path).collect()
 }

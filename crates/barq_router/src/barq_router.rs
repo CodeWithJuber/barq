@@ -21,8 +21,8 @@ pub use eval::{
     HIKMAH_CALIBRATION_MIN_OUTCOMES, evaluate_suite, score_calibration,
 };
 pub use http_provider::{
-    ChatCompletionResponse, HttpLocalModelProvider, InlineCompletionResponse,
-    OpenAiCompatHttpClient,
+    AnthropicCompatHttpClient, ChatCompletionResponse, HttpLocalModelProvider,
+    InlineCompletionResponse, OpenAiCompatHttpClient, UnifiedModelRouter,
 };
 pub use keychain::{
     AsyncOsKeychain, CredentialBackend, LocalVaultFallback, VerifiedCredentialStore,
