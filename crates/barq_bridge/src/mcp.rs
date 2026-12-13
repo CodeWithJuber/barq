@@ -145,11 +145,7 @@ impl McpStdioClient {
         Ok(())
     }
 
-    async fn notify(
-        &mut self,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<(), BridgeError> {
+    async fn notify(&mut self, method: &str, params: serde_json::Value) -> Result<(), BridgeError> {
         let notification = JsonRpcNotification {
             jsonrpc: "2.0",
             method,
@@ -201,11 +197,8 @@ impl McpStdioClient {
                     continue;
                 }
                 let envelope: JsonRpcResponseEnvelope = serde_json::from_str(trimmed)?;
-                let matches_id = envelope
-                    .id
-                    .as_ref()
-                    .and_then(serde_json::Value::as_u64)
-                    == Some(request_id);
+                let matches_id =
+                    envelope.id.as_ref().and_then(serde_json::Value::as_u64) == Some(request_id);
                 if !matches_id {
                     // Ignore asynchronous server notifications while awaiting the matching response.
                     continue;
@@ -273,10 +266,15 @@ for raw in sys.stdin:
         let script_path = write_mock_mcp_script(temp_dir.path(), "Echo safely");
         let pin_path = temp_dir.path().join("pins.json");
 
+        #[cfg(windows)]
+        const PYTHON_BIN: &str = "python";
+        #[cfg(not(windows))]
+        const PYTHON_BIN: &str = "python3";
+
         let spec = SubprocessSpec {
             id: "mock-mcp".to_string(),
             kind: SubprocessKind::CustomMcp,
-            command: "python3".to_string(),
+            command: PYTHON_BIN.to_string(),
             args: vec![script_path.to_string_lossy().to_string()],
             working_dir: temp_dir.path().to_path_buf(),
             env: BTreeMap::new(),
@@ -334,4 +332,3 @@ for raw in sys.stdin:
         third_client.shutdown().await.expect("clean shutdown");
     }
 }
-

@@ -430,11 +430,17 @@ while True:
 
     #[tokio::test]
     async fn lsp_stdio_client_lifecycle_and_diagnostics_roundtrip() {
+        #[cfg(windows)]
+        const PYTHON_BIN: &str = "python";
+        #[cfg(not(windows))]
+        const PYTHON_BIN: &str = "python3";
+
         let root_uri = "file:///tmp/barq-lsp-test";
         let file_uri = "file:///tmp/barq-lsp-test/src/lib.rs";
-        let mut client = LspStdioClient::spawn("python3", &["-u", "-c", MOCK_LSP_PYTHON], root_uri)
-            .await
-            .expect("spawn mock lsp");
+        let mut client =
+            LspStdioClient::spawn(PYTHON_BIN, &["-u", "-c", MOCK_LSP_PYTHON], root_uri)
+                .await
+                .expect("spawn mock lsp");
 
         let init_caps = client.initialize().await.expect("initialize succeeds");
         assert!(init_caps["capabilities"]["renameProvider"] == true);

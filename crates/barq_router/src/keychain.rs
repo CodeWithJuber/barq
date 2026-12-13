@@ -537,15 +537,18 @@ mod tests {
             Err(RouterError::KeychainVerificationFailed { .. })
         ));
 
-        let empty_readback = AsyncOsKeychain::with_binary("/usr/bin/true");
-        let empty_err = empty_readback
-            .store_and_verify("barq", "openai", "sk-test-123")
-            .await;
-        assert!(matches!(
-            empty_err,
-            Err(RouterError::KeychainVerificationFailed { ref detail, .. })
-                if detail.contains("empty output")
-        ));
+        #[cfg(unix)]
+        {
+            let empty_readback = AsyncOsKeychain::with_binary("/usr/bin/true");
+            let empty_err = empty_readback
+                .store_and_verify("barq", "openai", "sk-test-123")
+                .await;
+            assert!(matches!(
+                empty_err,
+                Err(RouterError::KeychainVerificationFailed { ref detail, .. })
+                    if detail.contains("empty output")
+            ));
+        }
     }
 
     #[cfg(unix)]

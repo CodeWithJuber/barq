@@ -353,6 +353,11 @@ for raw in sys.stdin:
 "#;
     std::fs::write(&script_path, script).expect("write mock mcp script");
 
+    #[cfg(windows)]
+    const PYTHON_BIN: &str = "python";
+    #[cfg(not(windows))]
+    const PYTHON_BIN: &str = "python3";
+
     let barq_dir = repo_root.join(".barq");
     std::fs::create_dir_all(&barq_dir).expect("create .barq dir");
     let bridge_config = barq_bridge::BridgeConfig {
@@ -361,7 +366,7 @@ for raw in sys.stdin:
         subprocesses: vec![barq_bridge::SubprocessSpec {
             id: "mock-mcp".to_string(),
             kind: barq_bridge::SubprocessKind::CustomMcp,
-            command: "python3".to_string(),
+            command: PYTHON_BIN.to_string(),
             args: vec![
                 script_path.to_string_lossy().into_owned(),
                 state_path.to_string_lossy().into_owned(),

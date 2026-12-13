@@ -18,6 +18,7 @@ pub use runner::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
     use tempfile::TempDir;
 

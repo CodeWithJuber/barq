@@ -58,8 +58,8 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake pkg-config libssl-dev libasound2-dev libwayland-dev libxkbcommon-dev bubblewrap
+          ./script/linux
+          sudo apt-get install -y bubblewrap
       - name: Build barq GUI, barq-daemon, and barq-cli
         run: |
           cargo build --release --target ${{ matrix.target }} -p barq_bridge --bin barq-daemon
