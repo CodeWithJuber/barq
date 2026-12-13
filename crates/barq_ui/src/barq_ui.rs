@@ -2,6 +2,7 @@ use gpui::{AppContext as _, BorrowAppContext as _};
 
 pub mod badges;
 pub mod cockpit;
+pub mod daemon_client;
 pub mod sdd;
 
 pub use badges::{BadgeVerifyVerdict, GovernanceBadgeView};
@@ -9,6 +10,7 @@ pub use cockpit::{
     AgentRunState, BarqCockpitView, CockpitDaemonSnapshot, CockpitState, ConflictQueueItem,
     ConflictResolution, ExternalControlGate, SpendCacheMeter, WorktreeActionState, WorktreeCard,
 };
+pub use daemon_client::BarqDaemonClient;
 pub use sdd::{
     EarsRequirement, SddSpecDocument, SddSpecPaneView, SddTaskNode, SprintContractRole,
     TaskComplexity, WorkflowMode, select_workflow_mode,

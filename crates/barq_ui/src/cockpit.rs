@@ -1,11 +1,13 @@
 use crate::badges::{BadgeVerifyVerdict, GovernanceBadgeView};
+use crate::daemon_client::BarqDaemonClient;
 use crate::{PauseActiveAgent, StopActiveAgent};
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled, Window, div, px, rgb,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -151,7 +153,7 @@ pub struct CockpitDaemonSnapshot {
     pub control_state: Option<AgentRunState>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CockpitState {
     pub meter: SpendCacheMeter,
     pub control: ExternalControlGate,
@@ -159,6 +161,10 @@ pub struct CockpitState {
     pub conflicts: Vec<ConflictQueueItem>,
     pub pending_steers: Vec<String>,
     pub last_control_error: Option<String>,
+    #[serde(default)]
+    pub repo_root: Option<PathBuf>,
+    #[serde(default)]
+    pub last_refresh_status: Option<String>,
 }
 
 impl CockpitState {
@@ -284,6 +290,67 @@ impl Render for BarqCockpitView {
                             .child(format!("{:?}", self.state.control.state))
                             .child(
                                 div()
+                                    .id("cockpit-refresh")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x1f6feb))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        let repo_root = this
+                                            .state
+                                            .repo_root
+                                            .clone()
+                                            .or_else(|| std::env::current_dir().ok())
+                                            .unwrap_or_else(|| PathBuf::from("."));
+                                        cx.spawn(async move |this, cx| {
+                                            let fetched = cx
+                                                .background_spawn(async move {
+                                                    let client = BarqDaemonClient::discover();
+                                                    if tokio::runtime::Handle::try_current().is_ok() {
+                                                        client.fetch_cockpit_snapshot(&repo_root).await
+                                                    } else {
+                                                        match tokio::runtime::Builder::new_current_thread()
+                                                            .enable_all()
+                                                            .build()
+                                                        {
+                                                            Ok(runtime) => runtime.block_on(
+                                                                client.fetch_cockpit_snapshot(&repo_root),
+                                                            ),
+                                                            Err(error) => Err(format!(
+                                                                "failed to build tokio runtime: {error}"
+                                                            )),
+                                                        }
+                                                    }
+                                                })
+                                                .await;
+
+                                            if let Err(error) = this.update(cx, |view, cx| {
+                                                match fetched {
+                                                    Ok(snapshot) => {
+                                                        view.state.apply_daemon_snapshot(snapshot);
+                                                        view.state.last_refresh_status =
+                                                            Some("refreshed".to_string());
+                                                    }
+                                                    Err(err) => {
+                                                        view.state.last_refresh_status =
+                                                            Some(format!("refresh error: {err}"));
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }) {
+                                                eprintln!(
+                                                    "barq_ui: failed to update cockpit view on refresh: {error:#}"
+                                                );
+                                            }
+                                        })
+                                        .detach();
+                                    }))
+                                    .child("Refresh"),
+                            )
+                            .child(
+                                div()
                                     .id("cockpit-pause-resume")
                                     .px(px(8.0))
                                     .py(px(4.0))
@@ -348,6 +415,27 @@ impl Render for BarqCockpitView {
                     .bg(rgb(0x3d1c1e))
                     .text_color(rgb(0xf85149))
                     .child(format!("Control notice: {error}")),
+            );
+        }
+
+        if let Some(status) = &self.state.last_refresh_status {
+            let is_error = status.starts_with("refresh error:");
+            root = root.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(if is_error {
+                        rgb(0x3d1c1e)
+                    } else {
+                        rgb(0x162b1f)
+                    })
+                    .text_color(if is_error {
+                        rgb(0xf85149)
+                    } else {
+                        rgb(0x3fb950)
+                    })
+                    .child(format!("Daemon status: {status}")),
             );
         }
 

@@ -500,6 +500,37 @@ impl AgentServerStore {
             }
         }
 
+        let barq_agent_id = AgentId("barq-daemon".into());
+        if !self.external_agents.contains_key(&barq_agent_id) {
+            #[cfg(windows)]
+            let barq_binary_name = "barq-daemon.exe";
+            #[cfg(not(windows))]
+            let barq_binary_name = "barq-daemon";
+
+            let barq_binary_path = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|parent| parent.join(barq_binary_name)))
+                .filter(|candidate| candidate.is_file())
+                .unwrap_or_else(|| PathBuf::from("barq-daemon"));
+
+            self.external_agents.insert(
+                barq_agent_id,
+                ExternalAgentEntry::new(
+                    Box::new(LocalCustomAgent {
+                        command: AgentServerCommand {
+                            path: barq_binary_path,
+                            args: vec!["serve".to_string()],
+                            env: Default::default(),
+                        },
+                        project_environment: project_environment.clone(),
+                    }) as Box<dyn ExternalAgentServer>,
+                    ExternalAgentSource::Custom,
+                    None,
+                    Some("Barq Agent".into()),
+                ),
+            );
+        }
+
         // For each rebuilt versioned agent, compare the version. If it
         // changed, notify the active connection to reconnect. Otherwise,
         // transfer the channel to the new entry so future updates can use it.

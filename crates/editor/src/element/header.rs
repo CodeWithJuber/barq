@@ -13,7 +13,7 @@ use gpui::{
     linear_color_stop, linear_gradient, point, px, size,
 };
 use language::language_settings::ShowWhitespaceSetting;
-use multi_buffer::{Anchor, ExcerptBoundaryInfo, MultiBuffer};
+use multi_buffer::{Anchor, ExcerptBoundaryInfo, LeanWarning, MultiBuffer, VerifyVerdict};
 use project::Entry;
 use settings::{RelativeLineNumbers, Settings};
 use smallvec::SmallVec;
@@ -660,6 +660,7 @@ pub(crate) fn render_buffer_header(
     let editor_handle: &dyn ItemHandle = editor;
     let multibuffer_snapshot = multi_buffer.snapshot(cx);
     let buffer = for_excerpt.buffer(&multibuffer_snapshot);
+    let governance_badge = multibuffer_snapshot.governance_badge(buffer_id).cloned();
 
     let breadcrumbs = if is_selected {
         editor_read.breadcrumbs_inner(cx)
@@ -953,6 +954,78 @@ pub(crate) fn render_buffer_header(
                                         added as usize,
                                         removed as usize,
                                     )))
+                                })
+                                .when_some(governance_badge, |this, badge| {
+                                    let status = cx.theme().status();
+                                    let theme_colors = cx.theme().colors();
+                                    let (verdict_text, verdict_bg, verdict_border) =
+                                        match badge.verify {
+                                            VerifyVerdict::Pass => (
+                                                status.success,
+                                                status.success.opacity(0.15),
+                                                status.success_border.opacity(0.6),
+                                            ),
+                                            VerifyVerdict::Fail => (
+                                                status.error,
+                                                status.error.opacity(0.15),
+                                                status.error_border.opacity(0.6),
+                                            ),
+                                            VerifyVerdict::Incomplete => (
+                                                status.warning,
+                                                status.warning.opacity(0.15),
+                                                status.warning_border.opacity(0.6),
+                                            ),
+                                            VerifyVerdict::NotConfigured => (
+                                                theme_colors.text_muted,
+                                                theme_colors.element_background,
+                                                theme_colors.border.opacity(0.6),
+                                            ),
+                                        };
+                                    let lean_warning_label =
+                                        badge.lean.as_ref().and_then(LeanWarning::badge_label);
+
+                                    this.child(
+                                        h_flex()
+                                            .id((
+                                                "buffer-header-governance-badge",
+                                                buffer_id.to_proto(),
+                                            ))
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(verdict_border)
+                                                    .bg(verdict_bg)
+                                                    .child(
+                                                        Label::new(badge.verify.badge_label())
+                                                            .size(LabelSize::XSmall)
+                                                            .color(Color::Custom(verdict_text)),
+                                                    ),
+                                            )
+                                            .when_some(lean_warning_label, |row, warning_label| {
+                                                row.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(
+                                                            status.warning_border.opacity(0.6),
+                                                        )
+                                                        .bg(status.warning.opacity(0.15))
+                                                        .child(
+                                                            Label::new(warning_label)
+                                                                .size(LabelSize::XSmall)
+                                                                .color(Color::Custom(
+                                                                    status.warning,
+                                                                )),
+                                                        ),
+                                                )
+                                            }),
+                                    )
                                 })
                                 .when(show_open_file_button, |this| {
                                     this.child(

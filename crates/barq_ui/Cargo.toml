@@ -20,6 +20,7 @@ gpui.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true
