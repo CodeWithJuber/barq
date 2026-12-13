@@ -5,7 +5,7 @@ name = "zed"
 version = "1.34.0"
 publish.workspace = true
 license = "GPL-3.0-or-later"
-default-run = "zed"
+default-run = "barq"
 
 [lints]
 workspace = true
@@ -54,7 +54,7 @@ visual-tests = [
 ]
 
 [[bin]]
-name = "zed"
+name = "barq"
 path = "src/main.rs"
 
 [[bin]]

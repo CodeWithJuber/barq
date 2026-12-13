@@ -76,4 +76,5 @@ jobs:
         run: |
           cargo test -p multi_buffer governance
           cargo check -p agent_servers
-          cargo check -p cli --bin barq
+          cargo check -p cli --bin barq-cli --bin cli
+          cargo check -p zed --bin barq

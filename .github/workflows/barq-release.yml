@@ -60,31 +60,35 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake pkg-config libssl-dev libasound2-dev libwayland-dev libxkbcommon-dev bubblewrap
-      - name: Build barq-daemon & barq CLI
+      - name: Build barq GUI, barq-daemon, and barq-cli
         run: |
           cargo build --release --target ${{ matrix.target }} -p barq_bridge --bin barq-daemon
-          cargo build --release --target ${{ matrix.target }} -p cli --bin barq
+          cargo build --release --target ${{ matrix.target }} -p cli --bin barq-cli
+          cargo build --release --target ${{ matrix.target }} -p zed --bin barq
       - name: Package macOS DMG
         if: matrix.artifact_kind == 'macos-dmg'
         run: |
           mkdir -p dist/Barq.app/Contents/MacOS
-          cp target/${{ matrix.target }}/release/barq-daemon dist/Barq.app/Contents/MacOS/
           cp target/${{ matrix.target }}/release/barq dist/Barq.app/Contents/MacOS/
+          cp target/${{ matrix.target }}/release/barq-daemon dist/Barq.app/Contents/MacOS/
+          cp target/${{ matrix.target }}/release/barq-cli dist/Barq.app/Contents/MacOS/
           hdiutil create -volname "Barq" -srcfolder dist/Barq.app -ov -format UDZO "dist/Barq-${{ matrix.target }}.dmg"
       - name: Package Linux tarball
         if: matrix.artifact_kind == 'linux-bundle'
         run: |
           mkdir -p dist/barq-${{ matrix.target }}
-          cp target/${{ matrix.target }}/release/barq-daemon dist/barq-${{ matrix.target }}/
           cp target/${{ matrix.target }}/release/barq dist/barq-${{ matrix.target }}/
+          cp target/${{ matrix.target }}/release/barq-daemon dist/barq-${{ matrix.target }}/
+          cp target/${{ matrix.target }}/release/barq-cli dist/barq-${{ matrix.target }}/
           tar -C dist -czf "dist/barq-${{ matrix.target }}.tar.gz" "barq-${{ matrix.target }}"
       - name: Package Windows archive
         if: matrix.artifact_kind == 'windows-installer'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "dist\barq-${{ matrix.target }}"
-          Copy-Item "target\${{ matrix.target }}\release\barq-daemon.exe" "dist\barq-${{ matrix.target }}\"
           Copy-Item "target\${{ matrix.target }}\release\barq.exe" "dist\barq-${{ matrix.target }}\"
+          Copy-Item "target\${{ matrix.target }}\release\barq-daemon.exe" "dist\barq-${{ matrix.target }}\"
+          Copy-Item "target\${{ matrix.target }}\release\barq-cli.exe" "dist\barq-${{ matrix.target }}\"
           Compress-Archive -Path "dist\barq-${{ matrix.target }}\*" -DestinationPath "dist\barq-${{ matrix.target }}.zip"
       - uses: actions/upload-artifact@v4
         with:

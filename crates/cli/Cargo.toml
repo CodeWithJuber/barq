@@ -18,7 +18,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[bin]]
-name = "barq"
+name = "barq-cli"
 path = "src/barq_main.rs"
 required-features = ["cli"]
 test = false

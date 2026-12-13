@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+PROFILE="debug"
+CARGO_FLAG=""
+if [[ "${1:-}" == "--release" ]]; then
+  PROFILE="release"
+  CARGO_FLAG="--release"
+elif [[ "${1:-}" == "--debug" || -z "${1:-}" ]]; then
+  PROFILE="debug"
+  CARGO_FLAG=""
+else
+  echo "Usage: $0 [--debug|--release]" >&2
+  exit 1
+fi
+
+if ! xcrun --find metal >/dev/null 2>&1; then
+  echo "error: Apple Metal shader compiler ('xcrun metal') not found." >&2
+  echo "Install full Xcode, then run:" >&2
+  echo "  sudo xcode-select -s /Applications/Xcode.app/Contents/Developer" >&2
+  echo "  xcodebuild -downloadComponent MetalToolchain" >&2
+  exit 1
+fi
+
+echo "==> Building Barq GUI (barq), CLI (barq-cli), and Daemon (barq-daemon) [${PROFILE}]..."
+cargo build ${CARGO_FLAG} -p zed --bin barq
+cargo build ${CARGO_FLAG} -p cli --bin barq-cli
+cargo build ${CARGO_FLAG} -p barq_bridge --bin barq-daemon
+
+TARGET_BIN_DIR="$ROOT_DIR/target/${PROFILE}"
+APP_BUNDLE="$ROOT_DIR/target/barq/Barq.app"
+CONTENTS_DIR="$APP_BUNDLE/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+rm -rf "$APP_BUNDLE"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+
+cp "$TARGET_BIN_DIR/barq" "$MACOS_DIR/barq"
+cp "$TARGET_BIN_DIR/barq-cli" "$MACOS_DIR/barq-cli"
+cp "$TARGET_BIN_DIR/barq-daemon" "$MACOS_DIR/barq-daemon"
+chmod +x "$MACOS_DIR/barq" "$MACOS_DIR/barq-cli" "$MACOS_DIR/barq-daemon"
+
+ICON_PLIST_ENTRY=""
+ICON_SRC="$ROOT_DIR/crates/zed/resources/app-icon.png"
+if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+  ICONSET_DIR="$ROOT_DIR/target/barq/AppIcon.iconset"
+  rm -rf "$ICONSET_DIR"
+  mkdir -p "$ICONSET_DIR"
+  if sips -z 16 16 "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null 2>&1 \
+    && sips -z 32 32 "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null 2>&1 \
+    && sips -z 32 32 "$ICON_SRC" --out "$ICONSET_DIR/icon_32x32.png" >/dev/null 2>&1 \
+    && sips -z 64 64 "$ICON_SRC" --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null 2>&1 \
+    && sips -z 128 128 "$ICON_SRC" --out "$ICONSET_DIR/icon_128x128.png" >/dev/null 2>&1 \
+    && sips -z 256 256 "$ICON_SRC" --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null 2>&1 \
+    && sips -z 256 256 "$ICON_SRC" --out "$ICONSET_DIR/icon_256x256.png" >/dev/null 2>&1 \
+    && sips -z 512 512 "$ICON_SRC" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null 2>&1 \
+    && iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns" >/dev/null 2>&1; then
+    ICON_PLIST_ENTRY=$'  <key>CFBundleIconFile</key>\n  <string>AppIcon</string>'
+  fi
+  rm -rf "$ICONSET_DIR"
+fi
+
+cat > "$CONTENTS_DIR/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Barq</string>
+  <key>CFBundleDisplayName</key>
+  <string>Barq</string>
+  <key>CFBundleExecutable</key>
+  <string>barq</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.codewithjuber.Barq-Dev</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+${ICON_PLIST_ENTRY}
+</dict>
+</plist>
+EOF
+
+echo "==> Built Barq.app at: $APP_BUNDLE"
+echo "    Launch Barq IDE: open \"$APP_BUNDLE\""
