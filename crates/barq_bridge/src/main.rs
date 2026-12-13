@@ -7,10 +7,10 @@ use barq_bridge::{
 use barq_codegraph::{CodeGraph, CompressionLevel};
 use barq_memory::{BarqMemory, DEFAULT_STATE_MAX_BYTES};
 use barq_router::{AsyncOsKeychain, CacheAuditor, HardBudgetBreaker, RouterError};
-use barq_sandbox::{SandboxPolicy, probe_sandbox_support, run_sandboxed};
+use barq_sandbox::{HostFilesystemLocation, SandboxPolicy, probe_sandbox_support, run_sandboxed};
 use barq_worktree::ParallelWorktreeManager;
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -138,6 +138,25 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Preview an edit's syntax validity and symbol additions/removals using CodeGraph.
+    PreviewEdit {
+        file: PathBuf,
+        #[arg(long)]
+        content_file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
+    let config_path = repo_root.join(".barq").join("bridge.json");
+    if config_path.is_file() {
+        let raw = std::fs::read_to_string(&config_path)?;
+        let config: BridgeConfig = serde_json::from_str(&raw)?;
+        Ok(config)
+    } else {
+        Ok(BridgeConfig::default_for_repo(repo_root))
+    }
 }
 
 #[tokio::main]
@@ -152,13 +171,17 @@ async fn main() -> Result<()> {
         Some(path) => path,
         None => std::env::current_dir()?,
     };
-    let mut config = BridgeConfig::default_for_repo(&repo_root);
-    if let Some(pin_file) = cli.pin_file {
-        config.pin_store_path = pin_file;
-    }
+    let pin_file_override = cli.pin_file;
+    let apply_pin_override = |mut config: BridgeConfig| {
+        if let Some(pin_file) = pin_file_override.as_ref() {
+            config.pin_store_path = pin_file.clone();
+        }
+        config
+    };
 
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
+            let config = apply_pin_override(load_bridge_config(&repo_root)?);
             let mut server = AcpServer::new(config)?;
             server.run_stdio().await?;
         }
@@ -206,6 +229,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::ProbeMcp { json } => {
+            let config = apply_pin_override(load_bridge_config(&repo_root)?);
             let mut pin_store = DigestPinStore::load(&config.pin_store_path)?;
             let mut supervisor = SubprocessSupervisor::from_config(&config);
             let probes = supervisor.probe_all(&mut pin_store).await?;
@@ -219,6 +243,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Status { json } => {
+            let config = apply_pin_override(load_bridge_config(&repo_root)?);
             let memory = BarqMemory::for_repo(&repo_root);
             let ledger = run_verify_ledger(&repo_root, None)?;
             let handoff_present = memory.state_store().read_raw()?.is_some();
@@ -261,6 +286,7 @@ async fn main() -> Result<()> {
             println!("memory_enabled={enabled}");
         }
         Command::Doctor { json } => {
+            let config = apply_pin_override(load_bridge_config(&repo_root)?);
             let sandbox = probe_sandbox_support();
             let ledger = run_verify_ledger(&repo_root, None)?;
             let memory = BarqMemory::for_repo(&repo_root);
@@ -467,6 +493,34 @@ async fn main() -> Result<()> {
                 println!(
                     "keychain-check: platform={} backend={} binary_present={} available={}",
                     platform, backend, binary_present, available
+                );
+            }
+        }
+        Command::PreviewEdit {
+            file,
+            content_file,
+            json,
+        } => {
+            let location = HostFilesystemLocation::capture(&repo_root, &file)?;
+            let rel_path = location
+                .canonical_path()
+                .strip_prefix(location.canonical_workspace())
+                .unwrap_or(location.canonical_path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            let proposed_content = std::fs::read_to_string(&content_file)?;
+            let db_path = repo_root.join(".barq").join("codegraph.sqlite");
+            let graph = CodeGraph::open_file(&db_path)?;
+            let preview = graph.preview_edit(&rel_path, &proposed_content)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&preview)?);
+            } else {
+                println!(
+                    "preview-edit {}: has_syntax_error={} added={:?} removed={:?}",
+                    preview.file_path,
+                    preview.has_syntax_error,
+                    preview.added_symbols,
+                    preview.removed_symbols
                 );
             }
         }

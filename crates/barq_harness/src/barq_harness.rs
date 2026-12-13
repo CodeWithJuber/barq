@@ -11,7 +11,10 @@ pub use edit_router::{
     apply_lsp_text_edits, line_hash, render_hashlines, select_edit_route,
 };
 pub use error::HarnessError;
-pub use loop_engine::{EditStepReport, HarnessPhase, HarnessStateMachine, VerifyOutcome};
+pub use loop_engine::{
+    EditPayload, EditStepReport, HarnessPhase, HarnessStateMachine, SixPhaseEditOutcome,
+    VerifyOutcome,
+};
 
 #[cfg(test)]
 mod tests {
@@ -307,6 +310,162 @@ mod tests {
         assert!(matches!(
             overlapping,
             Err(HarnessError::OverlappingLspEdits { .. })
+        ));
+    }
+
+    #[test]
+    fn six_phase_cycle_happy_path_observe_to_ship() {
+        let budget = HardBudgetBreaker::new(1.0, 5.0).expect("budget");
+        let mut machine = HarnessStateMachine::new(budget);
+        let source = "fn greet() -> &'static str {\n    \"hi\"\n}\n";
+        let line2_hash = line_hash("    \"hi\"");
+
+        let outcome = machine
+            .run_edit_and_verify_cycle(
+                EditIntent::LocalizedPatch,
+                "src/lib.rs",
+                source,
+                EditPayload::Hashline(vec![HashlineOp::Replace {
+                    line: 2,
+                    expected_hash: line2_hash,
+                    new_content: "    \"hello\"".to_string(),
+                }]),
+                &[],
+                0.05,
+                VerifyOutcome::Pass,
+                true,
+            )
+            .expect("happy path succeeds");
+
+        assert_eq!(outcome.route, EditRoute::Hashline);
+        assert_eq!(outcome.phase, HarnessPhase::Ship);
+        assert_eq!(outcome.verify_outcome, VerifyOutcome::Pass);
+        assert!(outcome.diagnostics_excerpt.is_empty());
+        assert!(outcome.updated_source.contains("\"hello\""));
+        assert_eq!(machine.phase(), HarnessPhase::Ship);
+    }
+
+    #[test]
+    fn six_phase_cycle_blocks_ship_on_verify_fail_and_retries_to_ship() {
+        let budget = HardBudgetBreaker::new(1.0, 5.0).expect("budget");
+        let mut machine = HarnessStateMachine::new(budget);
+        let source = "fn value() -> i32 {\n    1\n}\n";
+        let line2_hash = line_hash("    1");
+
+        let blocked = machine.run_edit_and_verify_cycle(
+            EditIntent::LocalizedPatch,
+            "src/lib.rs",
+            source,
+            EditPayload::Hashline(vec![HashlineOp::Replace {
+                line: 2,
+                expected_hash: line2_hash,
+                new_content: "    \"bad\"".to_string(),
+            }]),
+            &[],
+            0.02,
+            VerifyOutcome::Fail,
+            true,
+        );
+        assert!(matches!(
+            blocked,
+            Err(HarnessError::VerificationGateBlocked(_))
+        ));
+        assert_eq!(machine.phase(), HarnessPhase::Verify);
+
+        // Retry from Verify -> Mutate -> Verify(Pass) -> Ship.
+        let retry_source = "fn value() -> i32 {\n    \"bad\"\n}\n";
+        let retry_hash = line_hash("    \"bad\"");
+        let recovered = machine
+            .run_edit_and_verify_cycle(
+                EditIntent::LocalizedPatch,
+                "src/lib.rs",
+                retry_source,
+                EditPayload::Hashline(vec![HashlineOp::Replace {
+                    line: 2,
+                    expected_hash: retry_hash,
+                    new_content: "    42".to_string(),
+                }]),
+                &[],
+                0.02,
+                VerifyOutcome::Pass,
+                true,
+            )
+            .expect("retry succeeds");
+
+        assert_eq!(recovered.phase, HarnessPhase::Ship);
+        assert_eq!(recovered.verify_outcome, VerifyOutcome::Pass);
+        assert!(recovered.updated_source.contains("    42"));
+    }
+
+    #[test]
+    fn six_phase_cycle_trips_doom_loop_breaker_on_three_strikes() {
+        let budget = HardBudgetBreaker::new(1.0, 5.0).expect("budget");
+        let mut machine = HarnessStateMachine::new(budget);
+        let source = "fn broken() -> i32 { 0 }\n";
+        let lsp_edits = vec![LspTextEdit {
+            range: LspRange {
+                start: LspPosition {
+                    line: 0,
+                    character: 21,
+                },
+                end: LspPosition {
+                    line: 0,
+                    character: 22,
+                },
+            },
+            new_text: "\"x\"".to_string(),
+        }];
+        let repeated_diag = vec![LspDiagnostic {
+            file_path: "src/lib.rs".to_string(),
+            line: 1,
+            column: 22,
+            severity: DiagnosticSeverity::Error,
+            code: Some("E0308".to_string()),
+            message: "mismatched types".to_string(),
+        }];
+
+        let first = machine
+            .run_edit_and_verify_cycle(
+                EditIntent::SymbolRename,
+                "src/lib.rs",
+                source,
+                EditPayload::LspEdits(lsp_edits.clone()),
+                &repeated_diag,
+                0.01,
+                VerifyOutcome::Fail,
+                false,
+            )
+            .expect("strike 1 returns outcome");
+        assert_eq!(first.phase, HarnessPhase::Verify);
+        assert!(first.diagnostics_excerpt.contains("E0308"));
+
+        let second = machine
+            .run_edit_and_verify_cycle(
+                EditIntent::SymbolRename,
+                "src/lib.rs",
+                source,
+                EditPayload::LspEdits(lsp_edits.clone()),
+                &repeated_diag,
+                0.01,
+                VerifyOutcome::Fail,
+                false,
+            )
+            .expect("strike 2 returns outcome");
+        assert_eq!(second.phase, HarnessPhase::Verify);
+
+        let third = machine.run_edit_and_verify_cycle(
+            EditIntent::SymbolRename,
+            "src/lib.rs",
+            source,
+            EditPayload::LspEdits(lsp_edits),
+            &repeated_diag,
+            0.01,
+            VerifyOutcome::Fail,
+            false,
+        );
+        assert!(matches!(
+            third,
+            Err(HarnessError::DoomLoopTripped { strikes: 3, .. })
         ));
     }
 }

@@ -1,6 +1,10 @@
 use crate::diagnostics::{
     BreakerDecision, DoomLoopBreaker, LspDiagnostic, format_edit_diagnostics,
 };
+use crate::edit_router::{
+    EditIntent, EditRoute, HashlineOp, LspTextEdit, apply_hashline_edits, apply_lsp_text_edits,
+    select_edit_route,
+};
 use crate::error::HarnessError;
 use barq_router::HardBudgetBreaker;
 use serde::{Deserialize, Serialize};
@@ -29,6 +33,21 @@ pub enum VerifyOutcome {
 pub struct EditStepReport {
     pub diagnostics_excerpt: String,
     pub breaker: BreakerDecision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EditPayload {
+    Hashline(Vec<HashlineOp>),
+    LspEdits(Vec<LspTextEdit>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SixPhaseEditOutcome {
+    pub route: EditRoute,
+    pub updated_source: String,
+    pub diagnostics_excerpt: String,
+    pub phase: HarnessPhase,
+    pub verify_outcome: VerifyOutcome,
 }
 
 #[derive(Debug, Clone)]
@@ -125,5 +144,79 @@ impl HarnessStateMachine {
 
     pub fn record_verify_outcome(&mut self, outcome: VerifyOutcome) {
         self.verify_outcome = Some(outcome);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_edit_and_verify_cycle(
+        &mut self,
+        intent: EditIntent,
+        changed_file: &str,
+        source: &str,
+        payload: EditPayload,
+        diagnostics: &[LspDiagnostic],
+        estimated_cost_usd: f64,
+        verify_outcome: VerifyOutcome,
+        attempt_ship: bool,
+    ) -> Result<SixPhaseEditOutcome, HarnessError> {
+        self.preflight_llm_turn(estimated_cost_usd)?;
+
+        match self.phase {
+            HarnessPhase::Observe => {
+                self.advance(HarnessPhase::Constrain)?;
+                self.advance(HarnessPhase::Plan)?;
+                self.advance(HarnessPhase::Mutate)?;
+            }
+            HarnessPhase::Constrain => {
+                self.advance(HarnessPhase::Plan)?;
+                self.advance(HarnessPhase::Mutate)?;
+            }
+            HarnessPhase::Plan | HarnessPhase::Verify => {
+                self.advance(HarnessPhase::Mutate)?;
+            }
+            HarnessPhase::Mutate => {}
+            HarnessPhase::Ship => {
+                return Err(HarnessError::InvalidPhaseTransition {
+                    from: format!("{:?}", self.phase),
+                    to: format!("{:?}", HarnessPhase::Mutate),
+                });
+            }
+        }
+
+        let payload_chars: usize = match &payload {
+            EditPayload::Hashline(ops) => ops
+                .iter()
+                .map(|op| match op {
+                    HashlineOp::Replace { new_content, .. } => new_content.len(),
+                    HashlineOp::Delete { .. } => 16,
+                    HashlineOp::InsertAfter { new_lines, .. } => {
+                        new_lines.iter().map(String::len).sum()
+                    }
+                })
+                .sum(),
+            EditPayload::LspEdits(edits) => edits.iter().map(|edit| edit.new_text.len()).sum(),
+        };
+        let estimated_tokens = payload_chars.div_ceil(4).max(1);
+        let line_count = source.lines().count();
+        let route = select_edit_route(intent, estimated_tokens, line_count);
+
+        let updated_source = match &payload {
+            EditPayload::Hashline(ops) => apply_hashline_edits(source, ops)?,
+            EditPayload::LspEdits(edits) => apply_lsp_text_edits(source, edits)?,
+        };
+
+        let edit_report = self.record_edit_diagnostics(changed_file, diagnostics)?;
+        self.advance(HarnessPhase::Verify)?;
+        self.record_verify_outcome(verify_outcome);
+        if attempt_ship {
+            self.advance(HarnessPhase::Ship)?;
+        }
+
+        Ok(SixPhaseEditOutcome {
+            route,
+            updated_source,
+            diagnostics_excerpt: edit_report.diagnostics_excerpt,
+            phase: self.phase,
+            verify_outcome,
+        })
     }
 }

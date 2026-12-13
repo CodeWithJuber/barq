@@ -9,9 +9,10 @@ pub use error::SandboxError;
 pub use path_guard::HostFilesystemLocation;
 pub use policy::{SandboxPolicy, is_secret_env_name};
 pub use runner::{
-    SandboxDoctorReport, SandboxedOutput, SandboxedProxyRunReport, build_linux_bwrap_args,
-    build_macos_seatbelt_profile, build_macos_seatbelt_profile_with_proxy, probe_sandbox_support,
-    run_sandboxed, run_sandboxed_with_egress_proxy,
+    SandboxDoctorReport, SandboxedOutput, SandboxedProxyRunReport, WindowsAppContainerPlan,
+    build_linux_bwrap_args, build_linux_bwrap_args_with_proxy, build_macos_seatbelt_profile,
+    build_macos_seatbelt_profile_with_proxy, build_windows_appcontainer_plan,
+    probe_sandbox_support, run_sandboxed, run_sandboxed_with_egress_proxy,
 };
 
 #[cfg(test)]
@@ -250,5 +251,103 @@ mod tests {
         } else {
             upstream_task.abort();
         }
+    }
+
+    #[test]
+    fn linux_bwrap_args_enforce_network_isolation_protected_ro_binds_and_proxy_env() {
+        let workspace = TempDir::new().expect("workspace dir");
+        let sandbox_home = TempDir::new().expect("sandbox home");
+        let mut policy =
+            SandboxPolicy::for_workspace(workspace.path(), sandbox_home.path()).expect("policy");
+        policy.allow_network = false;
+
+        let no_proxy_args = build_linux_bwrap_args_with_proxy(&policy, None);
+        assert!(no_proxy_args.contains(&"--unshare-all".to_string()));
+        assert!(no_proxy_args.contains(&"--unshare-net".to_string()));
+        assert!(!no_proxy_args.contains(&"HTTP_PROXY".to_string()));
+
+        let git_path = policy
+            .workspace_root
+            .join(".git")
+            .to_string_lossy()
+            .into_owned();
+        let hooks_path = policy
+            .workspace_root
+            .join(".git/hooks")
+            .to_string_lossy()
+            .into_owned();
+        let policy_path = policy
+            .workspace_root
+            .join(".barq/sandbox-policy.json")
+            .to_string_lossy()
+            .into_owned();
+        for protected in [&git_path, &hooks_path, &policy_path] {
+            let has_ro_bind = no_proxy_args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind-try" && w[1] == *protected && w[2] == *protected);
+            assert!(
+                has_ro_bind,
+                "missing --ro-bind-try for {protected} in {no_proxy_args:?}"
+            );
+        }
+
+        let delegated_args = build_linux_bwrap_args(&policy, "echo", &["hi"]);
+        assert!(delegated_args.ends_with(&[
+            "--".to_string(),
+            "echo".to_string(),
+            "hi".to_string()
+        ]));
+
+        let proxy_args = build_linux_bwrap_args_with_proxy(&policy, Some(43123));
+        assert!(!proxy_args.contains(&"--unshare-net".to_string()));
+        assert!(proxy_args.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "HTTP_PROXY" && w[2] == "http://127.0.0.1:43123"
+        }));
+        assert!(proxy_args.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "http_proxy" && w[2] == "http://127.0.0.1:43123"
+        }));
+    }
+
+    #[test]
+    fn windows_appcontainer_plan_reflects_policy_isolation() {
+        let workspace = TempDir::new().expect("workspace dir");
+        let sandbox_home = TempDir::new().expect("sandbox home");
+        let mut policy =
+            SandboxPolicy::for_workspace(workspace.path(), sandbox_home.path()).expect("policy");
+        policy.allow_network = false;
+        policy
+            .allowed_egress_hosts
+            .insert("api.openai.com".to_string());
+        let denied = sandbox_home.path().join("secret");
+        policy.denied_read_paths.push(denied.clone());
+
+        let plan = build_windows_appcontainer_plan(&policy);
+        assert!(plan.container_name.starts_with("barq-sandbox-"));
+        assert!(!plan.allow_network);
+        assert_eq!(
+            plan.allowed_egress_hosts,
+            vec!["api.openai.com".to_string()]
+        );
+        assert_eq!(
+            plan.writable_roots,
+            vec![
+                policy.workspace_root.to_string_lossy().into_owned(),
+                policy.sandbox_home.to_string_lossy().into_owned(),
+            ]
+        );
+        assert!(
+            plan.read_only_protected_paths
+                .iter()
+                .any(|p| p.ends_with(".git/hooks") || p.ends_with(".git\\hooks"))
+        );
+        assert!(
+            plan.read_only_protected_paths
+                .iter()
+                .any(|p| p.ends_with("sandbox-policy.json"))
+        );
+        assert!(
+            plan.denied_read_paths
+                .contains(&denied.to_string_lossy().into_owned())
+        );
     }
 }

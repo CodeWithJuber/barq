@@ -132,6 +132,12 @@ struct LspApplyEditsRequest {
     edits: Vec<LspTextEdit>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PreviewEditRequest {
+    file_path: String,
+    proposed_content: String,
+}
+
 pub struct AcpServer {
     config: BridgeConfig,
     supervisor: SubprocessSupervisor,
@@ -657,6 +663,21 @@ impl AcpServer {
             }))?);
         }
 
+        if let Some(raw_json) = trimmed.strip_prefix("/preview-edit ") {
+            let req: PreviewEditRequest = serde_json::from_str(raw_json.trim())?;
+            let location = HostFilesystemLocation::capture(repo_root, Path::new(&req.file_path))?;
+            let rel_path = location
+                .canonical_path()
+                .strip_prefix(location.canonical_workspace())
+                .unwrap_or(location.canonical_path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            let db_path = repo_root.join(".barq").join("codegraph.sqlite");
+            let graph = CodeGraph::open_file(&db_path)?;
+            let preview = graph.preview_edit(&rel_path, &req.proposed_content)?;
+            return Ok(serde_json::to_string_pretty(&preview)?);
+        }
+
         if let Some(rest) = trimmed.strip_prefix("/worktree-provision ") {
             let mut parts = rest.split_whitespace();
             let task_id = parts.next().unwrap_or("task-1");
@@ -695,6 +716,7 @@ impl AcpServer {
                 "/steer <instruction>",
                 "/eval-scorecard <json>",
                 "/lsp-apply-edits <json>",
+                "/preview-edit <json>",
                 "/sandbox-doctor",
                 "/sandbox-run <program> [args...]",
                 "/worktree-provision <task_id> <slug>",

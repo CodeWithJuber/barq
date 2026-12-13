@@ -166,9 +166,53 @@ pub fn build_macos_seatbelt_profile_with_proxy(
     profile
 }
 
-pub fn build_linux_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Vec<String> {
-    let mut cmd_args = vec![
-        "--unshare-all".to_string(),
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowsAppContainerPlan {
+    pub container_name: String,
+    pub writable_roots: Vec<String>,
+    pub read_only_protected_paths: Vec<String>,
+    pub denied_read_paths: Vec<String>,
+    pub allow_network: bool,
+    pub allowed_egress_hosts: Vec<String>,
+}
+
+pub fn build_windows_appcontainer_plan(policy: &SandboxPolicy) -> WindowsAppContainerPlan {
+    let workspace_name = policy
+        .workspace_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("workspace");
+    WindowsAppContainerPlan {
+        container_name: format!("barq-sandbox-{workspace_name}"),
+        writable_roots: vec![
+            policy.workspace_root.to_string_lossy().into_owned(),
+            policy.sandbox_home.to_string_lossy().into_owned(),
+        ],
+        read_only_protected_paths: policy
+            .protected_write_paths()
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        denied_read_paths: policy
+            .denied_read_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        allow_network: policy.allow_network,
+        allowed_egress_hosts: policy.allowed_egress_hosts.iter().cloned().collect(),
+    }
+}
+
+pub fn build_linux_bwrap_args_with_proxy(
+    policy: &SandboxPolicy,
+    loopback_proxy_port: Option<u16>,
+) -> Vec<String> {
+    let mut cmd_args = vec!["--unshare-all".to_string()];
+    if !policy.allow_network && loopback_proxy_port.is_none() {
+        cmd_args.push("--unshare-net".to_string());
+    }
+    cmd_args.extend([
         "--die-with-parent".to_string(),
         "--new-session".to_string(),
         "--ro-bind".to_string(),
@@ -190,22 +234,41 @@ pub fn build_linux_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[&st
         "--bind".to_string(),
         policy.sandbox_home.to_string_lossy().to_string(),
         policy.sandbox_home.to_string_lossy().to_string(),
-        "--ro-bind-try".to_string(),
+    ]);
+
+    for protected in [
+        policy.workspace_root.join(".git"),
+        policy.workspace_root.join(".git").join("hooks"),
         policy
             .workspace_root
-            .join(".git")
-            .to_string_lossy()
-            .to_string(),
-        policy
-            .workspace_root
-            .join(".git")
-            .to_string_lossy()
-            .to_string(),
-        "--chdir".to_string(),
-        policy.workspace_root.to_string_lossy().to_string(),
-        "--".to_string(),
-        program.to_string(),
-    ];
+            .join(".barq")
+            .join("sandbox-policy.json"),
+    ] {
+        let protected_str = protected.to_string_lossy().to_string();
+        cmd_args.push("--ro-bind-try".to_string());
+        cmd_args.push(protected_str.clone());
+        cmd_args.push(protected_str);
+    }
+
+    if let Some(port) = loopback_proxy_port {
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        cmd_args.push("--setenv".to_string());
+        cmd_args.push("HTTP_PROXY".to_string());
+        cmd_args.push(proxy_url.clone());
+        cmd_args.push("--setenv".to_string());
+        cmd_args.push("http_proxy".to_string());
+        cmd_args.push(proxy_url);
+    }
+
+    cmd_args.push("--chdir".to_string());
+    cmd_args.push(policy.workspace_root.to_string_lossy().to_string());
+    cmd_args
+}
+
+pub fn build_linux_bwrap_args(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Vec<String> {
+    let mut cmd_args = build_linux_bwrap_args_with_proxy(policy, None);
+    cmd_args.push("--".to_string());
+    cmd_args.push(program.to_string());
     for arg in args {
         cmd_args.push((*arg).to_string());
     }
@@ -319,8 +382,12 @@ fn build_platform_command(
 
     #[cfg(target_os = "linux")]
     {
-        let _ = loopback_proxy_port;
-        let bwrap_args = build_linux_bwrap_args(policy, program, args);
+        let mut bwrap_args = build_linux_bwrap_args_with_proxy(policy, loopback_proxy_port);
+        bwrap_args.push("--".to_string());
+        bwrap_args.push(program.to_string());
+        for arg in args {
+            bwrap_args.push((*arg).to_string());
+        }
         let mut command = Command::new("bwrap");
         command.args(bwrap_args);
         command
