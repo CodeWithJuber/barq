@@ -1,11 +1,13 @@
 use gpui::BorrowAppContext as _;
 
+pub mod badges;
 pub mod cockpit;
 pub mod sdd;
 
+pub use badges::{BadgeVerifyVerdict, GovernanceBadgeView};
 pub use cockpit::{
-    AgentRunState, BarqCockpitView, CockpitState, ConflictQueueItem, ConflictResolution,
-    ExternalControlGate, SpendCacheMeter, WorktreeActionState, WorktreeCard,
+    AgentRunState, BarqCockpitView, CockpitDaemonSnapshot, CockpitState, ConflictQueueItem,
+    ConflictResolution, ExternalControlGate, SpendCacheMeter, WorktreeActionState, WorktreeCard,
 };
 pub use sdd::{
     EarsRequirement, SddSpecDocument, SddSpecPaneView, SddTaskNode, SprintContractRole,
@@ -286,5 +288,179 @@ mod tests {
 
         // Verify init matches the GPUI app initialization signature.
         let _init_fn: fn(&mut gpui::App) = init;
+    }
+
+    #[test]
+    fn governance_badge_parses_verdicts_and_formats_lean_warning_summary_and_colors() {
+        let cases = [
+            ("PASS", BadgeVerifyVerdict::Pass, "PASS", 0x2ea043),
+            ("pass", BadgeVerifyVerdict::Pass, "PASS", 0x2ea043),
+            ("FAIL", BadgeVerifyVerdict::Fail, "FAIL", 0xf85149),
+            ("fail", BadgeVerifyVerdict::Fail, "FAIL", 0xf85149),
+            (
+                "INCOMPLETE",
+                BadgeVerifyVerdict::Incomplete,
+                "INCOMPLETE",
+                0xd29922,
+            ),
+            (
+                "incomplete",
+                BadgeVerifyVerdict::Incomplete,
+                "INCOMPLETE",
+                0xd29922,
+            ),
+            (
+                "NOT_CONFIGURED",
+                BadgeVerifyVerdict::NotConfigured,
+                "NOT_CONFIGURED",
+                0x8b949e,
+            ),
+            (
+                "unknown",
+                BadgeVerifyVerdict::NotConfigured,
+                "NOT_CONFIGURED",
+                0x8b949e,
+            ),
+        ];
+
+        for (raw, expected_verdict, expected_label, expected_hex) in cases {
+            let parsed = BadgeVerifyVerdict::from_str_lossy(raw);
+            assert_eq!(parsed, expected_verdict);
+            assert_eq!(parsed.label(), expected_label);
+
+            let badge = GovernanceBadgeView::new(parsed, false, None);
+            assert_eq!(badge.verdict_color_hex(), expected_hex);
+            assert_eq!(badge.summary_text(), format!("verify={expected_label}"));
+        }
+
+        let lean_badge = GovernanceBadgeView::new(
+            BadgeVerifyVerdict::Fail,
+            true,
+            Some("2 extra files modified".to_string()),
+        );
+        assert_eq!(lean_badge.verdict_color_hex(), 0xf85149);
+        assert_eq!(
+            lean_badge.summary_text(),
+            "verify=FAIL | LEAN: scope creep | 2 extra files modified"
+        );
+    }
+
+    #[test]
+    fn cockpit_apply_daemon_json_hydrates_meter_worktrees_conflicts_steers_and_run_state() {
+        let mut state = CockpitState::default();
+        let json = r#"{
+            "task_spent_usd": 1.25,
+            "per_task_limit_usd": 5.0,
+            "daily_spent_usd": 4.5,
+            "daily_limit_usd": 25.0,
+            "cache_hit_ratio": 0.72,
+            "thinking_tokens": 8192,
+            "worktrees": [
+                {
+                    "task_id": "wt-1",
+                    "branch_name": "agent/wt-1",
+                    "port": 41010,
+                    "verify_verdict": "PASS",
+                    "lean_warning": false,
+                    "changed_files": ["crates/barq_ui/src/cockpit.rs"],
+                    "action_state": "pending"
+                }
+            ],
+            "conflicts": [
+                {
+                    "claim_key": "api.port",
+                    "competing_values": {
+                        "8080": ["trace-a"],
+                        "8081": ["trace-b"]
+                    },
+                    "resolution": { "resolution": "pending" }
+                }
+            ],
+            "pending_steers": ["Keep diff minimal"],
+            "control_state": "paused"
+        }"#;
+
+        state
+            .apply_daemon_json(json)
+            .expect("valid cockpit daemon snapshot json");
+
+        assert!((state.meter.task_spent_usd - 1.25).abs() < f64::EPSILON);
+        assert!((state.meter.per_task_limit_usd - 5.0).abs() < f64::EPSILON);
+        assert!((state.meter.daily_spent_usd - 4.5).abs() < f64::EPSILON);
+        assert!((state.meter.daily_limit_usd - 25.0).abs() < f64::EPSILON);
+        assert!((state.meter.cache_hit_ratio - 0.72).abs() < f64::EPSILON);
+        assert_eq!(state.meter.thinking_tokens, 8192);
+        assert_eq!(state.worktrees.len(), 1);
+        assert_eq!(state.worktrees[0].task_id, "wt-1");
+        assert_eq!(state.conflicts.len(), 1);
+        assert_eq!(state.conflicts[0].claim_key, "api.port");
+        assert_eq!(state.pending_steers, vec!["Keep diff minimal".to_string()]);
+        assert_eq!(state.control.state, AgentRunState::Paused);
+    }
+
+    #[test]
+    fn sdd_write_to_dir_and_read_from_dir_roundtrip_preserves_fields_and_completed_tasks() {
+        let mut spec = SddSpecDocument {
+            feature_name: "Cockpit Governance".to_string(),
+            active_role: SprintContractRole::Generator,
+            requirements: vec![
+                EarsRequirement {
+                    id: "REQ-1".to_string(),
+                    when_condition: "a worktree completes verification".to_string(),
+                    system_shall: "render a GovernanceBadgeView pill".to_string(),
+                },
+                EarsRequirement {
+                    id: "REQ-2".to_string(),
+                    when_condition: "the user clicks Stop".to_string(),
+                    system_shall: "transition ExternalControlGate to StoppedByUser".to_string(),
+                },
+            ],
+            non_goals: vec![
+                "No direct shell execution from UI".to_string(),
+                "No silent error suppression".to_string(),
+            ],
+            design_interfaces: vec![
+                "GovernanceBadgeView::new".to_string(),
+                "CockpitState::apply_daemon_json".to_string(),
+            ],
+            tasks: vec![
+                SddTaskNode {
+                    id: "T1".to_string(),
+                    title: "Create badge component".to_string(),
+                    depends_on: Vec::new(),
+                    completed: false,
+                },
+                SddTaskNode {
+                    id: "T2".to_string(),
+                    title: "Add daemon snapshot parser".to_string(),
+                    depends_on: Vec::new(),
+                    completed: false,
+                },
+                SddTaskNode {
+                    id: "T3".to_string(),
+                    title: "Wire interactive buttons".to_string(),
+                    depends_on: vec!["T1".to_string(), "T2".to_string()],
+                    completed: false,
+                },
+            ],
+        };
+
+        assert!(spec.mark_task_completed("T2"));
+        assert!(!spec.mark_task_completed("T999"));
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        spec.write_to_dir(temp_dir.path()).expect("write sdd dir");
+
+        let reloaded = SddSpecDocument::read_from_dir(temp_dir.path()).expect("read sdd dir");
+        assert_eq!(reloaded.feature_name, spec.feature_name);
+        assert_eq!(reloaded.active_role, SprintContractRole::Generator);
+        assert_eq!(reloaded.requirements, spec.requirements);
+        assert_eq!(reloaded.non_goals, spec.non_goals);
+        assert_eq!(reloaded.design_interfaces, spec.design_interfaces);
+        assert_eq!(reloaded.tasks, spec.tasks);
+        assert_eq!(reloaded.parallel_waves().len(), 2);
+        assert!(!reloaded.tasks[0].completed);
+        assert!(reloaded.tasks[1].completed);
+        assert!(!reloaded.tasks[2].completed);
     }
 }

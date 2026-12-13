@@ -1,7 +1,8 @@
+use crate::badges::{BadgeVerifyVerdict, GovernanceBadgeView};
 use crate::{PauseActiveAgent, StopActiveAgent};
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled, Window, div,
-    px, rgb,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled, Window, div, px, rgb,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -103,10 +104,18 @@ pub struct ConflictQueueItem {
     pub resolution: ConflictResolution,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_daily_limit_usd() -> f64 {
+    50.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpendCacheMeter {
     pub task_spent_usd: f64,
     pub per_task_limit_usd: f64,
+    #[serde(default)]
+    pub daily_spent_usd: f64,
+    #[serde(default = "default_daily_limit_usd")]
+    pub daily_limit_usd: f64,
     pub cache_hit_ratio: f64,
     pub thinking_tokens: u64,
 }
@@ -116,10 +125,30 @@ impl Default for SpendCacheMeter {
         Self {
             task_spent_usd: 0.0,
             per_task_limit_usd: 5.0,
+            daily_spent_usd: 0.0,
+            daily_limit_usd: default_daily_limit_usd(),
             cache_hit_ratio: 0.0,
             thinking_tokens: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CockpitDaemonSnapshot {
+    pub task_spent_usd: f64,
+    pub per_task_limit_usd: f64,
+    pub daily_spent_usd: f64,
+    pub daily_limit_usd: f64,
+    pub cache_hit_ratio: f64,
+    pub thinking_tokens: u64,
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeCard>,
+    #[serde(default)]
+    pub conflicts: Vec<ConflictQueueItem>,
+    #[serde(default)]
+    pub pending_steers: Vec<String>,
+    #[serde(default)]
+    pub control_state: Option<AgentRunState>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -129,9 +158,31 @@ pub struct CockpitState {
     pub worktrees: Vec<WorktreeCard>,
     pub conflicts: Vec<ConflictQueueItem>,
     pub pending_steers: Vec<String>,
+    pub last_control_error: Option<String>,
 }
 
 impl CockpitState {
+    pub fn apply_daemon_snapshot(&mut self, snapshot: CockpitDaemonSnapshot) {
+        self.meter.task_spent_usd = snapshot.task_spent_usd;
+        self.meter.per_task_limit_usd = snapshot.per_task_limit_usd;
+        self.meter.daily_spent_usd = snapshot.daily_spent_usd;
+        self.meter.daily_limit_usd = snapshot.daily_limit_usd;
+        self.meter.cache_hit_ratio = snapshot.cache_hit_ratio;
+        self.meter.thinking_tokens = snapshot.thinking_tokens;
+        self.worktrees = snapshot.worktrees;
+        self.conflicts = snapshot.conflicts;
+        self.pending_steers = snapshot.pending_steers;
+        if let Some(control_state) = snapshot.control_state {
+            self.control.state = control_state;
+            self.last_control_error = None;
+        }
+    }
+
+    pub fn apply_daemon_json(&mut self, json: &str) -> Result<(), serde_json::Error> {
+        let snapshot: CockpitDaemonSnapshot = serde_json::from_str(json)?;
+        self.apply_daemon_snapshot(snapshot);
+        Ok(())
+    }
     pub fn merge_worktree(&mut self, task_id: &str) -> bool {
         if let Some(card) = self.worktrees.iter_mut().find(|card| {
             card.task_id == task_id && card.action_state == WorktreeActionState::Pending
@@ -195,6 +246,12 @@ impl BarqCockpitView {
 
 impl Render for BarqCockpitView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pause_resume_label = if self.state.control.state == AgentRunState::Running {
+            "Pause"
+        } else {
+            "Resume"
+        };
+
         let mut root = div()
             .flex()
             .flex_col()
@@ -204,47 +261,252 @@ impl Render for BarqCockpitView {
             .text_color(rgb(0xe6edf3))
             .on_action(cx.listener(|this, _: &PauseActiveAgent, _window, cx| {
                 this.state.control.pause();
+                this.state.last_control_error = None;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &StopActiveAgent, _window, cx| {
                 this.state.control.stop_by_user();
+                this.state.last_control_error = None;
                 cx.notify();
             }))
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child("Barq Cockpit (forge dash)")
-                    .child(format!("{:?}", self.state.control.state)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(format!("{:?}", self.state.control.state))
+                            .child(
+                                div()
+                                    .id("cockpit-pause-resume")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x21262d))
+                                    .text_color(rgb(0xe6edf3))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        if this.state.control.state == AgentRunState::Running {
+                                            this.state.control.pause();
+                                            this.state.last_control_error = None;
+                                        } else {
+                                            match this.state.control.resume() {
+                                                Ok(()) => {
+                                                    this.state.last_control_error = None;
+                                                }
+                                                Err(reason) => {
+                                                    this.state.last_control_error =
+                                                        Some(reason.to_string());
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(pause_resume_label),
+                            )
+                            .child(
+                                div()
+                                    .id("cockpit-stop")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0xf85149))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.state.control.stop_by_user();
+                                        this.state.last_control_error = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Stop"),
+                            ),
+                    ),
             )
             .child(format!(
-                "Spend: ${:.4} / ${:.2} | Cache Hit: {:.1}% | Thinking Tokens: {}",
+                "Spend: ${:.4} / ${:.2} | Daily: ${:.4} / ${:.2} | Cache Hit: {:.1}% | Thinking Tokens: {}",
                 self.state.meter.task_spent_usd,
                 self.state.meter.per_task_limit_usd,
+                self.state.meter.daily_spent_usd,
+                self.state.meter.daily_limit_usd,
                 self.state.meter.cache_hit_ratio * 100.0,
                 self.state.meter.thinking_tokens
             ))
             .child(format!("Disclosure: {}", self.state.control.ai_disclosure));
 
-        for card in &self.state.worktrees {
-            root = root.child(format!(
-                "Worktree {} [{}] port={} verify={} lean_warn={} state={:?}",
-                card.task_id,
-                card.branch_name,
-                card.port,
-                card.verify_verdict,
-                card.lean_warning,
-                card.action_state
-            ));
+        if let Some(error) = &self.state.last_control_error {
+            root = root.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x3d1c1e))
+                    .text_color(rgb(0xf85149))
+                    .child(format!("Control notice: {error}")),
+            );
         }
 
-        for conflict in &self.state.conflicts {
-            root = root.child(format!(
-                "Hikmah Conflict [{}] ({} values) -> {:?}",
-                conflict.claim_key,
-                conflict.competing_values.len(),
-                conflict.resolution
-            ));
+        for (idx, card) in self.state.worktrees.iter().enumerate() {
+            let verdict = BadgeVerifyVerdict::from_str_lossy(&card.verify_verdict);
+            let badge = GovernanceBadgeView::new(verdict, card.lean_warning, None);
+            let task_id_for_merge = card.task_id.clone();
+            let task_id_for_discard = card.task_id.clone();
+
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x1f242c))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(format!(
+                                "Worktree {} [{}] port={} state={:?} ({} files)",
+                                card.task_id,
+                                card.branch_name,
+                                card.port,
+                                card.action_state,
+                                card.changed_files.len()
+                            ))
+                            .child(badge),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id(("cockpit-wt-merge", idx))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x2ea043))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.state.merge_worktree(&task_id_for_merge);
+                                        cx.notify();
+                                    }))
+                                    .child("Merge"),
+                            )
+                            .child(
+                                div()
+                                    .id(("cockpit-wt-discard", idx))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x30363d))
+                                    .text_color(rgb(0xe6edf3))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.state.discard_worktree(&task_id_for_discard);
+                                        cx.notify();
+                                    }))
+                                    .child("Discard"),
+                            ),
+                    ),
+            );
+        }
+
+        for (idx, conflict) in self.state.conflicts.iter().enumerate() {
+            let claim_key_approve = conflict.claim_key.clone();
+            let claim_key_supersede = conflict.claim_key.clone();
+            let claim_key_purge = conflict.claim_key.clone();
+            let primary_value = conflict.competing_values.keys().next().cloned();
+            let supersede_value = conflict.competing_values.keys().next_back().cloned();
+
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x1f242c))
+                    .child(format!(
+                        "Hikmah Conflict [{}] ({} values) -> {:?}",
+                        conflict.claim_key,
+                        conflict.competing_values.len(),
+                        conflict.resolution
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id(("cockpit-conflict-approve", idx))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x2ea043))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        if let Some(value) = primary_value.clone() {
+                                            this.state.resolve_conflict(
+                                                &claim_key_approve,
+                                                ConflictResolution::AcceptValue { value },
+                                            );
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Approve"),
+                            )
+                            .child(
+                                div()
+                                    .id(("cockpit-conflict-supersede", idx))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x1f6feb))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        if let Some(value) = supersede_value.clone() {
+                                            this.state.resolve_conflict(
+                                                &claim_key_supersede,
+                                                ConflictResolution::AcceptValue { value },
+                                            );
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Supersede"),
+                            )
+                            .child(
+                                div()
+                                    .id(("cockpit-conflict-purge", idx))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0xf85149))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.state.resolve_conflict(
+                                            &claim_key_purge,
+                                            ConflictResolution::PurgeAll,
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child("Purge"),
+                            ),
+                    ),
+            );
         }
 
         for steer in &self.state.pending_steers {
