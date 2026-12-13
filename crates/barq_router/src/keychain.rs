@@ -539,15 +539,29 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let empty_readback = AsyncOsKeychain::with_binary("/usr/bin/true");
-            let empty_err = empty_readback
-                .store_and_verify("barq", "openai", "sk-test-123")
-                .await;
-            assert!(matches!(
-                empty_err,
-                Err(RouterError::KeychainVerificationFailed { ref detail, .. })
-                    if detail.contains("empty output")
-            ));
+            let temp_dir = tempfile::TempDir::new().expect("temp dir");
+            let empty_script = temp_dir.path().join("empty_keychain.sh");
+            fs::write(
+                &empty_script,
+                "#!/bin/sh\nif [ \"$1\" = \"store\" ]; then\n  cat >/dev/null\nfi\nexit 0\n",
+            )
+            .expect("write empty script");
+            fs::set_permissions(&empty_script, fs::Permissions::from_mode(0o755))
+                .expect("chmod empty script");
+
+            for empty_kc in [
+                AsyncOsKeychain::with_macos_security_binary(&empty_script),
+                AsyncOsKeychain::with_linux_secret_tool_binary(&empty_script),
+            ] {
+                let empty_err = empty_kc
+                    .store_and_verify("barq", "openai", "sk-test-123")
+                    .await;
+                assert!(matches!(
+                    empty_err,
+                    Err(RouterError::KeychainVerificationFailed { ref detail, .. })
+                        if detail.contains("empty output")
+                ));
+            }
         }
     }
 
@@ -575,21 +589,25 @@ mod tests {
         let mismatch_script = temp_dir.path().join("mismatch_keychain.sh");
         fs::write(
             &mismatch_script,
-            "#!/bin/sh\nif [ \"$1\" = \"find-generic-password\" ] || [ \"$1\" = \"lookup\" ]; then\n  echo \"wrong-secret\"\nfi\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  store)\n    cat >/dev/null\n    ;;\n  find-generic-password|lookup)\n    echo \"wrong-secret\"\n    ;;\nesac\nexit 0\n",
         )
         .expect("write mismatch script");
         fs::set_permissions(&mismatch_script, fs::Permissions::from_mode(0o755))
             .expect("chmod mismatch script");
 
-        let mismatch_kc = AsyncOsKeychain::with_binary(&mismatch_script);
-        let mismatch_err = mismatch_kc
-            .store_and_verify("barq", "anthropic", "expected-secret")
-            .await;
-        assert!(matches!(
-            mismatch_err,
-            Err(RouterError::KeychainVerificationFailed { ref detail, .. })
-                if detail.contains("mismatched")
-        ));
+        for mismatch_kc in [
+            AsyncOsKeychain::with_macos_security_binary(&mismatch_script),
+            AsyncOsKeychain::with_linux_secret_tool_binary(&mismatch_script),
+        ] {
+            let mismatch_err = mismatch_kc
+                .store_and_verify("barq", "anthropic", "expected-secret")
+                .await;
+            assert!(matches!(
+                mismatch_err,
+                Err(RouterError::KeychainVerificationFailed { ref detail, .. })
+                    if detail.contains("mismatched")
+            ));
+        }
 
         // Working file-backed mock script verifying store_and_verify + read + delete for both flavors.
         let backing_file = temp_dir.path().join("stored_secret.txt");
