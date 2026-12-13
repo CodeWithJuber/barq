@@ -555,6 +555,7 @@ impl CheckpointStore {
     ) -> Result<Vec<u8>, WorktreeError> {
         let mut command = Command::new("git");
         command
+            .args(["-c", "core.autocrlf=false"])
             .args(args)
             .current_dir(&self.repo_root)
             .stdin(Stdio::null());
