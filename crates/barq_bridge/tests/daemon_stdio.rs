@@ -745,3 +745,214 @@ while True:
         .expect("wait on barq-daemon");
     assert_eq!(status.code(), Some(0));
 }
+
+#[tokio::test]
+async fn barq_daemon_cli_worktree_merge_discard_and_conflict_resolve() {
+    let temp_dir = TempDir::new().expect("create temp repo");
+    let repo_root = temp_dir.path();
+    let repo_arg = repo_root.to_str().expect("temp repo path is valid UTF-8");
+
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let dir = dir.to_path_buf();
+        let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        async move {
+            let output = Command::new("git")
+                .args(["-c", "core.autocrlf=false"])
+                .args(&args)
+                .current_dir(&dir)
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+
+    run_git(repo_root, &["init"]).await;
+    run_git(repo_root, &["config", "user.name", "Barq Test"]).await;
+    run_git(repo_root, &["config", "user.email", "barq@example.com"]).await;
+    run_git(repo_root, &["config", "core.autocrlf", "false"]).await;
+    std::fs::write(repo_root.join("README.md"), "base\n").expect("write README.md");
+    run_git(repo_root, &["add", "README.md"]).await;
+    run_git(repo_root, &["commit", "-m", "initial commit"]).await;
+
+    // 1. Provision two worktrees via barq-daemon CLI.
+    let create_alpha = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args([
+            "--repo",
+            repo_arg,
+            "worktree-create",
+            "task-alpha",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run worktree-create alpha");
+    assert_eq!(
+        create_alpha.status.code(),
+        Some(0),
+        "worktree-create alpha stderr: {}",
+        String::from_utf8_lossy(&create_alpha.stderr)
+    );
+    let alpha_json: serde_json::Value =
+        serde_json::from_slice(&create_alpha.stdout).expect("parse alpha JSON");
+    let alpha_path = std::path::PathBuf::from(
+        alpha_json["worktree_path"]
+            .as_str()
+            .expect("alpha worktree_path"),
+    );
+    assert!(alpha_path.is_dir());
+
+    let create_beta = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args(["--repo", repo_arg, "worktree-create", "task-beta", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run worktree-create beta");
+    assert_eq!(
+        create_beta.status.code(),
+        Some(0),
+        "worktree-create beta stderr: {}",
+        String::from_utf8_lossy(&create_beta.stderr)
+    );
+    let beta_json: serde_json::Value =
+        serde_json::from_slice(&create_beta.stdout).expect("parse beta JSON");
+    let beta_path = std::path::PathBuf::from(
+        beta_json["worktree_path"]
+            .as_str()
+            .expect("beta worktree_path"),
+    );
+    assert!(beta_path.is_dir());
+
+    // 2. Commit a file inside task-alpha worktree and merge it via worktree-merge.
+    run_git(&alpha_path, &["config", "user.name", "Barq Test"]).await;
+    run_git(&alpha_path, &["config", "user.email", "barq@example.com"]).await;
+    run_git(&alpha_path, &["config", "core.autocrlf", "false"]).await;
+    std::fs::write(alpha_path.join("alpha_output.txt"), "merged from alpha\n")
+        .expect("write alpha_output.txt");
+    run_git(&alpha_path, &["add", "alpha_output.txt"]).await;
+    run_git(&alpha_path, &["commit", "-m", "alpha work"]).await;
+
+    let merge_alpha = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args(["--repo", repo_arg, "worktree-merge", "task-alpha", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run worktree-merge");
+    assert_eq!(
+        merge_alpha.status.code(),
+        Some(0),
+        "worktree-merge stderr: {}",
+        String::from_utf8_lossy(&merge_alpha.stderr)
+    );
+    let merge_json: serde_json::Value =
+        serde_json::from_slice(&merge_alpha.stdout).expect("parse merge JSON");
+    assert_eq!(merge_json["task_id"], "task-alpha");
+    assert_eq!(merge_json["merged"], true);
+    assert!(
+        merge_json["head_commit"]
+            .as_str()
+            .is_some_and(|sha| !sha.is_empty())
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_root.join("alpha_output.txt")).expect("merged file exists"),
+        "merged from alpha\n"
+    );
+    assert!(!alpha_path.exists());
+
+    // 3. Discard task-beta via worktree-discard.
+    let discard_beta = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args([
+            "--repo",
+            repo_arg,
+            "worktree-discard",
+            "task-beta",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run worktree-discard");
+    assert_eq!(
+        discard_beta.status.code(),
+        Some(0),
+        "worktree-discard stderr: {}",
+        String::from_utf8_lossy(&discard_beta.stderr)
+    );
+    let discard_json: serde_json::Value =
+        serde_json::from_slice(&discard_beta.stdout).expect("parse discard JSON");
+    assert_eq!(discard_json["task_id"], "task-beta");
+    assert_eq!(discard_json["discarded"], true);
+    assert!(!beta_path.exists());
+
+    // 4. Record a memory conflict and resolve it via conflict-resolve CLI.
+    let memory = barq_memory::BarqMemory::for_repo(repo_root);
+    memory
+        .remember_fact_controlled(
+            barq_memory::TraceKind::Observation,
+            "Deploy target is staging",
+            "docs:old",
+            Some("deploy.target".to_string()),
+            Some("staging".to_string()),
+        )
+        .expect("store staging");
+    memory
+        .remember_fact_controlled(
+            barq_memory::TraceKind::Observation,
+            "Deploy target is production",
+            "docs:new",
+            Some("deploy.target".to_string()),
+            Some("production".to_string()),
+        )
+        .expect("store production");
+    assert_eq!(
+        memory
+            .open_existing_ledger()
+            .expect("open ledger")
+            .conflicts()
+            .len(),
+        1
+    );
+
+    let resolve_output = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args([
+            "--repo",
+            repo_arg,
+            "conflict-resolve",
+            "deploy.target",
+            "supersede",
+            "--value",
+            "production",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run conflict-resolve");
+    assert_eq!(
+        resolve_output.status.code(),
+        Some(0),
+        "conflict-resolve stderr: {}",
+        String::from_utf8_lossy(&resolve_output.stderr)
+    );
+    let resolve_json: serde_json::Value =
+        serde_json::from_slice(&resolve_output.stdout).expect("parse conflict-resolve JSON");
+    assert_eq!(resolve_json["claim_key"], "deploy.target");
+    assert_eq!(resolve_json["mode"], "supersede");
+    assert_eq!(resolve_json["winning_value"], "production");
+    assert_eq!(resolve_json["resolved_count"], 1);
+    assert_eq!(resolve_json["remaining_conflicts"], 0);
+    assert!(
+        memory
+            .open_existing_ledger()
+            .expect("open ledger after resolve")
+            .conflicts()
+            .is_empty()
+    );
+}

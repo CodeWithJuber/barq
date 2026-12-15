@@ -744,6 +744,74 @@ impl AcpServer {
             return Ok(serde_json::to_string_pretty(&provisioned)?);
         }
 
+        if lower == "/worktree-merge" || lower.starts_with("/worktree-merge ") {
+            let task_id = trimmed
+                .strip_prefix("/worktree-merge")
+                .unwrap_or_default()
+                .trim();
+            if task_id.is_empty() {
+                return Err(BridgeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: /worktree-merge <task_id>",
+                )));
+            }
+            let manager = ParallelWorktreeManager::for_repo(repo_root);
+            let head_commit = manager.merge_by_task_id(task_id).await?;
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "task_id": task_id,
+                "merged": true,
+                "head_commit": head_commit,
+            }))?);
+        }
+
+        if lower == "/worktree-discard" || lower.starts_with("/worktree-discard ") {
+            let task_id = trimmed
+                .strip_prefix("/worktree-discard")
+                .unwrap_or_default()
+                .trim();
+            if task_id.is_empty() {
+                return Err(BridgeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: /worktree-discard <task_id>",
+                )));
+            }
+            let manager = ParallelWorktreeManager::for_repo(repo_root);
+            manager.discard_by_task_id(task_id).await?;
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "task_id": task_id,
+                "discarded": true,
+            }))?);
+        }
+
+        if lower == "/conflict-resolve" || lower.starts_with("/conflict-resolve ") {
+            let mut parts = trimmed.splitn(4, ' ');
+            let _cmd = parts.next();
+            let claim_key = parts.next().map(str::trim).filter(|s| !s.is_empty());
+            let mode = parts.next().map(str::trim).filter(|s| !s.is_empty());
+            let winning_value = parts.next().map(str::trim).filter(|s| !s.is_empty());
+            let (Some(claim_key), Some(mode)) = (claim_key, mode) else {
+                return Err(BridgeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: /conflict-resolve <claim_key> <approve|supersede|purge> [value]",
+                )));
+            };
+            let memory = BarqMemory::for_repo(repo_root);
+            let resolved_count =
+                memory.resolve_claim_conflict_controlled(claim_key, mode, winning_value)?;
+            let remaining_conflicts = if memory.hikmah_ledger_path().is_file() {
+                memory.open_existing_ledger()?.conflicts().len()
+            } else {
+                0
+            };
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "claim_key": claim_key,
+                "mode": mode,
+                "winning_value": winning_value,
+                "resolved_count": resolved_count,
+                "remaining_conflicts": remaining_conflicts,
+            }))?);
+        }
+
         let ledger_report = run_verify_ledger(repo_root, None)?;
         let handoff_present = read_handoff_summary(repo_root)?.is_some();
         let status_summary = serde_json::json!({
@@ -778,6 +846,9 @@ impl AcpServer {
                 "/sandbox-doctor",
                 "/sandbox-run <program> [args...]",
                 "/worktree-provision <task_id> <slug>",
+                "/worktree-merge <task_id>",
+                "/worktree-discard <task_id>",
+                "/conflict-resolve <claim_key> <approve|supersede|purge> [value]",
                 "/verify-ledger",
                 "/forge-verify",
                 "/probe-mcp",
@@ -1404,5 +1475,148 @@ mod tests {
         server_result.expect("server finishes");
         #[cfg(unix)]
         let _handled_escape = server_result;
+    }
+
+    #[tokio::test]
+    async fn acp_v1_worktree_merge_discard_and_conflict_resolve() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let repo_root = temp_dir.path();
+
+        for args in [
+            vec!["-c", "core.autocrlf=false", "init"],
+            vec!["config", "user.name", "Barq Test"],
+            vec!["config", "user.email", "barq@example.com"],
+            vec!["config", "core.autocrlf", "false"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(repo_root)
+                .stdin(Stdio::null())
+                .status()
+                .await
+                .expect("git init/config");
+            assert!(status.success());
+        }
+        std::fs::write(repo_root.join("README.md"), "base\n").expect("write README");
+        for args in [
+            vec!["add", "README.md"],
+            vec!["-c", "core.autocrlf=false", "commit", "-m", "initial"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(repo_root)
+                .stdin(Stdio::null())
+                .status()
+                .await
+                .expect("git initial commit");
+            assert!(status.success());
+        }
+
+        let memory = BarqMemory::for_repo(repo_root);
+        memory
+            .remember_fact_controlled(
+                TraceKind::Observation,
+                "Mode is legacy",
+                "docs:1",
+                Some("app.mode".to_string()),
+                Some("legacy mode".to_string()),
+            )
+            .expect("store legacy");
+        memory
+            .remember_fact_controlled(
+                TraceKind::Observation,
+                "Mode is modern",
+                "docs:2",
+                Some("app.mode".to_string()),
+                Some("modern mode".to_string()),
+            )
+            .expect("store modern");
+
+        let mut config = BridgeConfig::default_for_repo(repo_root);
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        let mut server = AcpServer::new(config).expect("acp server");
+        let repo_buf = repo_root.to_path_buf();
+
+        let status_out = server
+            .execute_prompt_command("s1", &repo_buf, "/status")
+            .await
+            .expect("status command");
+        assert!(status_out.contains("/worktree-merge <task_id>"));
+        assert!(status_out.contains("/worktree-discard <task_id>"));
+        assert!(
+            status_out.contains("/conflict-resolve <claim_key> <approve|supersede|purge> [value]")
+        );
+
+        let prov_a = server
+            .execute_prompt_command("s1", &repo_buf, "/worktree-provision wt-a wt-a")
+            .await
+            .expect("provision wt-a");
+        let prov_a_json: serde_json::Value = serde_json::from_str(&prov_a).expect("parse prov a");
+        let wt_a_path = PathBuf::from(prov_a_json["worktree_path"].as_str().expect("path a"));
+        for args in [
+            vec!["config", "user.name", "Barq Test"],
+            vec!["config", "user.email", "barq@example.com"],
+            vec!["config", "core.autocrlf", "false"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&wt_a_path)
+                .stdin(Stdio::null())
+                .status()
+                .await
+                .expect("git config wt-a");
+            assert!(status.success());
+        }
+        std::fs::write(wt_a_path.join("acp_merged.txt"), "from acp\n").expect("write file");
+        for args in [
+            vec!["add", "acp_merged.txt"],
+            vec!["-c", "core.autocrlf=false", "commit", "-m", "acp commit"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&wt_a_path)
+                .stdin(Stdio::null())
+                .status()
+                .await
+                .expect("commit wt-a");
+            assert!(status.success());
+        }
+
+        let merge_out = server
+            .execute_prompt_command("s1", &repo_buf, "/worktree-merge wt-a")
+            .await
+            .expect("acp merge");
+        let merge_json: serde_json::Value =
+            serde_json::from_str(&merge_out).expect("parse merge JSON");
+        assert_eq!(merge_json["merged"], true);
+        assert!(repo_root.join("acp_merged.txt").is_file());
+
+        let _prov_b = server
+            .execute_prompt_command("s1", &repo_buf, "/worktree-provision wt-b wt-b")
+            .await
+            .expect("provision wt-b");
+        let discard_out = server
+            .execute_prompt_command("s1", &repo_buf, "/worktree-discard wt-b")
+            .await
+            .expect("acp discard");
+        let discard_json: serde_json::Value =
+            serde_json::from_str(&discard_out).expect("parse discard JSON");
+        assert_eq!(discard_json["discarded"], true);
+
+        let resolve_out = server
+            .execute_prompt_command(
+                "s1",
+                &repo_buf,
+                "/conflict-resolve app.mode supersede modern mode",
+            )
+            .await
+            .expect("acp conflict resolve");
+        let resolve_json: serde_json::Value =
+            serde_json::from_str(&resolve_out).expect("parse resolve JSON");
+        assert_eq!(resolve_json["resolved_count"], 1);
+        assert_eq!(resolve_json["remaining_conflicts"], 0);
+        assert_eq!(resolve_json["winning_value"], "modern mode");
     }
 }

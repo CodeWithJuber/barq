@@ -222,6 +222,78 @@ impl BarqMemory {
         ledger.forget(trace_id, reason)
     }
 
+    pub fn resolve_claim_conflict_controlled(
+        &self,
+        claim_key: &str,
+        mode: &str,
+        winning_value: Option<&str>,
+    ) -> Result<usize, BarqMemoryError> {
+        if !self.is_memory_enabled()? {
+            return Err(BarqMemoryError::MemoryDisabled);
+        }
+        if !matches!(mode, "approve" | "supersede" | "purge") {
+            return Err(BarqMemoryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid conflict resolution mode '{mode}'; expected 'approve', 'supersede', or 'purge'"
+                ),
+            )));
+        }
+        if !self.hikmah_ledger_path.is_file() {
+            return Ok(0);
+        }
+
+        let mut ledger = self.open_existing_ledger()?;
+        let traces: Vec<Trace> = ledger
+            .inspect_active(usize::MAX)
+            .into_iter()
+            .filter(|trace| trace.claim_key.as_deref() == Some(claim_key))
+            .collect();
+
+        if mode == "purge" {
+            let mut forgotten = 0usize;
+            for trace in &traces {
+                ledger.forget(&trace.id, "resolved conflict via purge")?;
+                forgotten += 1;
+            }
+            return Ok(forgotten);
+        }
+
+        let winner = winning_value.map(str::to_string).or_else(|| {
+            traces
+                .iter()
+                .rev()
+                .find_map(|trace| trace.claim_value.clone())
+        });
+
+        let mut resolved = 0usize;
+        let reason = format!("resolved conflict via {mode}");
+        for trace in &traces {
+            if trace.claim_value.as_deref() != winner.as_deref() {
+                ledger.forget(&trace.id, &reason)?;
+                resolved += 1;
+            }
+        }
+
+        if let Some(val) = winning_value {
+            let winner_present = traces
+                .iter()
+                .any(|trace| trace.claim_value.as_deref() == Some(val));
+            if !winner_present {
+                ledger.remember_fact(
+                    TraceKind::Correction,
+                    format!("{claim_key} = {val}"),
+                    format!("conflict-resolve:{mode}"),
+                    Some(claim_key.to_string()),
+                    Some(val.to_string()),
+                )?;
+                resolved += 1;
+            }
+        }
+
+        Ok(resolved)
+    }
+
     pub fn session_start_context(
         &self,
         query_hint: Option<&str>,
@@ -569,5 +641,96 @@ mod tests {
             .expect("inspect active");
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, new_trace.id);
+    }
+
+    #[test]
+    fn resolve_claim_conflict_supersede_and_purge() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let memory = BarqMemory::for_repo(temp_dir.path());
+
+        memory
+            .remember_fact_controlled(
+                TraceKind::Observation,
+                "API mode is v1",
+                "docs:v1",
+                Some("api.mode".to_string()),
+                Some("v1".to_string()),
+            )
+            .expect("store v1");
+        memory
+            .remember_fact_controlled(
+                TraceKind::Observation,
+                "API mode is v2",
+                "docs:v2",
+                Some("api.mode".to_string()),
+                Some("v2".to_string()),
+            )
+            .expect("store v2");
+
+        let conflicts_before = memory
+            .open_existing_ledger()
+            .expect("open ledger")
+            .conflicts();
+        assert!(!conflicts_before.is_empty());
+
+        let resolved = memory
+            .resolve_claim_conflict_controlled("api.mode", "supersede", Some("v2"))
+            .expect("supersede resolves conflict");
+        assert_eq!(resolved, 1);
+        assert_eq!(
+            memory
+                .open_existing_ledger()
+                .expect("open ledger")
+                .conflicts()
+                .len(),
+            0
+        );
+        let active_after_supersede = memory
+            .inspect_active_controlled(10)
+            .expect("inspect active after supersede");
+        assert_eq!(active_after_supersede.len(), 1);
+        assert_eq!(active_after_supersede[0].claim_value.as_deref(), Some("v2"));
+
+        // Create another conflict and purge all matching traces.
+        memory
+            .remember_fact_controlled(
+                TraceKind::Observation,
+                "Cache backend is redis",
+                "docs:cache-a",
+                Some("cache.backend".to_string()),
+                Some("redis".to_string()),
+            )
+            .expect("store redis");
+        memory
+            .remember_fact_controlled(
+                TraceKind::Observation,
+                "Cache backend is memcached",
+                "docs:cache-b",
+                Some("cache.backend".to_string()),
+                Some("memcached".to_string()),
+            )
+            .expect("store memcached");
+        assert!(
+            !memory
+                .open_existing_ledger()
+                .expect("open ledger")
+                .conflicts()
+                .is_empty()
+        );
+
+        let purged = memory
+            .resolve_claim_conflict_controlled("cache.backend", "purge", None)
+            .expect("purge resolves conflict");
+        assert_eq!(purged, 2);
+        let remaining_cache_traces: Vec<Trace> = memory
+            .inspect_active_controlled(20)
+            .expect("inspect active after purge")
+            .into_iter()
+            .filter(|trace| trace.claim_key.as_deref() == Some("cache.backend"))
+            .collect();
+        assert_eq!(remaining_cache_traces.len(), 0);
+
+        let invalid = memory.resolve_claim_conflict_controlled("api.mode", "invalid", None);
+        assert!(invalid.is_err());
     }
 }

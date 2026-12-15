@@ -144,21 +144,80 @@ impl ParallelWorktreeManager {
         {
             let _guard = self.provision_lock.lock().await;
             let wt_str = worktree.worktree_path.to_string_lossy().to_string();
-            let output = Command::new("git")
-                .args(["worktree", "remove", "--force", &wt_str])
-                .current_dir(&self.repo_root)
-                .stdin(Stdio::null())
-                .output()
+            self.run_git(&["worktree", "remove", "--force", &wt_str])
                 .await?;
-            if !output.status.success() {
-                return Err(WorktreeError::GitFailed {
-                    command: format!("git worktree remove --force {wt_str}"),
-                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                });
-            }
         }
         self.port_allocator.release(worktree.port);
         Ok(())
+    }
+
+    pub async fn merge_by_task_id(&self, task_id: &str) -> Result<String, WorktreeError> {
+        let safe_id = sanitize_slug(task_id);
+        let branch_name = format!("agent/{safe_id}");
+        let worktree_path = self.worktrees_root.join(&safe_id);
+
+        let _guard = self.provision_lock.lock().await;
+        let merge_message = format!("barq: Merge worktree {safe_id}");
+        self.run_git(&["merge", "--no-ff", &branch_name, "-m", &merge_message])
+            .await?;
+
+        if worktree_path.exists() {
+            let wt_str = worktree_path.to_string_lossy().to_string();
+            self.run_git(&["worktree", "remove", "--force", &wt_str])
+                .await?;
+        }
+
+        self.run_git(&["branch", "-d", &branch_name]).await?;
+        self.run_git(&["rev-parse", "HEAD"]).await
+    }
+
+    pub async fn discard_by_task_id(&self, task_id: &str) -> Result<(), WorktreeError> {
+        let safe_id = sanitize_slug(task_id);
+        let branch_name = format!("agent/{safe_id}");
+        let worktree_path = self.worktrees_root.join(&safe_id);
+
+        let _guard = self.provision_lock.lock().await;
+        if worktree_path.exists() {
+            let wt_str = worktree_path.to_string_lossy().to_string();
+            self.run_git(&["worktree", "remove", "--force", &wt_str])
+                .await?;
+        }
+
+        let ref_name = format!("refs/heads/{branch_name}");
+        let branch_exists = Command::new("git")
+            .args(["show-ref", "--verify", "--quiet", &ref_name])
+            .current_dir(&self.repo_root)
+            .stdin(Stdio::null())
+            .status()
+            .await?
+            .success();
+        if branch_exists {
+            self.run_git(&["branch", "-D", &branch_name]).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn run_git(&self, args: &[&str]) -> Result<String, WorktreeError> {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&self.repo_root)
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            } else {
+                stderr
+            };
+            return Err(WorktreeError::GitFailed {
+                command: format!("git {}", args.join(" ")),
+                stderr: detail,
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 }
 

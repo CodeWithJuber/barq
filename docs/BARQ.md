@@ -1,0 +1,102 @@
+# Barq Architecture & Reference
+
+Barq is a deterministic, kernel-sandboxed, native Rust agentic AI coding IDE built on top of Zed/GPUI.
+
+## Crate Architecture
+
+| Crate | Path | Responsibility |
+| --- | --- | --- |
+| `barq_memory` | `crates/barq_memory` | Hikmah hash-chained JSONL ledger (`.hikmah/memory.jsonl`), `.forge/state.md` bounded handoff store, secret rejection, memory kill-switch (`.barq/memory-config.json` / `BARQ_MEMORY`), and claim-conflict resolution. |
+| `barq_worktree` | `crates/barq_worktree` | Isolated checkpoint store using temporary Git indexes (`CheckpointStore`, `RewindMode`) and parallel agent worktrees under `.barq/worktrees/` (`ParallelWorktreeManager`, `PortAllocator`). |
+| `barq_codegraph` | `crates/barq_codegraph` | Incremental Merkle-diff tree-sitter code graph (`.barq/codegraph.sqlite`), `atlas_has` symbol checks, recursive impact queries, hybrid BM25/vector RRF search, `preview_edit`, and `LspStdioClient`. |
+| `barq_sandbox` | `crates/barq_sandbox` | Fail-closed OS kernel sandboxing (macOS Seatbelt, Linux bubblewrap, Windows AppContainer plan), `HostFilesystemLocation` canonical symlink/protected-path guards, secret-env filtering, and egress proxy/broker. |
+| `barq_router` | `crates/barq_router` | Four-zone prompt caching assembler (`PromptAssembler`, `CacheAuditor`), `HardBudgetBreaker`, `AsyncOsKeychain` + local vault fallback, Anthropic/OpenAI-compatible HTTP clients, local inference scheduling, and `evaluate_suite` / `score_calibration` evals. |
+| `barq_harness` | `crates/barq_harness` | Adaptive edit strategy router (`select_edit_route`: `LspRename`, `Hashline`, `StructureAwareDiff`, `FastApply`), atomic hashline and LSP edit application, doom-loop breaker, and 6-phase edit state machine. |
+| `barq_bridge` | `crates/barq_bridge` | Headless `barq-daemon` binary implementing ACP v1.0 JSON-RPC 2.0 over stdio, subprocess supervision, MCP tool-list SHA-256 pinning (`.barq/mcp-pins.json`), and CLI subcommands. |
+| `barq_ui` | `crates/barq_ui` | Native GPUI Cockpit (`BarqCockpitView`), Spec-Driven Development pane (`SddSpecPaneView`), MultiBuffer `GovernanceBadgeView`, and live `BarqDaemonClient`. |
+
+## Local macOS Build
+
+Build the native `Barq.app` bundle (containing `barq`, `barq-cli`, and `barq-daemon` inside `Barq.app/Contents/MacOS/`) with:
+
+```bash
+./script/build-barq-mac            # debug build (default)
+./script/build-barq-mac --release  # release build
+```
+
+Prerequisites:
+- Full Xcode installed and selected (`sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`)
+- Apple Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`, verified via `xcrun --find metal`)
+
+Launch the resulting bundle:
+
+```bash
+open target/barq/Barq.app
+```
+
+## `barq-daemon` CLI Reference
+
+Global options:
+- `--repo <PATH>`: Repository root directory (defaults to current working directory).
+- `--pin-file <PATH>`: Path to MCP SHA-256 pin store (defaults to `<repo>/.barq/mcp-pins.json`).
+
+Subcommands (default when omitted: `serve`):
+
+| Subcommand | Description |
+| --- | --- |
+| `serve` | Run the ACP v1.0 JSON-RPC 2.0 server over stdin/stdout. |
+| `verify-ledger [--expect-head <HASH>] [--json]` | Verify the Hikmah hash-chained ledger. |
+| `forge-verify [--json]` | Run `forge verify` and return the 4-state verdict. |
+| `probe-mcp [--json]` | Probe configured MCP servers and pin/verify their tool-list SHA-256 digests. |
+| `status [--json]` | Print Barq memory, handoff, and managed MCP server status. |
+| `session-start [--query <QUERY>] [--json]` | Emit bounded SessionStart memory & handoff context. |
+| `memory-control <on\|off>` | Toggle persistent memory on or off. |
+| `doctor [--json]` | Run unified diagnostics across sandbox, ledger, handoff, and codegraph. |
+| `codegraph-index [--json]` | Incrementally index repository code into `.barq/codegraph.sqlite`. |
+| `atlas-has <SYMBOL> [--json]` | Anti-hallucination symbol existence check. |
+| `impact <SYMBOL> [--depth <N>] [--json]` | Transitive recursive CTE blast-radius impact query for a symbol (default depth `6`). |
+| `code-search <QUERY> [--limit <N>] [--budget <N>] [--json]` | Hybrid BM25 + dense vector + RRF code search within a token budget. |
+| `sandbox-run <COMMAND...>` | Execute a command inside the fail-closed OS kernel sandbox. |
+| `cockpit-status [--json]` | Emit a `CockpitStatusSnapshot` JSON or status summary. |
+| `eval --suite <PATH> [--k <N>] [--json]` | Evaluate a benchmark suite JSON file (`pass@k`, `pass^k`, and calibration scorecard). |
+| `worktree-create <TASK_ID> [--json]` | Provision an isolated parallel agent git worktree for a task. |
+| `worktree-list [--json]` | List provisioned parallel agent worktrees for the repository. |
+| `worktree-merge <TASK_ID> [--json]` | Merge `agent/<task_id>` (`--no-ff`) into `HEAD`, remove the worktree, and delete the branch. |
+| `worktree-discard <TASK_ID> [--json]` | Force-remove the worktree and delete `agent/<task_id>` if present. |
+| `conflict-resolve <CLAIM_KEY> <approve\|supersede\|purge> [--value <VALUE>] [--json]` | Resolve active Hikmah claim conflicts for `claim_key`. |
+| `keychain-check [--json]` | Perform a read-only probe of OS keychain backend availability. |
+| `preview-edit <FILE> --content-file <PATH> [--json]` | Preview syntax validity and symbol additions/removals using CodeGraph. |
+
+## ACP `session/prompt` Command Reference
+
+When running `barq-daemon serve`, `session/prompt` dispatches the following slash commands (also listed by `/status`):
+
+- **Session & Memory:** `/session-start`, `/memory-inspect`, `/memory-forget <trace_id> [reason]`, `/memory-off`, `/memory-on`, `/conflict-resolve <claim_key> <approve|supersede|purge> [value]`, `/verify-ledger`, `/handoff`, `/recall <query>`
+- **Checkpoints & Worktrees:** `/checkpoint [label]`, `/rewind-preview <checkpoint_id>`, `/rewind <checkpoint_id> [files|thread]`, `/worktree-provision <task_id> <slug>`, `/worktree-merge <task_id>`, `/worktree-discard <task_id>`
+- **CodeGraph & Edits:** `/codegraph-index`, `/atlas-has <symbol>`, `/impact <symbol>`, `/code-search <query>`, `/hashline-render <relative_path>`, `/edit-route <rename|patch|refactor> <tokens> <lines>`, `/lsp-apply-edits <json>`, `/lsp-rename-preview <json>`, `/preview-edit <json>`
+- **Sandbox, Verification & Cockpit:** `/sandbox-doctor`, `/sandbox-run <program> [args...]`, `/forge-verify`, `/probe-mcp`, `/budget-status`, `/cockpit-status`, `/steer <instruction>`, `/eval-scorecard <json>`, `/status`
+
+## Kernel Sandbox & MCP Pinning Model
+
+### Kernel Sandbox (`barq_sandbox`)
+- **Workspace & Protected Path Guard:** `HostFilesystemLocation::capture` and `capture_write` canonicalize target paths and reject symlink escapes outside the workspace (`PathEscape`) as well as writes into protected control paths such as `.git/hooks` and `.barq/` (`ReadOnlyProtectedPath`).
+- **OS Enforcement:** `SandboxPolicy::for_workspace` strips secret-like environment variables (`is_secret_env_name`), denies outbound network access by default (`NetworkDenied`), and executes commands under macOS Seatbelt profiles (`build_macos_seatbelt_profile`), Linux bubblewrap (`build_linux_bwrap_args`), or Windows AppContainer plans (`build_windows_appcontainer_plan`), with optional egress proxy mediation (`run_sandboxed_with_egress_proxy`).
+
+### MCP Tool-List SHA-256 Pinning (`barq_bridge`)
+- Configured MCP servers (from `.barq/bridge.json`) are probed via `probe-mcp` or `/probe-mcp`.
+- `compute_tools_digest` canonicalizes each tool's `name`, `description`, and sorted `inputSchema` JSON keys, sorts tools by name, and computes a SHA-256 digest.
+- `DigestPinStore` persists server digests to `.barq/mcp-pins.json`. On first probe, a server receives `PinVerdict::PinnedNew`; on subsequent probes, any silent tool-definition mutation (rug-pull) triggers `PinVerdict::Tampered` and `ManagedServerStatus::Tampered` / `BridgeError::ToolTamperingDetected`.
+
+## `barq-v*` Release Flow
+
+Barq release tags use the `barq-v*` prefix (rather than `v*`) so they do not collide with upstream Zed `v0.*` / `v1.*` tags.
+
+1. Pushing a tag matching `barq-v*` (e.g., `barq-v0.1.0`) triggers `.github/workflows/barq-release.yml`.
+2. **`verify-gate`:** Runs `cargo test` across `barq_memory`, `barq_bridge`, `barq_worktree`, `barq_router`, `barq_harness`, `barq_codegraph`, `barq_sandbox`, and `barq_ui`, followed by `./script/check-licenses`.
+3. **`build-release`:** Builds `barq-daemon`, `barq-cli`, and `barq` across:
+   - `aarch64-apple-darwin` -> `Barq-aarch64-apple-darwin.dmg`
+   - `x86_64-apple-darwin` -> `Barq-x86_64-apple-darwin.dmg`
+   - `x86_64-unknown-linux-gnu` -> `barq-x86_64-unknown-linux-gnu.tar.gz`
+   - `x86_64-pc-windows-msvc` -> `barq-x86_64-pc-windows-msvc.zip`
+4. **`publish-release`:** Runs when `startsWith(github.ref, 'refs/tags/barq-v')`, generates `SHA256SUMS.txt`, and publishes all archives and `.sha256` checksums to the GitHub Release.
+5. `packaging/homebrew/barq.rb` references `https://github.com/CodeWithJuber/barq/releases/download/barq-v#{version}/Barq-#{arch}.dmg` and installs `Barq.app` plus `barq` (`barq-cli`) and `barq-daemon` binaries.

@@ -332,4 +332,129 @@ mod tests {
         assert_eq!(ports.len(), 4);
         assert_eq!(branches.len(), 4);
     }
+
+    #[tokio::test]
+    async fn provision_merge_and_discard_worktrees() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        init_git_repo(temp_dir.path()).await;
+
+        let autocrlf_status = Command::new("git")
+            .args(["config", "core.autocrlf", "false"])
+            .current_dir(temp_dir.path())
+            .stdin(Stdio::null())
+            .status()
+            .await
+            .expect("git config autocrlf");
+        assert!(autocrlf_status.success());
+
+        fs::write(temp_dir.path().join("README.md"), "base\n").expect("write readme");
+        for args in [vec!["add", "README.md"], vec!["commit", "-m", "initial"]] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(temp_dir.path())
+                .stdin(Stdio::null())
+                .status()
+                .await
+                .expect("git initial commit");
+            assert!(status.success());
+        }
+
+        let manager = ParallelWorktreeManager::for_repo(temp_dir.path());
+        let merge_wt = manager
+            .provision("task-merge", "task-merge")
+            .await
+            .expect("provision merge worktree");
+
+        for (key, value) in [
+            ("user.name", "Barq Test"),
+            ("user.email", "barq@example.com"),
+        ] {
+            let status = Command::new("git")
+                .args(["config", key, value])
+                .current_dir(&merge_wt.worktree_path)
+                .stdin(Stdio::null())
+                .status()
+                .await
+                .expect("git config in worktree");
+            assert!(status.success());
+        }
+
+        fs::write(
+            merge_wt.worktree_path.join("merged_feature.txt"),
+            "hello from worktree\n",
+        )
+        .expect("write merged_feature.txt");
+        for args in [
+            vec!["add", "merged_feature.txt"],
+            vec!["commit", "-m", "add merged_feature"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&merge_wt.worktree_path)
+                .stdin(Stdio::null())
+                .status()
+                .await
+                .expect("commit in worktree");
+            assert!(status.success());
+        }
+
+        let head = manager
+            .merge_by_task_id("task-merge")
+            .await
+            .expect("merge_by_task_id succeeds");
+        assert!(!head.is_empty());
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join("merged_feature.txt"))
+                .expect("merged file on main"),
+            "hello from worktree\n"
+        );
+        assert!(!merge_wt.worktree_path.exists());
+        let merge_branch_exists = Command::new("git")
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/agent/task-merge",
+            ])
+            .current_dir(temp_dir.path())
+            .stdin(Stdio::null())
+            .status()
+            .await
+            .expect("git show-ref")
+            .success();
+        assert!(!merge_branch_exists);
+
+        let discard_wt = manager
+            .provision("task-discard", "task-discard")
+            .await
+            .expect("provision discard worktree");
+        fs::write(discard_wt.worktree_path.join("scratch.txt"), "throwaway\n")
+            .expect("write scratch.txt");
+
+        manager
+            .discard_by_task_id("task-discard")
+            .await
+            .expect("discard_by_task_id succeeds");
+        assert!(!discard_wt.worktree_path.exists());
+        let discard_branch_exists = Command::new("git")
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/agent/task-discard",
+            ])
+            .current_dir(temp_dir.path())
+            .stdin(Stdio::null())
+            .status()
+            .await
+            .expect("git show-ref")
+            .success();
+        assert!(!discard_branch_exists);
+
+        // Discarding an already-removed task is idempotent.
+        manager
+            .discard_by_task_id("task-discard")
+            .await
+            .expect("idempotent discard succeeds");
+    }
 }

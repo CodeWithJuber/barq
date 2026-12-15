@@ -133,6 +133,28 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Merge a provisioned agent worktree branch back into HEAD and clean up.
+    WorktreeMerge {
+        task_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discard a provisioned agent worktree and delete its branch.
+    WorktreeDiscard {
+        task_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a Hikmah claim conflict by approving, superseding, or purging traces.
+    ConflictResolve {
+        claim_key: String,
+        #[arg(value_parser = ["approve", "supersede", "purge"])]
+        mode: String,
+        #[arg(long)]
+        value: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect OS keychain backend availability without writing credentials.
     KeychainCheck {
         #[arg(long)]
@@ -445,6 +467,68 @@ async fn main() -> Result<()> {
                         card.action_state
                     );
                 }
+            }
+        }
+        Command::WorktreeMerge { task_id, json } => {
+            let manager = ParallelWorktreeManager::for_repo(&repo_root);
+            let head_commit = manager.merge_by_task_id(&task_id).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "task_id": task_id,
+                        "merged": true,
+                        "head_commit": head_commit,
+                    }))?
+                );
+            } else {
+                println!("worktree merged: task_id={task_id} head={head_commit}");
+            }
+        }
+        Command::WorktreeDiscard { task_id, json } => {
+            let manager = ParallelWorktreeManager::for_repo(&repo_root);
+            manager.discard_by_task_id(&task_id).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "task_id": task_id,
+                        "discarded": true,
+                    }))?
+                );
+            } else {
+                println!("worktree discarded: task_id={task_id}");
+            }
+        }
+        Command::ConflictResolve {
+            claim_key,
+            mode,
+            value,
+            json,
+        } => {
+            let memory = BarqMemory::for_repo(&repo_root);
+            let resolved_count =
+                memory.resolve_claim_conflict_controlled(&claim_key, &mode, value.as_deref())?;
+            let remaining_conflicts = if memory.hikmah_ledger_path().is_file() {
+                memory.open_existing_ledger()?.conflicts().len()
+            } else {
+                0
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "claim_key": claim_key,
+                        "mode": mode,
+                        "winning_value": value,
+                        "resolved_count": resolved_count,
+                        "remaining_conflicts": remaining_conflicts,
+                    }))?
+                );
+            } else {
+                println!(
+                    "conflict resolved: claim_key={claim_key} mode={mode} resolved_count={resolved_count} remaining_conflicts={remaining_conflicts}"
+                );
             }
         }
         Command::KeychainCheck { json } => {
