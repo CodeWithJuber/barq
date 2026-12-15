@@ -233,7 +233,10 @@ mod tests {
         let script = format!(
             r#"import json, sys
 
-for raw in sys.stdin:
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
     raw = raw.strip()
     if not raw:
         continue
@@ -275,12 +278,12 @@ for raw in sys.stdin:
             id: "mock-mcp".to_string(),
             kind: SubprocessKind::CustomMcp,
             command: PYTHON_BIN.to_string(),
-            args: vec![script_path.to_string_lossy().to_string()],
+            args: vec!["-u".to_string(), script_path.to_string_lossy().to_string()],
             working_dir: temp_dir.path().to_path_buf(),
             env: BTreeMap::new(),
             enabled: true,
             auto_restart: false,
-            startup_timeout_ms: 4000,
+            startup_timeout_ms: 15_000,
         };
 
         let mut pin_store = DigestPinStore::load(&pin_path).expect("pin store");

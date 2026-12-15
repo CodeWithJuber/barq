@@ -315,7 +315,10 @@ async fn barq_daemon_probe_mcp_pins_digest_and_blocks_tool_tampering() {
 
 state_file = sys.argv[1]
 
-for raw in sys.stdin:
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
     raw = raw.strip()
     if not raw:
         continue
@@ -368,6 +371,7 @@ for raw in sys.stdin:
             kind: barq_bridge::SubprocessKind::CustomMcp,
             command: PYTHON_BIN.to_string(),
             args: vec![
+                "-u".to_string(),
                 script_path.to_string_lossy().into_owned(),
                 state_path.to_string_lossy().into_owned(),
             ],
@@ -375,7 +379,7 @@ for raw in sys.stdin:
             env: std::collections::BTreeMap::new(),
             enabled: true,
             auto_restart: false,
-            startup_timeout_ms: 5000,
+            startup_timeout_ms: 15_000,
         }],
     };
     std::fs::write(
