@@ -35,9 +35,9 @@ impl BarqDaemonClient {
         }
     }
 
-    async fn run_json_command(&self, repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    async fn run_command_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
         let mut command = Command::new(&self.binary_path);
-        command.arg("--repo").arg(repo_root).args(args);
+        command.args(args);
         command.kill_on_drop(true);
 
         let timeout_duration = Duration::from_millis(self.timeout_ms);
@@ -68,12 +68,19 @@ impl BarqDaemonClient {
         Ok(output.stdout)
     }
 
+    async fn run_json_command(&self, args: &[&str]) -> Result<serde_json::Value, String> {
+        let stdout = self.run_command_bytes(args).await?;
+        serde_json::from_slice(&stdout)
+            .map_err(|error| format!("failed to parse daemon JSON response: {error}"))
+    }
+
     pub async fn fetch_cockpit_snapshot(
         &self,
         repo_root: &Path,
     ) -> Result<CockpitDaemonSnapshot, String> {
+        let repo_str = repo_root.to_string_lossy();
         let stdout = self
-            .run_json_command(repo_root, &["cockpit-status", "--json"])
+            .run_command_bytes(&["--repo", &repo_str, "cockpit-status", "--json"])
             .await?;
         serde_json::from_slice(&stdout)
             .map_err(|error| format!("failed to parse cockpit-status JSON: {error}"))
@@ -84,11 +91,46 @@ impl BarqDaemonClient {
         repo_root: &Path,
         task_id: &str,
     ) -> Result<serde_json::Value, String> {
-        let stdout = self
-            .run_json_command(repo_root, &["worktree-create", task_id, "--json"])
-            .await?;
-        serde_json::from_slice(&stdout)
-            .map_err(|error| format!("failed to parse worktree-create JSON: {error}"))
+        let repo_str = repo_root.to_string_lossy();
+        self.run_json_command(&["--repo", &repo_str, "worktree-create", task_id, "--json"])
+            .await
+    }
+
+    pub async fn merge_worktree(
+        &self,
+        repo_root: &Path,
+        task_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        let repo_str = repo_root.to_string_lossy();
+        self.run_json_command(&["--repo", &repo_str, "worktree-merge", task_id, "--json"])
+            .await
+    }
+
+    pub async fn discard_worktree(
+        &self,
+        repo_root: &Path,
+        task_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        let repo_str = repo_root.to_string_lossy();
+        self.run_json_command(&["--repo", &repo_str, "worktree-discard", task_id, "--json"])
+            .await
+    }
+
+    pub async fn resolve_conflict(
+        &self,
+        repo_root: &Path,
+        claim_key: &str,
+        mode: &str,
+        winning_value: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let repo_str = repo_root.to_string_lossy();
+        let mut args = vec!["--repo", &repo_str, "conflict-resolve", claim_key, mode];
+        if let Some(value) = winning_value {
+            args.push("--value");
+            args.push(value);
+        }
+        args.push("--json");
+        self.run_json_command(&args).await
     }
 }
 
@@ -161,5 +203,86 @@ EOF
             vec!["Verify daemon client".to_string()]
         );
         assert_eq!(state.control.state, AgentRunState::Running);
+    }
+
+    #[tokio::test]
+    async fn worktree_and_conflict_mutations_pass_exact_args_and_parse_json() {
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let script_path = temp_dir.path().join("mock-barq-mutations.sh");
+        let script = r#"#!/bin/sh
+set -eu
+repo_expected=""
+case "$3" in
+  worktree-merge)
+    if [ "$#" -ne 5 ] || [ "$1" != "--repo" ] || [ "$4" != "wt-42" ] || [ "$5" != "--json" ]; then
+      echo "unexpected merge args: $*" >&2
+      exit 2
+    fi
+    printf '{"action":"merge","task_id":"%s","status":"merged"}\n' "$4"
+    ;;
+  worktree-discard)
+    if [ "$#" -ne 5 ] || [ "$1" != "--repo" ] || [ "$4" != "wt-99" ] || [ "$5" != "--json" ]; then
+      echo "unexpected discard args: $*" >&2
+      exit 2
+    fi
+    printf '{"action":"discard","task_id":"%s","status":"discarded"}\n' "$4"
+    ;;
+  conflict-resolve)
+    if [ "$#" -eq 8 ] && [ "$1" = "--repo" ] && [ "$4" = "db.port" ] && [ "$5" = "approve" ] && [ "$6" = "--value" ] && [ "$7" = "5432" ] && [ "$8" = "--json" ]; then
+      printf '{"action":"resolve","claim_key":"%s","mode":"%s","value":"%s"}\n' "$4" "$5" "$7"
+    elif [ "$#" -eq 6 ] && [ "$1" = "--repo" ] && [ "$4" = "db.port" ] && [ "$5" = "purge" ] && [ "$6" = "--json" ]; then
+      printf '{"action":"resolve","claim_key":"%s","mode":"%s"}\n' "$4" "$5"
+    else
+      echo "unexpected resolve args: $*" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "unexpected command: $*" >&2
+    exit 2
+    ;;
+esac
+"#;
+        std::fs::write(&script_path, script).expect("write mock daemon script");
+        let mut permissions = std::fs::metadata(&script_path)
+            .expect("script metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).expect("chmod +x mock script");
+
+        let client = BarqDaemonClient::with_binary(&script_path);
+
+        let merged = client
+            .merge_worktree(temp_dir.path(), "wt-42")
+            .await
+            .expect("merge worktree");
+        assert_eq!(merged["action"], "merge");
+        assert_eq!(merged["task_id"], "wt-42");
+        assert_eq!(merged["status"], "merged");
+
+        let discarded = client
+            .discard_worktree(temp_dir.path(), "wt-99")
+            .await
+            .expect("discard worktree");
+        assert_eq!(discarded["action"], "discard");
+        assert_eq!(discarded["task_id"], "wt-99");
+        assert_eq!(discarded["status"], "discarded");
+
+        let approved = client
+            .resolve_conflict(temp_dir.path(), "db.port", "approve", Some("5432"))
+            .await
+            .expect("approve conflict");
+        assert_eq!(approved["action"], "resolve");
+        assert_eq!(approved["claim_key"], "db.port");
+        assert_eq!(approved["mode"], "approve");
+        assert_eq!(approved["value"], "5432");
+
+        let purged = client
+            .resolve_conflict(temp_dir.path(), "db.port", "purge", None)
+            .await
+            .expect("purge conflict");
+        assert_eq!(purged["action"], "resolve");
+        assert_eq!(purged["claim_key"], "db.port");
+        assert_eq!(purged["mode"], "purge");
     }
 }

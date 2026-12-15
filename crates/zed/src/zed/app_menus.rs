@@ -62,6 +62,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             "Stop Barq Agent",
             barq_ui::StopActiveAgent,
         ));
+        view_items.push(MenuItem::action(
+            "Verify Diffs (Barq)",
+            barq_ui::VerifyOpenDiffs,
+        ));
     }
 
     view_items.extend([

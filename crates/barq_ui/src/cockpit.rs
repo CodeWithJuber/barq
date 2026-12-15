@@ -248,6 +248,106 @@ impl BarqCockpitView {
     pub fn new(state: CockpitState) -> Self {
         Self { state }
     }
+
+    fn spawn_daemon_task<T, F, Fut, OnResult>(cx: &mut Context<Self>, work: F, on_result: OnResult)
+    where
+        T: Send + 'static,
+        F: FnOnce(BarqDaemonClient) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+        OnResult: FnOnce(&mut Self, Result<T, String>) + 'static,
+    {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let client = BarqDaemonClient::discover();
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        work(client).await
+                    } else {
+                        match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(runtime) => runtime.block_on(work(client)),
+                            Err(error) => Err(format!("failed to build tokio runtime: {error}")),
+                        }
+                    }
+                })
+                .await;
+
+            if let Err(error) = this.update(cx, |view, cx| {
+                on_result(view, result);
+                cx.notify();
+            }) {
+                eprintln!("barq_ui: failed to update cockpit view from daemon task: {error:#}");
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_daemon_sync<T, F, Fut>(cx: &mut Context<Self>, success_status: String, work: F)
+    where
+        T: Send + 'static,
+        F: FnOnce(BarqDaemonClient) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    {
+        Self::spawn_daemon_task(cx, work, move |view, result| match result {
+            Ok(_) => {
+                view.state.last_refresh_status = Some(success_status);
+            }
+            Err(err) => {
+                view.state.last_refresh_status = Some(format!("sync error: {err}"));
+            }
+        });
+    }
+
+    fn mutate_worktree_and_sync(
+        &mut self,
+        task_id: String,
+        is_merge: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let applied = if is_merge {
+            self.state.merge_worktree(&task_id)
+        } else {
+            self.state.discard_worktree(&task_id)
+        };
+        if applied && let Some(repo_root) = self.state.repo_root.clone() {
+            let status = if is_merge {
+                format!("merged {task_id}")
+            } else {
+                format!("discarded {task_id}")
+            };
+            Self::spawn_daemon_sync(cx, status, move |client| async move {
+                if is_merge {
+                    client.merge_worktree(&repo_root, &task_id).await
+                } else {
+                    client.discard_worktree(&repo_root, &task_id).await
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn resolve_conflict_and_sync(
+        &mut self,
+        claim_key: String,
+        resolution: ConflictResolution,
+        mode: &'static str,
+        winning_value: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.resolve_conflict(&claim_key, resolution)
+            && let Some(repo_root) = self.state.repo_root.clone()
+        {
+            let status = format!("resolved {claim_key} ({mode})");
+            Self::spawn_daemon_sync(cx, status, move |client| async move {
+                client
+                    .resolve_conflict(&repo_root, &claim_key, mode, winning_value.as_deref())
+                    .await
+            });
+        }
+        cx.notify();
+    }
 }
 
 impl Render for BarqCockpitView {
@@ -304,48 +404,23 @@ impl Render for BarqCockpitView {
                                             .clone()
                                             .or_else(|| std::env::current_dir().ok())
                                             .unwrap_or_else(|| PathBuf::from("."));
-                                        cx.spawn(async move |this, cx| {
-                                            let fetched = cx
-                                                .background_spawn(async move {
-                                                    let client = BarqDaemonClient::discover();
-                                                    if tokio::runtime::Handle::try_current().is_ok() {
-                                                        client.fetch_cockpit_snapshot(&repo_root).await
-                                                    } else {
-                                                        match tokio::runtime::Builder::new_current_thread()
-                                                            .enable_all()
-                                                            .build()
-                                                        {
-                                                            Ok(runtime) => runtime.block_on(
-                                                                client.fetch_cockpit_snapshot(&repo_root),
-                                                            ),
-                                                            Err(error) => Err(format!(
-                                                                "failed to build tokio runtime: {error}"
-                                                            )),
-                                                        }
-                                                    }
-                                                })
-                                                .await;
-
-                                            if let Err(error) = this.update(cx, |view, cx| {
-                                                match fetched {
-                                                    Ok(snapshot) => {
-                                                        view.state.apply_daemon_snapshot(snapshot);
-                                                        view.state.last_refresh_status =
-                                                            Some("refreshed".to_string());
-                                                    }
-                                                    Err(err) => {
-                                                        view.state.last_refresh_status =
-                                                            Some(format!("refresh error: {err}"));
-                                                    }
+                                        Self::spawn_daemon_task(
+                                            cx,
+                                            move |client| async move {
+                                                client.fetch_cockpit_snapshot(&repo_root).await
+                                            },
+                                            |view, fetched| match fetched {
+                                                Ok(snapshot) => {
+                                                    view.state.apply_daemon_snapshot(snapshot);
+                                                    view.state.last_refresh_status =
+                                                        Some("refreshed".to_string());
                                                 }
-                                                cx.notify();
-                                            }) {
-                                                eprintln!(
-                                                    "barq_ui: failed to update cockpit view on refresh: {error:#}"
-                                                );
-                                            }
-                                        })
-                                        .detach();
+                                                Err(err) => {
+                                                    view.state.last_refresh_status =
+                                                        Some(format!("refresh error: {err}"));
+                                                }
+                                            },
+                                        );
                                     }))
                                     .child("Refresh"),
                             )
@@ -419,7 +494,8 @@ impl Render for BarqCockpitView {
         }
 
         if let Some(status) = &self.state.last_refresh_status {
-            let is_error = status.starts_with("refresh error:");
+            let is_error =
+                status.starts_with("refresh error:") || status.starts_with("sync error:");
             root = root.child(
                 div()
                     .px(px(8.0))
@@ -484,8 +560,11 @@ impl Render for BarqCockpitView {
                                     .text_color(rgb(0xffffff))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.state.merge_worktree(&task_id_for_merge);
-                                        cx.notify();
+                                        this.mutate_worktree_and_sync(
+                                            task_id_for_merge.clone(),
+                                            true,
+                                            cx,
+                                        );
                                     }))
                                     .child("Merge"),
                             )
@@ -499,8 +578,11 @@ impl Render for BarqCockpitView {
                                     .text_color(rgb(0xe6edf3))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.state.discard_worktree(&task_id_for_discard);
-                                        cx.notify();
+                                        this.mutate_worktree_and_sync(
+                                            task_id_for_discard.clone(),
+                                            false,
+                                            cx,
+                                        );
                                     }))
                                     .child("Discard"),
                             ),
@@ -546,11 +628,15 @@ impl Render for BarqCockpitView {
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
                                         if let Some(value) = primary_value.clone() {
-                                            this.state.resolve_conflict(
-                                                &claim_key_approve,
-                                                ConflictResolution::AcceptValue { value },
+                                            this.resolve_conflict_and_sync(
+                                                claim_key_approve.clone(),
+                                                ConflictResolution::AcceptValue {
+                                                    value: value.clone(),
+                                                },
+                                                "approve",
+                                                Some(value),
+                                                cx,
                                             );
-                                            cx.notify();
                                         }
                                     }))
                                     .child("Approve"),
@@ -566,11 +652,15 @@ impl Render for BarqCockpitView {
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
                                         if let Some(value) = supersede_value.clone() {
-                                            this.state.resolve_conflict(
-                                                &claim_key_supersede,
-                                                ConflictResolution::AcceptValue { value },
+                                            this.resolve_conflict_and_sync(
+                                                claim_key_supersede.clone(),
+                                                ConflictResolution::AcceptValue {
+                                                    value: value.clone(),
+                                                },
+                                                "supersede",
+                                                Some(value),
+                                                cx,
                                             );
-                                            cx.notify();
                                         }
                                     }))
                                     .child("Supersede"),
@@ -585,11 +675,13 @@ impl Render for BarqCockpitView {
                                     .text_color(rgb(0xffffff))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.state.resolve_conflict(
-                                            &claim_key_purge,
+                                        this.resolve_conflict_and_sync(
+                                            claim_key_purge.clone(),
                                             ConflictResolution::PurgeAll,
+                                            "purge",
+                                            None,
+                                            cx,
                                         );
-                                        cx.notify();
                                     }))
                                     .child("Purge"),
                             ),

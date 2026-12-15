@@ -27,6 +27,8 @@ gpui::actions!(
         PauseActiveAgent,
         /// Stop the active Barq agent loop externally.
         StopActiveAgent,
+        /// Verify open diffs via `barq-daemon forge-verify` and attach governance badges.
+        VerifyOpenDiffs,
     ]
 );
 

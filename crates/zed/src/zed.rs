@@ -25,7 +25,7 @@ use breadcrumbs::Breadcrumbs;
 use client::zed_urls;
 use collections::VecDeque;
 use debugger_ui::debugger_panel::DebugPanel;
-use editor::{Editor, MultiBuffer};
+use editor::{Editor, GovernanceBadge, MultiBuffer, VerifyVerdict};
 use extension_host::ExtensionStore;
 use feature_flags::{FeatureFlagAppExt as _, PanicFeatureFlag};
 use fs::Fs;
@@ -326,6 +326,123 @@ pub fn init(cx: &mut App) {
     })
     .on_action(|_: &About, cx| {
         open_about_window(cx);
+    })
+    .on_action(|_: &barq_ui::VerifyOpenDiffs, cx| {
+        with_active_or_new_workspace(cx, |workspace, window, cx| {
+            let Some(repo_root) = workspace
+                .worktrees(cx)
+                .next()
+                .map(|wt| wt.read(cx).abs_path().to_path_buf())
+            else {
+                struct VerifyOpenDiffsNoRepo;
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<VerifyOpenDiffsNoRepo>(),
+                        "No workspace folder open to verify diffs.",
+                    ),
+                    cx,
+                );
+                return;
+            };
+
+            let editors: Vec<WeakEntity<Editor>> = workspace
+                .items_of_type::<Editor>(cx)
+                .map(|editor| editor.downgrade())
+                .collect();
+
+            let binary_name = if cfg!(windows) {
+                "barq-daemon.exe"
+            } else {
+                "barq-daemon"
+            };
+            let daemon_bin = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|parent| parent.join(binary_name)))
+                .filter(|candidate| candidate.is_file())
+                .unwrap_or_else(|| PathBuf::from(binary_name));
+
+            cx.spawn_in(window, async move |workspace, cx| {
+                let output = cx
+                    .background_spawn(async move {
+                        util::command::new_command(&daemon_bin)
+                            .arg("--repo")
+                            .arg(&repo_root)
+                            .args(["forge-verify", "--json"])
+                            .output()
+                            .await
+                    })
+                    .await
+                    .context("failed to execute barq-daemon forge-verify")?;
+
+                if !output.status.success() && output.stdout.is_empty() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    anyhow::bail!(
+                        "barq-daemon forge-verify failed with status {}: {}",
+                        output.status,
+                        stderr.trim()
+                    );
+                }
+
+                let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+                    .context("failed to parse forge-verify JSON output")?;
+                let verdict_str = parsed
+                    .get("verdict")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("NOT_CONFIGURED");
+                let verdict = match verdict_str {
+                    "PASS" => VerifyVerdict::Pass,
+                    "FAIL" => VerifyVerdict::Fail,
+                    "INCOMPLETE" => VerifyVerdict::Incomplete,
+                    _ => VerifyVerdict::NotConfigured,
+                };
+
+                workspace.update_in(cx, |workspace, _, cx| {
+                    let mut updated_buffers = 0usize;
+                    for weak_editor in editors {
+                        if let Some(editor) = weak_editor.upgrade() {
+                            editor.update(cx, |editor, cx| {
+                                editor.buffer().update(cx, |multi_buffer, cx| {
+                                    let buffer_ids: Vec<_> = multi_buffer
+                                        .all_buffers()
+                                        .into_iter()
+                                        .map(|buffer| buffer.read(cx).remote_id())
+                                        .collect();
+                                    for buffer_id in buffer_ids {
+                                        multi_buffer.set_governance_badge(
+                                            buffer_id,
+                                            GovernanceBadge::new(verdict),
+                                            cx,
+                                        );
+                                        updated_buffers += 1;
+                                    }
+                                });
+                            });
+                        }
+                    }
+
+                    struct VerifyOpenDiffsResult;
+                    workspace.show_toast(
+                        Toast::new(
+                            NotificationId::unique::<VerifyOpenDiffsResult>(),
+                            format!(
+                                "Barq verify: {} ({} buffer(s) updated)",
+                                verdict.badge_label(),
+                                updated_buffers
+                            ),
+                        ),
+                        cx,
+                    );
+                })?;
+
+                anyhow::Ok(())
+            })
+            .detach_and_prompt_err(
+                "Error verifying open diffs",
+                window,
+                cx,
+                |_, _, _| None,
+            );
+        });
     });
 }
 
@@ -1735,7 +1852,7 @@ fn open_about_window(cx: &mut App) {
     let open_window = cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("About Zed".into()),
+                title: Some("About Barq".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(12.), px(12.))),
             }),

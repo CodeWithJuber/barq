@@ -764,6 +764,8 @@
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "cmd-shift-d": "debug_panel::ToggleFocus",
       "cmd-?": "agent::ToggleFocus",
+      "cmd-alt-shift-c": "barq_ui::ToggleBarqCockpit",
+      "cmd-alt-shift-s": "barq_ui::ToggleSddPane",
       "cmd-alt-s": "workspace::SaveAll",
       "cmd-k n": "encoding_selector::Toggle",
       "cmd-k m": "language_selector::Toggle",
