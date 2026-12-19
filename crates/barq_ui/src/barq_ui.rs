@@ -1180,6 +1180,31 @@ mod tests {
     }
 
     #[test]
+    fn budget_meter_defaults_match_the_single_caps_source() {
+        let caps = barq_router::BudgetCaps::default();
+        let meter = SpendCacheMeter::default();
+        assert_eq!(meter.per_task_limit_usd, caps.task_usd);
+        assert_eq!(meter.daily_limit_usd, caps.daily_usd);
+        assert_eq!(
+            (meter.per_task_limit_usd, meter.daily_limit_usd),
+            (5.0, 25.0)
+        );
+
+        let mut state = CockpitState::default();
+        state
+            .apply_daemon_json(
+                r#"{"task_spent_usd":0.0,"per_task_limit_usd":1.0,"daily_spent_usd":0.0,
+                    "daily_limit_usd":2.0,"cache_hit_ratio":0.0,"thinking_tokens":0}"#,
+            )
+            .expect("snapshot with caps");
+        assert_eq!(
+            (state.meter.per_task_limit_usd, state.meter.daily_limit_usd),
+            (1.0, 2.0),
+            "the meter must show the caps the daemon reports, not its own literals"
+        );
+    }
+
+    #[test]
     fn cockpit_sakk_receipt_and_isnad_grade_badge_renders_only_when_provided() {
         let mut state = CockpitState::default();
         let without_attestation = r#"{

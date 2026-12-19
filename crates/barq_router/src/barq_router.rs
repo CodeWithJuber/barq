@@ -12,6 +12,7 @@ pub use airgap::{
     LocalPatchProposal,
 };
 pub use budget::{
+    BudgetCaps, DEFAULT_ALERT_PERCENT, DEFAULT_DAILY_LIMIT_USD, DEFAULT_TASK_LIMIT_USD,
     HardBudgetBreaker, ModelRoute, PreRunCostEstimate, ProviderKind, SkillCarryItem,
     SkillCarryReport, TurnUsage, WorkloadRole, audit_skill_carry, estimate_turn_cost_usd,
     route_for_role,
@@ -577,5 +578,61 @@ mod tests {
         assert_eq!(report.patch.model_id, "qwen3-32b-local");
 
         server_task.await.expect("loopback server completes");
+    }
+    #[test]
+    fn budget_defaults_are_five_task_twenty_five_daily() {
+        let caps = BudgetCaps::default();
+        assert_eq!(
+            (caps.task_usd, caps.daily_usd, caps.alert_percent),
+            (5.0, 25.0, 80)
+        );
+        let breaker = HardBudgetBreaker::from_caps(&caps).expect("default caps are valid");
+        assert_eq!(breaker.per_task_limit_usd, DEFAULT_TASK_LIMIT_USD);
+        assert_eq!(breaker.daily_limit_usd, DEFAULT_DAILY_LIMIT_USD);
+    }
+
+    #[test]
+    fn budget_caps_reject_invalid_values_instead_of_clamping() {
+        for (task, daily, alert) in [
+            (0.0, 25.0, 80),
+            (-1.0, 25.0, 80),
+            (f64::NAN, 25.0, 80),
+            (5.0, f64::INFINITY, 80),
+            (10.0, 5.0, 80),
+            (5.0, 25.0, 0),
+            (5.0, 25.0, 101),
+        ] {
+            assert!(
+                matches!(
+                    BudgetCaps::new(task, daily, alert),
+                    Err(RouterError::InvalidBudget(_))
+                ),
+                "{task}/{daily}/{alert} must be rejected"
+            );
+        }
+        assert!(
+            BudgetCaps::new(5.0, 5.0, 100).is_ok(),
+            "daily == task is allowed"
+        );
+    }
+
+    #[test]
+    fn budget_caps_fill_unset_values_from_defaults() {
+        let caps = BudgetCaps::from_optional(Some(1.0), None, None).expect("1/25 is valid");
+        assert_eq!((caps.task_usd, caps.daily_usd), (1.0, 25.0));
+        assert!(BudgetCaps::from_optional(Some(30.0), None, None).is_err());
+    }
+
+    #[test]
+    fn shipped_default_settings_match_the_budget_constants() {
+        let defaults = include_str!("../../../assets/settings/default.json");
+        for (key, value) in [
+            ("budget_task_usd", DEFAULT_TASK_LIMIT_USD.to_string()),
+            ("budget_daily_usd", DEFAULT_DAILY_LIMIT_USD.to_string()),
+            ("budget_alert_percent", DEFAULT_ALERT_PERCENT.to_string()),
+        ] {
+            let line = format!("\"{key}\": {value},");
+            assert!(defaults.contains(&line), "default.json must contain {line}");
+        }
     }
 }

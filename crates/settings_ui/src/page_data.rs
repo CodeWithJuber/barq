@@ -144,6 +144,49 @@ fn barq_mizan_page() -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
+            SettingsPageItem::SectionHeader("Budget"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Task Budget (USD)",
+                description: "Spend cap per task. Agents stop when a task reaches 100% of this value. Default 5. Takes effect on the next new thread.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.budget_task_usd"),
+                    pick: |settings_content| settings_content.barq.as_ref()?.budget_task_usd.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.barq.get_or_insert_default().budget_task_usd = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Daily Budget (USD)",
+                description: "Spend cap per day. Must be at least the task cap. Default 25. Takes effect on the next new thread.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.budget_daily_usd"),
+                    pick: |settings_content| settings_content.barq.as_ref()?.budget_daily_usd.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.barq.get_or_insert_default().budget_daily_usd = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Budget Alert (%)",
+                description: "Percent of a cap at which the meters turn to a warning (1-100). The hard stop stays at 100%. Default 80.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.budget_alert_percent"),
+                    pick: |settings_content| settings_content.barq.as_ref()?.budget_alert_percent.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.barq.get_or_insert_default().budget_alert_percent = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
             SettingsPageItem::SectionHeader("Open Mizan"),
             SettingsPageItem::ActionLink(ActionLink {
                 title: "Mizan Agent Panel".into(),

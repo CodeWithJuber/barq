@@ -76,7 +76,7 @@ impl BarqMizanMode {
 /// Configuration for Barq's Mizan AI backend and bundled ForgeKit integration.
 /// Secrets are never stored here; Mizan API keys are read strictly from OS Keychain.
 #[with_fallible_options]
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
 pub struct BarqSettingsContent {
     /// Whether Mizan AI is enabled as Barq's default agent backend.
     ///
@@ -94,6 +94,18 @@ pub struct BarqSettingsContent {
     ///
     /// Default: true
     pub forgekit_auto_doctor: Option<bool>,
+    /// Per-task spend cap in USD. The daemon stops a task at 100% of this value.
+    ///
+    /// Default: 5
+    pub budget_task_usd: Option<f32>,
+    /// Daily spend cap in USD. Must be at least the task cap.
+    ///
+    /// Default: 25
+    pub budget_daily_usd: Option<f32>,
+    /// Percent of a cap at which the UI warns (1-100). The hard stop stays at 100%.
+    ///
+    /// Default: 80
+    pub budget_alert_percent: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]

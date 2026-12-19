@@ -239,6 +239,32 @@ fn apply_mizan_env_overrides(
     }
 }
 
+/// Unlike the mode, a malformed cap is an error: silently falling back would let the meter and
+/// the breaker disagree about what the limit is.
+fn apply_budget_env_overrides(
+    config: &mut BridgeConfig,
+    task_raw: Option<&str>,
+    daily_raw: Option<&str>,
+    alert_raw: Option<&str>,
+) -> Result<()> {
+    fn parse<T: std::str::FromStr>(name: &str, raw: Option<&str>) -> Result<Option<T>> {
+        match raw.map(str::trim).filter(|value| !value.is_empty()) {
+            None => Ok(None),
+            Some(value) => value
+                .parse::<T>()
+                .map(Some)
+                .map_err(|_| anyhow::anyhow!("{name} is not a valid number: {value:?}")),
+        }
+    }
+    let current = config.budget;
+    config.budget = barq_router::BudgetCaps::new(
+        parse::<f64>("BARQ_BUDGET_TASK_USD", task_raw)?.unwrap_or(current.task_usd),
+        parse::<f64>("BARQ_BUDGET_DAILY_USD", daily_raw)?.unwrap_or(current.daily_usd),
+        parse::<u8>("BARQ_BUDGET_ALERT_PERCENT", alert_raw)?.unwrap_or(current.alert_percent),
+    )?;
+    Ok(())
+}
+
 fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
     let config_path = repo_root.join(".barq").join("bridge.json");
     let mut config = if config_path.is_file() {
@@ -253,6 +279,12 @@ fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
         std::env::var("BARQ_MIZAN_SERVER_URL").ok().as_deref(),
         std::env::var("BARQ_MIZAN_DEFAULT_MODE").ok().as_deref(),
     );
+    apply_budget_env_overrides(
+        &mut config,
+        std::env::var("BARQ_BUDGET_TASK_USD").ok().as_deref(),
+        std::env::var("BARQ_BUDGET_DAILY_USD").ok().as_deref(),
+        std::env::var("BARQ_BUDGET_ALERT_PERCENT").ok().as_deref(),
+    )?;
     Ok(config)
 }
 
@@ -848,6 +880,48 @@ mod tests {
             Some("https://mizan.example.org")
         );
         assert_eq!(cfg.mizan.default_mode, barq_bridge::MizanMode::Plan);
+    }
+
+    #[test]
+    fn budget_env_overrides_apply_and_reject_bad_values() {
+        let mut cfg = BridgeConfig::default_for_repo("/tmp/barq-budget-env");
+        assert_eq!(cfg.budget, barq_router::BudgetCaps::default());
+
+        apply_budget_env_overrides(&mut cfg, Some("1"), Some(" 2.5 "), None).expect("1/2.5 ok");
+        assert_eq!((cfg.budget.task_usd, cfg.budget.daily_usd), (1.0, 2.5));
+
+        apply_budget_env_overrides(&mut cfg, Some(""), None, Some("90")).expect("blank is unset");
+        assert_eq!((cfg.budget.task_usd, cfg.budget.alert_percent), (1.0, 90));
+
+        let before = cfg.budget;
+        for (task, daily) in [
+            (Some("abc"), None),
+            (Some("0"), None),
+            (Some("9"), Some("3")),
+        ] {
+            assert!(apply_budget_env_overrides(&mut cfg, task, daily, None).is_err());
+            assert_eq!(
+                cfg.budget, before,
+                "a rejected override must not change the caps"
+            );
+        }
+    }
+
+    #[test]
+    fn acp_server_breaker_uses_the_configured_caps() {
+        let mut cfg = BridgeConfig::default_for_repo("/tmp/barq-budget-acp");
+        cfg.budget = barq_router::BudgetCaps::new(1.0, 2.0, 80).expect("valid caps");
+        let breaker = barq_router::HardBudgetBreaker::from_caps(&cfg.budget).expect("breaker");
+        assert_eq!(
+            (breaker.per_task_limit_usd, breaker.daily_limit_usd),
+            (1.0, 2.0)
+        );
+        let default = BridgeConfig::default_for_repo("/tmp/barq-budget-acp-default");
+        assert_eq!(default.budget.task_usd, barq_router::DEFAULT_TASK_LIMIT_USD);
+        assert_eq!(
+            default.budget.daily_usd,
+            barq_router::DEFAULT_DAILY_LIMIT_USD
+        );
     }
 
     #[tokio::test]
