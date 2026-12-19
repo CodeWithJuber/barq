@@ -2136,6 +2136,7 @@ dependencies = [
  "barq_worktree",
  "chrono",
  "clap",
+ "futures 0.3.34",
  "hex",
  "serde",
  "serde_json",
@@ -2145,6 +2146,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zed-reqwest",
 ]
 
 [[package]]
@@ -2166,6 +2168,20 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "walkdir",
+]
+
+[[package]]
+name = "barq_forge"
+version = "0.1.0"
+dependencies = [
+ "barq_bridge",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2209,6 +2225,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -2228,6 +2246,7 @@ name = "barq_ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "barq_forge",
  "barq_memory",
  "barq_router",
  "barq_worktree",
@@ -23290,6 +23309,7 @@ dependencies = [
  "audio",
  "auto_update",
  "auto_update_ui",
+ "barq_forge",
  "barq_ui",
  "breadcrumbs",
  "call",
@@ -23305,6 +23325,7 @@ dependencies = [
  "collections",
  "command_palette",
  "component_preview",
+ "context_server",
  "copilot",
  "copilot_chat",
  "copilot_ui",
@@ -23369,6 +23390,7 @@ dependencies = [
  "mimalloc",
  "miniprofiler_ui",
  "nix 0.30.1",
+ "node_runtime",
  "notifications",
  "onboarding",
  "outline",

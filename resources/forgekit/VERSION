@@ -1,0 +1,5 @@
+package=@codewithjuber/forgekit
+version=2.7.0
+license=MIT
+entrypoint=src/cli.js
+sha256=f26c2f2e301d6003f456da43215daf1a56b57e0ba53dcd68f6ad92ad0ccfe714

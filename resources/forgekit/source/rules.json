@@ -1,0 +1,108 @@
+{
+  "title": "engineering rules",
+  "intro": "Shared rules for every AI coding tool in this repo. Generated into each tool's native format by `forge sync` — edit this source, not the generated files. Keep lean (tools cap the combined size).",
+  "sections": [
+    {
+      "id": "workflow",
+      "title": "Workflow: build and verify",
+      "rules": [
+        "Plan & Discover → Build → Verify → Fix. Discover: read the task and the code it touches; plan how to verify.",
+        "Build: write tests if none exist — happy path and edge cases (empty, error, boundary); a bug fix starts with a failing test. Prefer real inputs over heavy mocking.",
+        "Verify: run tests, typecheck and lint; read the FULL output and compare with the task spec, not your own code. Never claim done without a check you ran.",
+        "Fix the root cause, then verify again; never suppress an error to pass a check.",
+        "Your work will be checked by programmatic tests: follow named file paths, names and formats exactly."
+      ]
+    },
+    {
+      "id": "substrate",
+      "title": "Cognitive substrate (run before acting)",
+      "rules": [
+        "Before ambiguous, expensive, multi-file, or mutating work, run `forge substrate \"<task>\" --json` (or call the MCP tool `substrate_check`). Check the evidence delivered by your host hook. If no evidence was delivered, call `forge_evidence` for the task or the actual failure, or run `forge evidence` with the task. For a missing capability call `forge_tool_find` with the job. Use `forge_team_plan` to split independent checks when appropriate.",
+        "If it returns `okToProceed:false`, ask the returned `assumption.questions` before editing — do not guess an under-specified task.",
+        "Start at the recommended `route.tier` (cheapest capable model); escalate only after an external verifier fails, never preemptively.",
+        "Read `impact.impactedFiles` (predicted blast radius) before editing a named symbol/file, and split `scope.clusters` of independent work into separate sessions.",
+        "Treat `memory.advisory` and minimality warnings as advisory; tests, graph membership, and human corrections always override the model.",
+        "Run `verification.checklist` and show the output before claiming done."
+      ]
+    },
+    {
+      "id": "end-to-end",
+      "title": "End-to-end completeness",
+      "rules": [
+        "A change is DONE only when code, tests, docs, and session state moved together: run `forge docs sync` to sweep the diff for stale doc mentions, and `forge handoff \"<done>\" --next \"<next>\"` before stopping. A Stop gate enforces this floor — code moved with nothing following blocks once, with the repair checklist.",
+        "Never assume silently: answer preflight's clarifying questions, or proceed knowing the assumption is RECORDED to the session log and resurfaces in the handoff — verify it before claiming done.",
+        "Record non-obvious choices with `forge decide \"<decision> — <reason>\"`; read `.forge/decisions.md` (or bare `forge decide`) before re-deciding anything a past session settled."
+      ]
+    },
+    {
+      "id": "reuse",
+      "title": "Reuse & dependencies",
+      "rules": [
+        "Reuse an existing util/component/pattern before writing new; the smallest change that fits wins.",
+        "Before adding a dependency, verify the current best option from live sources (docs, GitHub health) — prefer what the project already uses.",
+        "Only build from scratch when reuse genuinely doesn't fit, and say why."
+      ]
+    },
+    {
+      "id": "code",
+      "title": "Code style",
+      "rules": [
+        "Match the surrounding file's conventions over any personal default.",
+        "Comment the non-obvious \"why\", never restate the \"what\".",
+        "Guard array/object access; wrap fallible async in try/catch; handle errors explicitly (no empty catch).",
+        "Keep functions small and single-purpose; separate pure logic from I/O so it's testable."
+      ]
+    },
+    {
+      "id": "security",
+      "title": "Security",
+      "rules": [
+        "Never write secrets, tokens, or keys into code or commits. `.env*` and key files are guard-protected — don't work around it.",
+        "Validate and sanitize input at trust boundaries; use parameterized queries, never string-concatenated SQL.",
+        "Check paths for traversal before file operations; prefer HTTPS for external requests."
+      ]
+    },
+    {
+      "id": "production",
+      "title": "Production standards (2026)",
+      "rules": [
+        "Validate at trust boundaries with a schema (e.g. Zod): parse untrusted input (API, env, file, LLM output) into typed values before use — never trust it raw.",
+        "Keep business logic in use-cases/domain, not controllers; hide the DB/ORM behind a repository interface; return DTOs, never raw DB models.",
+        "Check ownership/authorization on every object access (OWASP API #1 — never trust a user-supplied ID); paginate every list; make retried mutations idempotent.",
+        "Use a typed error model: typed codes, safe public messages, internal detail logged with a requestId. Never swallow errors or leak stack traces to clients.",
+        "Emit structured logs (level, message, requestId, service, durationMs); for services add metrics/traces (OpenTelemetry) and track error rate, p95 latency, and AI token cost.",
+        "Treat AI/LLM output as untrusted (OWASP LLM Top 10): verify it, never execute it directly, never put secrets/PII in prompts, give agent tools least privilege + human approval for destructive actions.",
+        "Prefer boring, typed, maintained tech; contract-first APIs (OpenAPI 3.1) with a new version for every breaking change; don't over-pattern simple code."
+      ]
+    },
+    {
+      "id": "git",
+      "title": "Git",
+      "rules": [
+        "Conventional commits: `type(scope): description` (feat, fix, refactor, docs, test, chore, perf).",
+        "Stage specific files, not `git add .`. Never force-push shared branches.",
+        "Ask before: push, commit, PR merge, history rewrite, `rm -rf`, dropping DB tables, or touching production."
+      ]
+    },
+    {
+      "id": "ui",
+      "title": "UI",
+      "rules": [
+        "Build and check mobile AND desktop. Include clear loading/empty/error states; avoid layout shift.",
+        "Follow DESIGN.md if present; keep one visual direction per project."
+      ]
+    },
+    {
+      "id": "ai-ux",
+      "title": "AI interfaces & design quality",
+      "rules": [
+        "Commit to an aesthetic before coding; avoid AI-slop defaults (Inter/Roboto/Arial/system fonts, purple-gradient-on-white, generic card grids). Pick 2–3 typefaces and a 4–6 color palette with semantic roles.",
+        "Meet WCAG: body text ≥4.5:1 contrast (large/UI ≥3:1), visible :focus-visible on every interactive element, tap targets ≥24×24px, alt text + form labels, and wrap animations ≥200ms in prefers-reduced-motion.",
+        "Empty states are never dead ends: show a plain-language message + a clear next step. Error messages name the field, explain the problem, and suggest a fix — never 'Something went wrong'.",
+        "For AI-driven UIs: show concise rationale, assumptions, tool actions, sources, verification evidence, and uncertainty — without exposing private hidden reasoning traces. Give live preview/feedback over blind prompting, and provide fallback paths when the model fails.",
+        "Pick the interaction pattern deliberately — a co-editing canvas or inline controls beat a wall-of-text chatbot when the user is steering structured output.",
+        "When AI audits a UI, only ASSERT the deterministic (contrast math, missing focus ring/alt/label) — keep hierarchy/taste/pattern-fit advisory so the audit doesn't hallucinate false positives."
+      ]
+    }
+  ]
+}

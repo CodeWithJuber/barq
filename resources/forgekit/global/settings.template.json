@@ -1,0 +1,429 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "model": "sonnet",
+  "includeCoAuthoredBy": false,
+  "cleanupPeriodDays": 30,
+  "statusLine": {
+    "type": "command",
+    "command": "node",
+    "args": [
+      "~/.forge/guards/run.mjs",
+      "--event",
+      "StatusLine",
+      "~/.forge/statusline.sh"
+    ]
+  },
+  "permissions": {
+    "defaultMode": "default",
+    "allow": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Bash(git status)",
+      "Bash(git status:*)",
+      "Bash(git diff)",
+      "Bash(git diff:*)",
+      "Bash(git branch)",
+      "Bash(git branch -a)",
+      "Bash(git branch -v)",
+      "Bash(git branch --show-current)",
+      "Bash(git branch --list:*)",
+      "Bash(git add:*)",
+      "Bash(ls:*)",
+      "Bash(tree:*)",
+      "Bash(wc:*)",
+      "Bash(npm run lint)",
+      "Bash(npm run lint:*)",
+      "Bash(npm run test)",
+      "Bash(npm run test:*)",
+      "Bash(npm run build)",
+      "Bash(npm run typecheck)",
+      "Bash(pnpm lint)",
+      "Bash(pnpm test:*)",
+      "Bash(pnpm build)",
+      "Bash(yarn lint)",
+      "Bash(yarn test:*)",
+      "Bash(node --version)",
+      "Bash(python -m pytest:*)",
+      "Bash(pytest:*)",
+      "Bash(ruff:*)",
+      "Bash(mypy:*)",
+      "Bash(gh pr view:*)",
+      "Bash(gh issue view:*)",
+      "Bash(gh pr diff:*)"
+    ],
+    "ask": [
+      "Bash(git push:*)",
+      "Bash(git commit:*)",
+      "Bash(git stash:*)",
+      "Bash(gh pr create:*)",
+      "Bash(gh pr merge:*)",
+      "Bash(npm ci)",
+      "Bash(npm install:*)",
+      "Bash(pnpm install:*)",
+      "Bash(yarn install:*)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./**/.env)",
+      "Read(./**/.env.*)",
+      "Read(./**/*.pem)",
+      "Read(./**/id_rsa)",
+      "Read(./**/id_ed25519)",
+      "Read(./secrets/**)",
+      "Read(./**/.netrc)",
+      "Read(~/.netrc)",
+      "Read(./**/.npmrc)",
+      "Read(~/.npmrc)",
+      "Read(./**/.git-credentials)",
+      "Read(~/.git-credentials)",
+      "Read(~/.aws/credentials)",
+      "Bash(rm -rf /:*)",
+      "Bash(rm -rf ~:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(sudo:*)",
+      "Bash(git branch -D:*)",
+      "Bash(git branch -d:*)",
+      "Bash(git diff --output:*)"
+    ]
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "UserPromptSubmit",
+              "~/.forge/guards/cortex.sh",
+              "prompt"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "UserPromptSubmit",
+              "~/.forge/guards/cortex.sh",
+              "preflight"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "UserPromptSubmit",
+              "~/.forge/guards/quota-watch.sh",
+              "prompt"
+            ]
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "SessionStart",
+              "~/.forge/guards/recall-load.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "SessionStart",
+              "~/.forge/guards/cortex.sh",
+              "session-start"
+            ]
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PreToolUse",
+              "~/.forge/guards/protect-paths.sh"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PreToolUse",
+              "~/.forge/guards/cost-budget.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PreToolUse",
+              "~/.forge/guards/doom-loop.sh"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PreToolUse",
+              "~/.forge/guards/dep-gate.sh"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PreToolUse",
+              "~/.forge/guards/cortex.sh",
+              "pre-edit"
+            ]
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "ExitPlanMode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PermissionRequest",
+              "~/.forge/guards/cortex.sh",
+              "plan-gate"
+            ]
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "~/.forge/guards/format-on-edit.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "~/.forge/guards/cortex.sh",
+              "capture"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Read|Grep|WebFetch|NotebookEdit|REPL|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "~/.forge/guards/secret-redact.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "~/.forge/guards/cortex.sh",
+              "capture"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Read|WebFetch|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "~/.forge/guards/injection-watch.sh"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "~/.forge/guards/quota-watch.sh",
+              "tool"
+            ]
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PostToolUseFailure",
+              "~/.forge/guards/cortex.sh",
+              "failure"
+            ]
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "PreCompact",
+              "~/.forge/guards/cortex.sh",
+              "pre-compact"
+            ]
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "Stop",
+              "~/.forge/guards/completion-gate.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "Stop",
+              "~/.forge/guards/cortex.sh",
+              "plan-stop"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "Stop",
+              "~/.forge/guards/lean-guard.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "Stop",
+              "~/.forge/guards/session-learner.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "~/.forge/guards/run.mjs",
+              "--event",
+              "Stop",
+              "~/.forge/guards/cortex.sh",
+              "stop"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

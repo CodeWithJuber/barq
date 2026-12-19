@@ -1,0 +1,24 @@
+[package]
+name = "barq_forge"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/barq_forge.rs"
+
+[dependencies]
+barq_bridge.workspace = true
+hex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true

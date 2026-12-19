@@ -1,0 +1,39 @@
+{
+  "pricingCurrency": "USD",
+  "pricingVerified": "2026-11-28",
+  "models": {
+    "haiku": {
+      "id": "claude-haiku-5-5",
+      "name": "Haiku 5.5",
+      "tier": "simple",
+      "inCost": 0.1,
+      "outCost": 0.5,
+      "use": "lint, formatting, docs, stubs, trivial well-defined edits"
+    },
+    "sonnet": {
+      "id": "claude-sonnet-5-5",
+      "name": "Sonnet 5.5",
+      "tier": "medium",
+      "inCost": 2,
+      "outCost": 10,
+      "use": "refactoring, feature work, tests, code review (the default)"
+    },
+    "opus": {
+      "id": "claude-opus-5-5",
+      "name": "Opus 5.5",
+      "tier": "complex",
+      "inCost": 4,
+      "outCost": 20,
+      "use": "architecture, cross-module refactor, novel algorithms, multi-layer debugging"
+    },
+    "fable": {
+      "id": "claude-fable-5-2",
+      "name": "Fable 5.2",
+      "tier": "extreme",
+      "inCost": 8,
+      "outCost": 40,
+      "use": "only the hardest research-grade reasoning — rarely worth it"
+    }
+  },
+  "tierOrder": ["haiku", "sonnet", "opus", "fable"]
+}

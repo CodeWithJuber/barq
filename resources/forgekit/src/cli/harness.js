@@ -1,0 +1,312 @@
+import { parseArgs } from "node:util";
+import { commandLine } from "../brand.js";
+import {
+  connectHarnessHosts,
+  initHarness,
+  loadHarnessConfig,
+  setHarnessNativeMode,
+} from "../harness_config.js";
+import { checkHarnessDrift } from "../harness_drift.js";
+import {
+  detectHarnessHosts,
+  GENERIC_HOST,
+  genericHarnessServer,
+  parseHarnessHosts,
+} from "../harness_hosts.js";
+import { sourceWorkspaceRoot } from "../workspace_root.js";
+import { harnessCoreCommand } from "./harness_core.js";
+import { BRAND, paint } from "./shared.js";
+
+const CMD = commandLine("harness");
+
+async function setupHosts(root, chosen, additive = false) {
+  const selected = chosen.filter((id) => id !== GENERIC_HOST);
+  if (!selected.length) return [];
+  const { init } = await import("../init.js");
+  const { HOOK_HOSTS, applyHooks } = await import("../emit/hooks.js");
+  const { HOSTS } = await import("../hosts.js");
+  const { KNOWN_TOOLS, parseTools, readForgeConfig, writeForgeConfig } = await import(
+    "../repo_config.js"
+  );
+  const prior = readForgeConfig(root);
+  if (prior.corrupt) throw new Error("Invalid project host configuration");
+  const previous = additive && prior.tools ? (parseTools(prior.tools).tools ?? KNOWN_TOOLS) : [];
+  const tools = [...new Set([...selected, ...previous])];
+  const result = init({ targetRoot: root, tools, noSettings: true, warm: false });
+  if (result.aborted) throw new Error("Host setup failed");
+  const ids = HOOK_HOSTS.filter((id) => selected.includes(HOSTS[id].tool));
+  const installed = additive && Array.isArray(prior.hooks?.hosts) ? prior.hooks.hosts : [];
+  const saved = writeForgeConfig(root, (cfg) => ({
+    ...cfg,
+    hooks: { ...cfg.hooks, project: true, hosts: [...new Set([...installed, ...ids])] },
+  }));
+  if (!saved.ok) throw new Error("Could not record project hooks");
+  // Re-emit the way `forge sync` does: a repository that recorded a bootstrap keeps it, so a
+  // session start on a fresh machine still installs the CLI instead of exiting quietly.
+  const bootstrap = saved.config.hooks?.bootstrap === true;
+  return ids.map((id) => applyHooks(root, id, { enable: true, bootstrap })).filter(Boolean);
+}
+
+async function command(root, op, args) {
+  if (op === "controls" || op === "pause" || op === "resume" || op === "sample") {
+    const C = await import("../harness_controls.js");
+    const flag = (name) => {
+      const i = args.indexOf(name);
+      return i >= 0 ? args[i + 1] : undefined;
+    };
+    if (op === "pause")
+      return C.pauseHarness(root, { reason: flag("--reason") ?? "", by: flag("--by") ?? "" });
+    if (op === "resume") return C.resumeHarness(root, { rehearsal: args.includes("--rehearsal") });
+    if (op === "sample") {
+      const rate = flag("--rate") === undefined ? 5 : Number(flag("--rate"));
+      const days = flag("--days") === undefined ? 7 : Number(flag("--days"));
+      return C.sampleRuns(C.recordedRuns(root), { rate, days, seed: flag("--seed") });
+    }
+    let policy = null;
+    try {
+      policy = loadHarnessConfig(root, { trusted: false })?.policy ?? null;
+    } catch {
+      policy = null;
+    }
+    const r = C.controlsReport(root, { policy });
+    if (r.summary.gaps) process.exitCode = 1;
+    return r;
+  }
+  if (op === "revert") {
+    // A person undid a run's work: recorded once per run, counted by `harness ux`.
+    const { positionals, values } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: { reason: { type: "string" }, by: { type: "string" } },
+    });
+    if (positionals.length !== 1)
+      throw new Error(`Use ${CMD} revert <runId> --reason "<why>" [--by <name>]`);
+    const { recordRevert } = await import("../harness_ux.js");
+    return recordRevert(root, { runId: positionals[0], reason: values.reason, by: values.by });
+  }
+  if (op === "map") {
+    if (args.length) throw new Error(`Use ${CMD} map`);
+    return (await import("../harness_map.js")).harnessMap(root);
+  }
+  if (op === "supervise") {
+    // The operator's switch for native supervision: on sends host tools through the
+    // harness, off returns them to the coding client. One step, and only from controls
+    // that are already trusted (see setHarnessNativeMode).
+    const [state, ...rest] = args;
+    if (rest.length || !["on", "off"].includes(state ?? ""))
+      throw new Error(`Use ${CMD} supervise on|off`);
+    const r = setHarnessNativeMode(root, state === "on" ? "supervised" : "parallel");
+    return {
+      ...r,
+      next:
+        state === "on"
+          ? `Host tools now go through forge_harness_run. Check a route first: ${CMD} routes`
+          : `Host tools are back with the coding client; ${CMD} run still works from the CLI`,
+    };
+  }
+  if (op === "jobs" || op === "council") {
+    const { handleHarnessJobs } = await import("../harness_jobs_cli.js");
+    const { runProjectHarness } = await import("../harness_runtime.js");
+    return handleHarnessJobs(root, op, args, {
+      config: loadHarnessConfig(root),
+      run: (r, opts) => runProjectHarness(root, r, opts),
+    });
+  }
+  if (op === "memory") {
+    const { harnessMemoryCommand } = await import("../harness_memory_cli.js");
+    return harnessMemoryCommand(root, args);
+  }
+  if (op === "extensions") {
+    const ext = await import("../harness_extensions.js");
+    const [action = "list", name, ...rest] = args;
+    if (action === "list" && !name) return ext.listHarnessExtensions(root);
+    if (action === "inspect" && name && !rest.length)
+      return ext.inspectHarnessExtension(root, name);
+    if (action === "pin" && name && rest.length === 2 && rest[0] === "--digest")
+      return ext.pinHarnessExtension(root, name, rest[1]);
+    if (action === "remove" && name && !rest.length) return ext.removeHarnessExtension(root, name);
+    throw new Error(
+      "Use extensions list, inspect <dir>, pin <dir> --digest <sha256>, or remove <name>",
+    );
+  }
+  if (op === "skills") {
+    const sk = await import("../harness_skills.js");
+    const [action = "list", name, ...rest] = args;
+    if (action === "list" && !name) return sk.listHarnessSkills(root);
+    if (action === "show" && name && !rest.length) return sk.showHarnessSkill(root, name);
+    if (action === "approve" && name && rest.length === 2 && rest[0] === "--digest")
+      return sk.approveHarnessSkill(root, name, rest[1]);
+    if (action === "reject" && name && !rest.length)
+      return sk.removeHarnessSkill(root, name, "candidate");
+    if (action === "remove" && name && !rest.length)
+      return sk.removeHarnessSkill(root, name, "active");
+    throw new Error(
+      "Use skills list, show <name>, approve <name> --digest <sha256>, reject <name>, or remove <name>",
+    );
+  }
+  return harnessCoreCommand(root, op, args, {
+    schemas: {
+      connect: { hosts: { type: "string" } },
+      init: { hosts: { type: "string" }, supervised: { type: "boolean" } },
+      drift: { hosts: { type: "string" } },
+    },
+    ops: {
+      init: (p, v) => hostCommand(root, "init", p, v),
+      drift: (p, v) => hostCommand(root, "drift", p, v),
+      connect: (p, v) => hostCommand(root, "connect", p, v),
+    },
+    run: async (r, request, options) =>
+      (await import("../harness_runtime.js")).runProjectHarness(r, request, options),
+    // `replay --rerun` with forge's approved skill tools beside the built-in ones.
+    rerun: async (r, id) => {
+      const { rerunProjectHarness } = await import("../harness_rerun.js");
+      const { FORGE_HARNESS_ADAPTERS } = await import("../harness_runtime.js");
+      return rerunProjectHarness(r, id, FORGE_HARNESS_ADAPTERS);
+    },
+    tripwires: async (records) => (await import("../tripwires.js")).tripWires(records),
+  });
+}
+
+/** `init`, `drift` and `connect`: the harness controls plus forge's host wiring. */
+async function hostCommand(root, op, p, v) {
+  if (p.length) throw new Error("Choose hosts with --hosts");
+  let hosts = v.hosts === undefined ? undefined : parseHarnessHosts(v.hosts);
+  if (!hosts && op === "init" && v.supervised) hosts = detectHarnessHosts(root);
+  if (op === "drift") {
+    const cfg = loadHarnessConfig(root, { trusted: false });
+    const result = checkHarnessDrift(
+      root,
+      hosts ?? (cfg.policy.hosts.length ? cfg.policy.hosts : undefined),
+    );
+    if (!result.ok) process.exitCode = 1;
+    return result;
+  }
+  if (op === "connect" && !hosts?.length)
+    throw new Error(`Choose hosts with ${CMD} connect --hosts <names>`);
+  const result =
+    op === "connect"
+      ? await connectHarnessHosts(root, hosts, (chosen) => setupHosts(root, chosen, true))
+      : initHarness(root, { hosts, supervised: v.supervised });
+  const wired = "hosts" in result ? result.hosts : result.activated ? hosts : [];
+  const hooks =
+    "hooks" in result ? result.hooks : wired?.length ? await setupHosts(root, wired) : [];
+  return {
+    ...result,
+    hooks,
+    ...(wired?.includes(GENERIC_HOST)
+      ? { mcpServers: { "forge-cortex": genericHarnessServer(root) } }
+      : {}),
+  };
+}
+const UX_ROWS = [
+  ["acceptanceRate", "acceptance rate"],
+  ["denialRate", "denial rate"],
+  ["expiryRate", "expiry rate"],
+  ["approvalsPerRun", "approvals per run"],
+  ["needsInputRate", "needs-input rate"],
+  ["interruptionRate", "interruption rate"],
+  ["reversionRate", "reversion rate"],
+];
+const percent = (v) => (v === null ? "—" : `${(v * 100).toFixed(1)}%`);
+const duration = (ms) =>
+  ms === null
+    ? "—"
+    : ms < 1000
+      ? `${ms} ms`
+      : ms < 60000
+        ? `${(ms / 1000).toFixed(1)} s`
+        : ms < 3600000
+          ? `${(ms / 60000).toFixed(1)} min`
+          : `${(ms / 3600000).toFixed(1)} h`;
+
+/** `harness ux [--json]`: exit 2 when a declared limit is exceeded, 1 when one is invalid. */
+async function harnessUxCommand(root, args) {
+  if (args.some((a) => a !== "--json")) throw new Error(`Use ${CMD} ux [--json]`);
+  const { harnessUx, planLines, USER_STATES } = await import("../harness_ux.js");
+  const r = harnessUx(root);
+  process.exitCode = r.tripwire.invalid ? 1 : r.tripwire.tripped ? 2 : 0;
+  if (args.includes("--json")) return console.log(JSON.stringify(r, null, 2));
+  const out = [
+    `\n${BRAND.brand} harness ux — supervised runs as the person delegating meets them\n`,
+    `  ${r.runs.total} recorded run(s), ${r.runs.running} still running; ${r.approvals.total} approval(s), ${r.approvals.pending} pending`,
+    "\n  end states (each run's last status):",
+  ];
+  for (const state of USER_STATES) {
+    const from = r.statuses
+      .filter((s) => s.state === state)
+      .map((s) => `${s.status} ${s.runs}`)
+      .join(", ");
+    out.push(
+      `    ${state.padEnd(12)} ${String(r.endStates[state]).padStart(5)}  ${paint(from, "dim")}`,
+    );
+  }
+  if (r.unknownStatuses.length)
+    out.push(
+      `  ${paint("unknown statuses, counted as failed:", "warn")} ${r.unknownStatuses.map((u) => `${u.status} ${u.runs}`).join(", ")}`,
+    );
+  out.push(
+    `\n  ${"metric".padEnd(19)} ${"value".padEnd(9)} ${"num/den".padEnd(10)} what it counts`,
+  );
+  for (const [key, label] of UX_ROWS) {
+    const m = r.rates[key];
+    const value =
+      key === "approvalsPerRun" ? (m.value === null ? "—" : m.value.toFixed(2)) : percent(m.value);
+    out.push(
+      `  ${label.padEnd(19)} ${value.padEnd(9)} ${`${m.num}/${m.den}`.padEnd(10)} ${m.counts}`,
+    );
+  }
+  for (const [label, v, counts] of [
+    ["dwell median", r.dwell.medianMs, r.dwell.counts],
+    ["dwell p90", r.dwell.p90Ms, "nine in ten of those decisions came this fast or faster"],
+  ])
+    out.push(
+      `  ${label.padEnd(19)} ${duration(v).padEnd(9)} ${`n=${r.dwell.n}`.padEnd(10)} ${counts}`,
+    );
+  out.push("\n  plans (plan review gate):", ...planLines(r.plans));
+  if (r.reverts.ofOtherRuns)
+    out.push(
+      paint(
+        `  ${r.reverts.ofOtherRuns} reverted run(s) had not ended done; not in the rate`,
+        "dim",
+      ),
+    );
+  const t = r.tripwire;
+  if (t.declared) {
+    out.push(
+      `\n  tripwire (.forge/controls.json ux; a limit needs ${t.minSamples} samples before it can trip):`,
+    );
+    for (const l of t.limits) {
+      const state =
+        l.state === "exceeded" || l.state === "invalid"
+          ? paint(l.state, "err")
+          : l.state === "ok"
+            ? paint(l.state, "ok")
+            : paint(l.state, "warn");
+      const seen =
+        l.state === "invalid"
+          ? `ux.${l.key} = ${JSON.stringify(l.limit)}`
+          : `ux.${l.key} ${l.limit}: ${l.metric} ${percent(l.value)} (${l.num}/${l.den})`;
+      out.push(`    ${state}  ${seen}`);
+      if (l.fix) out.push(`      fix: ${l.fix}`);
+    }
+  } else {
+    out.push(
+      `\n  no ux limits in .forge/controls.json, so nothing can trip. ${r.proposals.label}:`,
+    );
+    for (const p of r.proposals.items)
+      out.push(`    · ${p.metric}: ${p.proposal}. Here: ${p.here}`);
+    out.push(paint(`    source: ${r.proposals.source}`, "dim"));
+  }
+  out.push(`\n  ${paint("not verified by this report", "dim")}:`);
+  for (const l of r.notVerified) out.push(paint(`    · ${l}`, "dim"));
+  console.log(out.join("\n"));
+}
+
+export async function handleHarness(argv) {
+  const root = sourceWorkspaceRoot(process.cwd());
+  if (argv[1] === "ux") return harnessUxCommand(root, argv.slice(2));
+  if (argv[1] === "plan")
+    return (await import("./harness_plan.js")).handleHarnessPlan(root, argv.slice(2));
+  const out = await command(root, argv[1] ?? "status", argv.slice(2));
+  console.log(JSON.stringify(out, null, 2));
+}

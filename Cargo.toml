@@ -22,6 +22,7 @@ members = [
     "crates/aws_http_client",
     "crates/barq_bridge",
     "crates/barq_codegraph",
+    "crates/barq_forge",
     "crates/barq_harness",
     "crates/barq_memory",
     "crates/barq_router",
@@ -295,7 +296,9 @@ audio = { path = "crates/audio" }
 auto_update = { path = "crates/auto_update" }
 auto_update_ui = { path = "crates/auto_update_ui" }
 aws_http_client = { path = "crates/aws_http_client" }
+barq_bridge = { path = "crates/barq_bridge" }
 barq_codegraph = { path = "crates/barq_codegraph" }
+barq_forge = { path = "crates/barq_forge" }
 barq_harness = { path = "crates/barq_harness" }
 barq_memory = { path = "crates/barq_memory" }
 barq_router = { path = "crates/barq_router" }

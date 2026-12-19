@@ -26,6 +26,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux sandbox & build dependencies
         if: runner.os == 'Linux'
@@ -43,6 +46,7 @@ jobs:
             -p barq_harness \
             -p barq_codegraph \
             -p barq_sandbox \
+            -p barq_forge \
             -p barq_ui
       - name: Run Barq strict Clippy gate
         shell: bash
@@ -55,6 +59,7 @@ jobs:
             -p barq_harness \
             -p barq_codegraph \
             -p barq_sandbox \
+            -p barq_forge \
             -p barq_ui \
             --all-targets -- -D warnings
       - name: Run Sandbox Red-Team Suite

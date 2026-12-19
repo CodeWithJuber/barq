@@ -44,6 +44,10 @@ cp "$TARGET_BIN_DIR/barq-cli" "$MACOS_DIR/barq-cli"
 cp "$TARGET_BIN_DIR/barq-daemon" "$MACOS_DIR/barq-daemon"
 chmod +x "$MACOS_DIR/barq" "$MACOS_DIR/barq-cli" "$MACOS_DIR/barq-daemon"
 
+if [[ -d "$ROOT_DIR/resources/forgekit" ]]; then
+  cp -R "$ROOT_DIR/resources/forgekit" "$RESOURCES_DIR/forgekit"
+fi
+
 ICON_PLIST_ENTRY=""
 ICON_SRC="$ROOT_DIR/crates/zed/resources/app-icon.png"
 if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then

@@ -1,0 +1,339 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "SessionStart",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/recall-load.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "SessionStart",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "session-start"
+            ]
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "UserPromptSubmit",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "prompt"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "UserPromptSubmit",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "preflight"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "UserPromptSubmit",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/quota-watch.sh",
+              "prompt"
+            ]
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PreToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/protect-paths.sh"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PreToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cost-budget.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PreToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/doom-loop.sh"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PreToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/dep-gate.sh"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PreToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "pre-edit"
+            ]
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "ExitPlanMode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PermissionRequest",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "plan-gate"
+            ]
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/format-on-edit.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "capture"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Read|Grep|WebFetch|NotebookEdit|REPL|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/secret-redact.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "capture"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Read|WebFetch|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/injection-watch.sh"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PostToolUse",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/quota-watch.sh",
+              "tool"
+            ]
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PostToolUseFailure",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "failure"
+            ]
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "PreCompact",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "pre-compact"
+            ]
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "Stop",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/completion-gate.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "Stop",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "plan-stop"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "Stop",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/lean-guard.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "Stop",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/session-learner.sh"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/run.mjs",
+              "--event",
+              "Stop",
+              "${CLAUDE_PLUGIN_ROOT}/global/guards/cortex.sh",
+              "stop"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
