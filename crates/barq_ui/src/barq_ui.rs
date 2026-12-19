@@ -7,8 +7,11 @@ pub mod sdd;
 
 pub use badges::{BadgeVerifyVerdict, GovernanceBadgeView};
 pub use cockpit::{
-    AgentRunState, BarqCockpitView, CockpitDaemonSnapshot, CockpitState, ConflictQueueItem,
-    ConflictResolution, ExternalControlGate, SpendCacheMeter, WorktreeActionState, WorktreeCard,
+    AgentRunState, BarqCockpitView, BarqStripSummary, CockpitDaemonSnapshot, CockpitState,
+    ConflictQueueItem, ConflictResolution, ExternalControlGate, ForgeCatalogSummary,
+    ForgeOnboardingCardState, GuardStatusBadge, MizanAttestationBadge, SakkReceiptBadge,
+    SpendCacheMeter, WorkflowStepBadge, WorktreeActionState, WorktreeCard,
+    budget_utilization_ratio,
 };
 pub use daemon_client::BarqDaemonClient;
 pub use sdd::{
@@ -29,6 +32,20 @@ gpui::actions!(
         StopActiveAgent,
         /// Verify open diffs via `barq-daemon forge-verify` and attach governance badges.
         VerifyOpenDiffs,
+        /// Run bundled ForgeKit doctor health diagnostics.
+        ForgeDoctor,
+        /// Run bundled ForgeKit verify on the active workspace.
+        ForgeVerify,
+        /// Run bundled ForgeKit preflight check on the active workspace.
+        ForgePreflight,
+        /// Run bundled ForgeKit substrate check on the active workspace.
+        ForgeSubstrate,
+        /// Run bundled ForgeKit impact check on the active workspace.
+        ForgeImpact,
+        /// Run Barq native ForgeKit guard sweep (secrets, protect-paths).
+        ForgeGuardSweep,
+        /// Inspect bundled ForgeKit skills, crew, guards, and commands catalog.
+        ForgeSkillsCatalog,
     ]
 );
 
@@ -194,6 +211,111 @@ pub fn open_cockpit_window(cx: &mut gpui::App) {
         }
     })
     .detach();
+}
+
+/// Updates global Cockpit state and any open Cockpit window with ForgeKit onboarding / doctor info.
+pub fn update_cockpit_onboarding(cx: &mut gpui::App, status: &barq_forge::ForgeOnboardingStatus) {
+    ensure_global_state(cx);
+    let existing_window = cx.update_global::<BarqUiGlobalState, _>(|state, _cx| {
+        state.cockpit.apply_forge_onboarding(status);
+        state.cockpit_window
+    });
+    if let Some(handle) = existing_window {
+        let status_clone = status.clone();
+        if handle
+            .update(cx, |view, _window, cx| {
+                view.state.apply_forge_onboarding(&status_clone);
+                cx.notify();
+            })
+            .is_err()
+        {
+            update_global_state(cx, |state| {
+                state.cockpit_window = None;
+            });
+        }
+    }
+}
+
+/// Updates global Cockpit state and any open Cockpit window with pinned `forge-cortex` tool count.
+pub fn update_cockpit_cortex_probe(
+    cx: &mut gpui::App,
+    repo_root: &std::path::Path,
+    probe: &barq_forge::CortexProbeSummary,
+) {
+    ensure_global_state(cx);
+    let existing_window = cx.update_global::<BarqUiGlobalState, _>(|state, _cx| {
+        state.cockpit.apply_forge_cortex_probe(repo_root, probe);
+        state.cockpit_window
+    });
+    if let Some(handle) = existing_window {
+        let repo_root_buf = repo_root.to_path_buf();
+        let probe_clone = probe.clone();
+        if handle
+            .update(cx, |view, _window, cx| {
+                view.state
+                    .apply_forge_cortex_probe(&repo_root_buf, &probe_clone);
+                cx.notify();
+            })
+            .is_err()
+        {
+            update_global_state(cx, |state| {
+                state.cockpit_window = None;
+            });
+        }
+    }
+}
+
+/// Updates global Cockpit state and any open Cockpit window with bundled ForgeKit catalog counts.
+pub fn update_cockpit_catalog(cx: &mut gpui::App, catalog: ForgeCatalogSummary) {
+    ensure_global_state(cx);
+    let existing_window = cx.update_global::<BarqUiGlobalState, _>(|state, _cx| {
+        state.cockpit.forge_catalog = Some(catalog.clone());
+        state.cockpit_window
+    });
+    if let Some(handle) = existing_window
+        && handle
+            .update(cx, |view, _window, cx| {
+                view.state.forge_catalog = Some(catalog);
+                cx.notify();
+            })
+            .is_err()
+    {
+        update_global_state(cx, |state| {
+            state.cockpit_window = None;
+        });
+    }
+}
+
+/// Updates global Cockpit state and any open Cockpit window with native ForgeKit guard check results.
+pub fn update_cockpit_guards(cx: &mut gpui::App, guards: Vec<GuardStatusBadge>) {
+    ensure_global_state(cx);
+    let existing_window = cx.update_global::<BarqUiGlobalState, _>(|state, _cx| {
+        state.cockpit.guard_results = guards.clone();
+        state.cockpit_window
+    });
+    if let Some(handle) = existing_window
+        && handle
+            .update(cx, |view, _window, cx| {
+                view.state.guard_results = guards;
+                cx.notify();
+            })
+            .is_err()
+    {
+        update_global_state(cx, |state| {
+            state.cockpit_window = None;
+        });
+    }
+}
+
+/// Returns a compact summary of the active Mizan workflow stage, ForgeKit status, guards, and spend
+/// for the workspace bottom status bar strip.
+pub fn cockpit_status_strip_summary(cx: &gpui::App) -> BarqStripSummary {
+    if !cx.has_global::<BarqUiGlobalState>() {
+        return BarqStripSummary::default();
+    }
+    cx.global::<BarqUiGlobalState>()
+        .cockpit
+        .status_strip_summary()
 }
 
 /// Opens (or focuses if already open) the native GPUI Barq SDD Spec Pane window.
@@ -750,5 +872,345 @@ mod tests {
 
         let _open_cockpit_fn: fn(&mut gpui::App) = open_cockpit_window;
         let _open_sdd_fn: fn(&mut gpui::App) = open_sdd_window;
+    }
+
+    #[test]
+    fn budget_utilization_ratio_clamps_and_handles_invalid_inputs() {
+        assert!((budget_utilization_ratio(0.0, 5.0) - 0.0).abs() < f64::EPSILON);
+        assert!((budget_utilization_ratio(2.5, 5.0) - 0.5).abs() < f64::EPSILON);
+        assert!((budget_utilization_ratio(5.0, 5.0) - 1.0).abs() < f64::EPSILON);
+        assert!((budget_utilization_ratio(12.0, 5.0) - 1.0).abs() < f64::EPSILON);
+        assert!((budget_utilization_ratio(-1.0, 5.0) - 0.0).abs() < f64::EPSILON);
+
+        assert!((budget_utilization_ratio(1.0, 0.0) - 0.0).abs() < f64::EPSILON);
+        assert!((budget_utilization_ratio(1.0, -10.0) - 0.0).abs() < f64::EPSILON);
+        assert!((budget_utilization_ratio(f64::NAN, 5.0) - 0.0).abs() < f64::EPSILON);
+        assert!((budget_utilization_ratio(1.0, f64::NAN) - 0.0).abs() < f64::EPSILON);
+        assert!((budget_utilization_ratio(f64::INFINITY, 5.0) - 0.0).abs() < f64::EPSILON);
+        assert!((budget_utilization_ratio(1.0, f64::INFINITY) - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn merge_worktree_with_feedback_records_explicit_error_for_non_pass_verdict() {
+        let mut state = CockpitState {
+            worktrees: vec![
+                WorktreeCard {
+                    task_id: "wt-incomplete".to_string(),
+                    branch_name: "agent/incomplete".to_string(),
+                    port: 41003,
+                    verify_verdict: "INCOMPLETE".to_string(),
+                    lean_warning: false,
+                    changed_files: vec!["crates/barq_ui/src/cockpit.rs".to_string()],
+                    action_state: WorktreeActionState::Pending,
+                },
+                WorktreeCard {
+                    task_id: "wt-pass".to_string(),
+                    branch_name: "agent/pass".to_string(),
+                    port: 41004,
+                    verify_verdict: "PASS".to_string(),
+                    lean_warning: false,
+                    changed_files: vec!["crates/barq_ui/src/sdd.rs".to_string()],
+                    action_state: WorktreeActionState::Pending,
+                },
+            ],
+            ..CockpitState::default()
+        };
+
+        assert!(!state.merge_worktree_with_feedback("wt-incomplete"));
+        assert_eq!(
+            state.worktrees[0].action_state,
+            WorktreeActionState::Pending
+        );
+        assert_eq!(
+            state.last_control_error.as_deref(),
+            Some("Cannot merge wt-incomplete: verify verdict is INCOMPLETE (PASS required)")
+        );
+
+        assert!(state.merge_worktree_with_feedback("wt-pass"));
+        assert_eq!(state.worktrees[1].action_state, WorktreeActionState::Merged);
+        assert!(state.last_control_error.is_none());
+    }
+
+    #[test]
+    fn submit_steer_draft_trims_queues_clears_and_skips_blank() {
+        let mut state = CockpitState::default();
+        assert!(state.steer_draft.is_empty());
+
+        state.steer_draft = "   \t\n  ".to_string();
+        assert_eq!(state.submit_steer_draft(), None);
+        assert!(state.pending_steers.is_empty());
+
+        state.steer_draft = "  Focus on sdd.rs wave toggles  ".to_string();
+        assert_eq!(
+            state.submit_steer_draft(),
+            Some("Focus on sdd.rs wave toggles".to_string())
+        );
+        assert!(state.steer_draft.is_empty());
+        assert_eq!(
+            state.pending_steers,
+            vec!["Focus on sdd.rs wave toggles".to_string()]
+        );
+    }
+
+    #[test]
+    fn sdd_toggle_task_completed_and_disk_roundtrip_persists_state() {
+        let mut spec = default_sdd_document();
+        assert!(!spec.tasks[0].completed);
+
+        assert!(spec.toggle_task_completed("T1"));
+        assert!(spec.tasks[0].completed);
+        assert!(!spec.toggle_task_completed("T-UNKNOWN"));
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        spec.write_to_dir(temp_dir.path())
+            .expect("write initial sdd");
+        let reloaded = SddSpecDocument::read_from_dir(temp_dir.path()).expect("read initial sdd");
+        assert!(reloaded.tasks[0].completed);
+
+        let mut updated = reloaded;
+        assert!(updated.toggle_task_completed("T1"));
+        assert!(!updated.tasks[0].completed);
+        updated
+            .write_to_dir(temp_dir.path())
+            .expect("write toggled sdd");
+
+        let reloaded_again =
+            SddSpecDocument::read_from_dir(temp_dir.path()).expect("read toggled sdd");
+        assert!(!reloaded_again.tasks[0].completed);
+
+        let complexity = default_sdd_complexity();
+        let pane_view = SddSpecPaneView::new(&complexity, reloaded_again)
+            .with_spec_dir(temp_dir.path().to_path_buf());
+        assert_eq!(pane_view.spec_dir, Some(temp_dir.path().to_path_buf()));
+        assert!(pane_view.last_io_status.is_none());
+    }
+
+    #[test]
+    fn cockpit_forge_onboarding_preserves_zero_write_consent_and_doctor_status() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        std::fs::write(temp_dir.path().join("CLAUDE.md"), "# Rules").expect("write CLAUDE.md");
+
+        let status = barq_forge::detect_workspace_onboarding(temp_dir.path());
+        assert!(status.consent_required);
+        assert!(!temp_dir.path().join(".forge").exists());
+
+        let mut state = CockpitState::default();
+        state.apply_forge_onboarding(&status);
+        let card = state.forge_onboarding.as_ref().expect("card set");
+        assert!(card.consent_pending);
+        assert!(!card.consent_dismissed);
+        assert!(!card.forge_dir_present);
+        assert!(!card.shadow_warnings.is_empty());
+
+        state.dismiss_forge_onboarding();
+        assert!(
+            state
+                .forge_onboarding
+                .as_ref()
+                .expect("card set")
+                .consent_dismissed
+        );
+
+        let mut initialized = barq_forge::ForgeOnboardingStatus {
+            repo_root: temp_dir.path().to_path_buf(),
+            forge_dir_present: true,
+            agents_md_present: true,
+            claude_md_present: true,
+            shadow_warnings: Vec::new(),
+            consent_required: false,
+            doctor: Some(barq_forge::ForgeDoctorReport {
+                forgekit_version: Some("2.7.0".to_string()),
+                node_version: Some("v24.22.1".to_string()),
+                overall_ok: true,
+                ok_count: 5,
+                warn_count: 0,
+                fail_count: 0,
+                results: Vec::new(),
+            }),
+        };
+        state.apply_forge_onboarding(&initialized);
+        let probe = barq_forge::CortexProbeSummary {
+            server_id: barq_forge::FORGE_CORTEX_SERVER_ID.to_string(),
+            digest_sha256: "abc123".to_string(),
+            verdict: "pinned_new".to_string(),
+            tools: vec![barq_forge::CortexToolSummary {
+                name: "substrate_check".to_string(),
+                approval_policy: barq_forge::ToolApprovalPolicy::AutoApproveReadOnly,
+            }],
+        };
+        state.apply_forge_cortex_probe(temp_dir.path(), &probe);
+
+        let card = state.forge_onboarding.as_ref().expect("card set");
+        assert!(!card.consent_pending);
+        assert!(!card.consent_dismissed);
+        assert_eq!(card.forgekit_version.as_deref(), Some("2.7.0"));
+        assert_eq!(card.node_version.as_deref(), Some("v24.22.1"));
+        assert_eq!(card.overall_ok, Some(true));
+        assert!(card.cortex_pinned);
+        assert_eq!(card.cortex_tools_count, 1);
+
+        initialized.consent_required = false;
+        assert!(!initialized.consent_required);
+    }
+
+    #[test]
+    fn cockpit_sakk_receipt_and_isnad_grade_badge_renders_only_when_provided() {
+        let mut state = CockpitState::default();
+        let without_attestation = r#"{
+            "task_spent_usd": 0.1,
+            "per_task_limit_usd": 5.0,
+            "daily_spent_usd": 0.1,
+            "daily_limit_usd": 50.0,
+            "cache_hit_ratio": 0.5,
+            "thinking_tokens": 0
+        }"#;
+        state
+            .apply_daemon_json(without_attestation)
+            .expect("parse without attestation");
+        assert!(state.mizan_attestation.is_none());
+
+        let with_attestation = r#"{
+            "task_spent_usd": 0.2,
+            "per_task_limit_usd": 5.0,
+            "daily_spent_usd": 0.2,
+            "daily_limit_usd": 50.0,
+            "cache_hit_ratio": 0.6,
+            "thinking_tokens": 12,
+            "mizan_attestation": {
+                "sakk_receipt": {
+                    "receipt_id": "sakk-99",
+                    "verified": true,
+                    "sha256": "deadbeef1234567890"
+                },
+                "isnad_grade": "A"
+            }
+        }"#;
+        state
+            .apply_daemon_json(with_attestation)
+            .expect("parse with attestation");
+        let badge = state
+            .mizan_attestation
+            .as_ref()
+            .expect("attestation present");
+        assert_eq!(badge.isnad_grade.as_deref(), Some("A"));
+        assert_eq!(
+            badge.sakk_receipt.as_ref().map(|r| r.receipt_id.as_str()),
+            Some("sakk-99")
+        );
+    }
+
+    #[test]
+    fn cockpit_workflow_steps_dhikr_catalog_guards_and_strip_summary() {
+        let mut state = CockpitState::default();
+        let default_summary = state.status_strip_summary();
+        assert_eq!(default_summary.active_stage, "Ready");
+        assert_eq!(default_summary.verify_label, "Pending");
+        assert_eq!(default_summary.guards_blocked, 0);
+        assert!(state.dhikr_memory_enabled);
+
+        let payload = r#"{
+            "task_spent_usd": 1.25,
+            "per_task_limit_usd": 5.0,
+            "daily_spent_usd": 2.5,
+            "daily_limit_usd": 50.0,
+            "cache_hit_ratio": 0.82,
+            "thinking_tokens": 40,
+            "workflow_steps": [
+                { "stage": "fahm", "label": "Scanned repo", "status": "completed" },
+                { "stage": "tadbir", "label": "Bounded edit plan", "detail": "2 files", "status": "running" }
+            ],
+            "dhikr_memory_enabled": false
+        }"#;
+        state
+            .apply_daemon_json(payload)
+            .expect("parse workflow json");
+        assert_eq!(state.workflow_steps.len(), 2);
+        assert!(!state.dhikr_memory_enabled);
+
+        state.forge_catalog = Some(ForgeCatalogSummary {
+            skills_count: 57,
+            crew_count: 8,
+            guards_count: 15,
+            commands_count: 107,
+        });
+        state.guard_results = vec![
+            GuardStatusBadge {
+                guard: "secret_scan".to_string(),
+                verdict: "allow".to_string(),
+                detail: "clean".to_string(),
+            },
+            GuardStatusBadge {
+                guard: "protect_paths".to_string(),
+                verdict: "block".to_string(),
+                detail: ".git/hooks/pre-commit".to_string(),
+            },
+        ];
+
+        let summary = state.status_strip_summary();
+        assert_eq!(summary.active_stage, "Tadbir");
+        assert_eq!(summary.guards_blocked, 1);
+        assert_eq!(summary.skills_count, 57);
+        assert_eq!(summary.crew_count, 8);
+        assert!((summary.task_spent_usd - 1.25).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn real_bundled_forgekit_preflight_and_doctor_hydrate_cockpit_and_status_strip() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("repo root");
+        let bundle_dir = repo_root.join("resources").join("forgekit");
+        let node_bin = barq_forge::resolve_node_binary(None, true)
+            .expect("Node >=22 available for real ForgeKit check");
+
+        let client =
+            barq_forge::ForgeClient::discover_with_options(barq_forge::ForgeDiscoveryOptions {
+                explicit_node: Some(node_bin),
+                explicit_resource_dir: Some(bundle_dir.clone()),
+                allow_path_lookup: false,
+            })
+            .expect("discover bundled ForgeKit");
+
+        let catalog = barq_forge::discover_forge_catalog(&bundle_dir);
+        let temp_repo = tempfile::TempDir::new().expect("temp repo for CI-safe ForgeKit check");
+        std::fs::create_dir_all(temp_repo.path().join(".forge")).expect("create .forge dir");
+        let doctor = client
+            .doctor(temp_repo.path())
+            .await
+            .expect("real forge doctor --json");
+        let preflight = barq_forge::run_preflight_guard(&client, temp_repo.path()).await;
+
+        let mut onboarding = barq_forge::detect_workspace_onboarding(temp_repo.path());
+        onboarding.doctor = Some(doctor);
+
+        let mut state = CockpitState::default();
+        state.apply_forge_onboarding(&onboarding);
+        state.forge_catalog = Some(ForgeCatalogSummary {
+            skills_count: catalog.skills.len(),
+            crew_count: catalog.crew.len(),
+            guards_count: catalog.guards.len(),
+            commands_count: catalog.commands.len(),
+        });
+        let verdict = match preflight.verdict {
+            barq_forge::GuardVerdict::Allow => "allow",
+            barq_forge::GuardVerdict::Warn { .. } => "warn",
+            barq_forge::GuardVerdict::Block { .. } => "block",
+        };
+        state.guard_results = vec![GuardStatusBadge {
+            guard: preflight.guard.as_str().to_string(),
+            verdict: verdict.to_string(),
+            detail: preflight.detail,
+        }];
+
+        let summary = state.status_strip_summary();
+        assert!(summary.skills_count > 0, "real bundled skills count > 0");
+        assert!(summary.crew_count > 0, "real bundled crew count > 0");
+        assert_ne!(
+            summary.verify_label, "Pending",
+            "doctor result must hydrate verify label"
+        );
+        assert_eq!(state.guard_results.len(), 1);
     }
 }

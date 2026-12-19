@@ -132,6 +132,16 @@ impl BarqDaemonClient {
         args.push("--json");
         self.run_json_command(&args).await
     }
+
+    pub async fn send_steer(
+        &self,
+        repo_root: &Path,
+        instruction: &str,
+    ) -> Result<serde_json::Value, String> {
+        let repo_str = repo_root.to_string_lossy();
+        self.run_json_command(&["--repo", &repo_str, "steer", instruction, "--json"])
+            .await
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -237,6 +247,13 @@ case "$3" in
       exit 2
     fi
     ;;
+  steer)
+    if [ "$#" -ne 5 ] || [ "$1" != "--repo" ] || [ "$4" != "Focus on barq_ui" ] || [ "$5" != "--json" ]; then
+      echo "unexpected steer args: $*" >&2
+      exit 2
+    fi
+    printf '{"action":"steer","instruction":"%s","status":"queued"}\n' "$4"
+    ;;
   *)
     echo "unexpected command: $*" >&2
     exit 2
@@ -284,5 +301,13 @@ esac
         assert_eq!(purged["action"], "resolve");
         assert_eq!(purged["claim_key"], "db.port");
         assert_eq!(purged["mode"], "purge");
+
+        let steered = client
+            .send_steer(temp_dir.path(), "Focus on barq_ui")
+            .await
+            .expect("send steer");
+        assert_eq!(steered["action"], "steer");
+        assert_eq!(steered["instruction"], "Focus on barq_ui");
+        assert_eq!(steered["status"], "queued");
     }
 }

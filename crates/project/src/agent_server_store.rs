@@ -501,35 +501,62 @@ impl AgentServerStore {
         }
 
         let barq_agent_id = AgentId("barq-daemon".into());
-        if !self.external_agents.contains_key(&barq_agent_id) {
-            #[cfg(windows)]
-            let barq_binary_name = "barq-daemon.exe";
-            #[cfg(not(windows))]
-            let barq_binary_name = "barq-daemon";
+        self.external_agents
+            .entry(barq_agent_id)
+            .or_insert_with(|| {
+                #[cfg(windows)]
+                let barq_binary_name = "barq-daemon.exe";
+                #[cfg(not(windows))]
+                let barq_binary_name = "barq-daemon";
 
-            let barq_binary_path = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(|parent| parent.join(barq_binary_name)))
-                .filter(|candidate| candidate.is_file())
-                .unwrap_or_else(|| PathBuf::from("barq-daemon"));
+                let barq_binary_path = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|parent| parent.join(barq_binary_name)))
+                    .filter(|candidate| candidate.is_file())
+                    .unwrap_or_else(|| PathBuf::from("barq-daemon"));
 
-            self.external_agents.insert(
-                barq_agent_id,
+                let settings_store = cx.global::<SettingsStore>();
+                let barq_settings = settings_store
+                    .raw_user_settings()
+                    .and_then(|user| user.content.barq.as_ref())
+                    .or_else(|| settings_store.raw_default_settings().barq.as_ref());
+                let mut barq_env = HashMap::default();
+                if let Some(barq) = barq_settings {
+                    if let Some(enabled) = barq.mizan_enabled {
+                        barq_env.insert("BARQ_MIZAN_ENABLED".to_string(), enabled.to_string());
+                    }
+                    if let Some(url) = barq.mizan_server_url.as_deref()
+                        && !url.trim().is_empty()
+                    {
+                        barq_env
+                            .insert("BARQ_MIZAN_SERVER_URL".to_string(), url.trim().to_string());
+                    }
+                    if let Some(mode) = barq.mizan_default_mode {
+                        barq_env.insert(
+                            "BARQ_MIZAN_DEFAULT_MODE".to_string(),
+                            mode.as_str().to_string(),
+                        );
+                    }
+                }
+
                 ExternalAgentEntry::new(
                     Box::new(LocalCustomAgent {
                         command: AgentServerCommand {
                             path: barq_binary_path,
                             args: vec!["serve".to_string()],
-                            env: Default::default(),
+                            env: if barq_env.is_empty() {
+                                None
+                            } else {
+                                Some(barq_env)
+                            },
                         },
                         project_environment: project_environment.clone(),
                     }) as Box<dyn ExternalAgentServer>,
                     ExternalAgentSource::Custom,
                     None,
-                    Some("Barq Agent".into()),
-                ),
-            );
-        }
+                    Some("Mizan (Barq)".into()),
+                )
+            });
 
         // For each rebuilt versioned agent, compare the version. If it
         // changed, notify the active connection to reconnect. Otherwise,

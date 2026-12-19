@@ -791,7 +791,7 @@ impl Settings for AgentSettings {
                 None
             },
             flexible: agent.flexible.unwrap(),
-            default_model: Some(agent.default_model.unwrap()),
+            default_model: agent.default_model,
             subagent_model: agent.subagent_model,
             commit_message_include_project_rules: agent
                 .commit_message_include_project_rules

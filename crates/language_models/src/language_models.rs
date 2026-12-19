@@ -31,6 +31,10 @@ use crate::provider::x_ai::XAiLanguageModelProvider;
 use crate::provider::x_ai_subscribed::XAiSubscribedProvider;
 pub use crate::settings::*;
 
+/// Barq disables Zed Cloud, Copilot Chat, and Zed-managed subscribed providers by default,
+/// keeping BYO-key and local providers active while allowing future transition toggling.
+pub const ENABLE_ZED_CLOUD_AND_SUBSCRIBED_PROVIDERS: bool = false;
+
 pub fn init(user_store: Entity<UserStore>, client: Arc<Client>, cx: &mut App) {
     language_model::set_credentials_read_gate::<SettingsStore>(ai_disabled, cx);
     let credentials_provider = client.credentials_provider();
@@ -173,14 +177,18 @@ fn register_language_model_providers(
     credentials_provider: Arc<dyn CredentialsProvider>,
     cx: &mut Context<LanguageModelRegistry>,
 ) {
-    registry.register_provider(
-        Arc::new(CloudLanguageModelProvider::new(
-            user_store,
-            client.clone(),
+    if ENABLE_ZED_CLOUD_AND_SUBSCRIBED_PROVIDERS {
+        registry.register_provider(
+            Arc::new(CloudLanguageModelProvider::new(
+                user_store,
+                client.clone(),
+                cx,
+            )),
             cx,
-        )),
-        cx,
-    );
+        );
+    } else {
+        let _ = user_store;
+    }
     registry.register_provider(
         Arc::new(AnthropicLanguageModelProvider::new(
             client.http_client(),
@@ -277,14 +285,16 @@ fn register_language_model_providers(
         )),
         cx,
     );
-    registry.register_provider(
-        Arc::new(XAiSubscribedProvider::new(
-            client.http_client(),
-            credentials_provider.clone(),
+    if ENABLE_ZED_CLOUD_AND_SUBSCRIBED_PROVIDERS {
+        registry.register_provider(
+            Arc::new(XAiSubscribedProvider::new(
+                client.http_client(),
+                credentials_provider.clone(),
+                cx,
+            )),
             cx,
-        )),
-        cx,
-    );
+        );
+    }
     registry.register_provider(
         Arc::new(OpenCodeLanguageModelProvider::new(
             client.http_client(),
@@ -293,15 +303,19 @@ fn register_language_model_providers(
         )),
         cx,
     );
-    registry.register_provider(Arc::new(CopilotChatLanguageModelProvider::new(cx)), cx);
-    registry.register_provider(
-        Arc::new(OpenAiSubscribedProvider::new(
-            client.http_client(),
-            credentials_provider,
+    if ENABLE_ZED_CLOUD_AND_SUBSCRIBED_PROVIDERS {
+        registry.register_provider(Arc::new(CopilotChatLanguageModelProvider::new(cx)), cx);
+        registry.register_provider(
+            Arc::new(OpenAiSubscribedProvider::new(
+                client.http_client(),
+                credentials_provider,
+                cx,
+            )),
             cx,
-        )),
-        cx,
-    );
+        );
+    } else {
+        let _ = credentials_provider;
+    }
 }
 
 #[cfg(test)]
@@ -507,5 +521,49 @@ mod tests {
             Vec::new(),
             "removing all entries should unregister the provider"
         );
+    }
+
+    #[gpui::test]
+    fn test_barq_gates_zed_cloud_and_copilot_but_keeps_byo_providers(cx: &mut App) {
+        <dyn fs::Fs>::set_global(fs::FakeFs::new(cx.background_executor().clone()), cx);
+        let (client, credentials_provider) = init_test(cx);
+        let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
+        let registry = cx.new(|_| LanguageModelRegistry::default());
+
+        registry.update(cx, |registry, cx| {
+            register_language_model_providers(
+                registry,
+                user_store,
+                client.clone(),
+                credentials_provider.clone(),
+                cx,
+            );
+        });
+
+        let ids: Vec<String> = registry.read_with(cx, |registry, _| {
+            registry
+                .providers()
+                .into_iter()
+                .map(|provider| provider.id().0.to_string())
+                .collect()
+        });
+
+        for gated in [
+            language_model::ZED_CLOUD_PROVIDER_ID.0.as_ref(),
+            copilot_chat::PROVIDER_ID.0.as_ref(),
+            x_ai_subscribed::PROVIDER_ID.0.as_ref(),
+            openai_subscribed::PROVIDER_ID.0.as_ref(),
+        ] {
+            assert!(
+                !ids.iter().any(|id| id == gated),
+                "expected provider '{gated}' to be gated off in Barq, got {ids:?}"
+            );
+        }
+        for kept in ["anthropic", "openai", "ollama", "llama.cpp"] {
+            assert!(
+                ids.iter().any(|id| id == kept),
+                "expected BYO/local provider '{kept}' to remain registered, got {ids:?}"
+            );
+        }
     }
 }

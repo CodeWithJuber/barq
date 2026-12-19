@@ -5,7 +5,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -133,6 +133,15 @@ impl SddSpecDocument {
     pub fn mark_task_completed(&mut self, task_id: &str) -> bool {
         if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
             task.completed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_task_completed(&mut self, task_id: &str) -> bool {
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+            task.completed = !task.completed;
             true
         } else {
             false
@@ -375,6 +384,8 @@ fn parse_ears_requirement_line(line: &str) -> Option<EarsRequirement> {
 pub struct SddSpecPaneView {
     pub mode: WorkflowMode,
     pub spec: SddSpecDocument,
+    pub spec_dir: Option<PathBuf>,
+    pub last_io_status: Option<String>,
 }
 
 impl SddSpecPaneView {
@@ -382,13 +393,38 @@ impl SddSpecPaneView {
         Self {
             mode: select_workflow_mode(complexity),
             spec,
+            spec_dir: None,
+            last_io_status: None,
         }
+    }
+
+    pub fn with_spec_dir(mut self, dir: PathBuf) -> Self {
+        self.spec_dir = Some(dir);
+        self
     }
 }
 
 impl Render for SddSpecPaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let waves = self.spec.parallel_waves().len();
+        let wave_snapshots: Vec<Vec<(String, String, Vec<String>, bool)>> = self
+            .spec
+            .parallel_waves()
+            .into_iter()
+            .map(|wave| {
+                wave.into_iter()
+                    .map(|task| {
+                        (
+                            task.id.clone(),
+                            task.title.clone(),
+                            task.depends_on.clone(),
+                            task.completed,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let wave_count = wave_snapshots.len();
+
         let roles = [
             (SprintContractRole::Planner, "Planner", "sdd-role-planner"),
             (
@@ -428,7 +464,7 @@ impl Render for SddSpecPaneView {
             );
         }
 
-        div()
+        let mut root = div()
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -444,7 +480,216 @@ impl Render for SddSpecPaneView {
                 "Requirements: {} | Non-Goals: {} | Parallel Waves: {}",
                 self.spec.requirements.len(),
                 self.spec.non_goals.len(),
-                waves
-            ))
+                wave_count
+            ));
+
+        if let Some(directory) = self.spec_dir.clone() {
+            let save_directory = directory.clone();
+            let reload_directory = directory.clone();
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x1f242c))
+                    .child(format!("Spec Directory: {}", directory.display()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("sdd-save-spec")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x2ea043))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        match this.spec.write_to_dir(&save_directory) {
+                                            Ok(()) => {
+                                                this.last_io_status = Some(format!(
+                                                    "Saved SDD spec to {}",
+                                                    save_directory.display()
+                                                ));
+                                            }
+                                            Err(error) => {
+                                                this.last_io_status =
+                                                    Some(format!("Save error: {error}"));
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Save"),
+                            )
+                            .child(
+                                div()
+                                    .id("sdd-reload-spec")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x1f6feb))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        match SddSpecDocument::read_from_dir(&reload_directory) {
+                                            Ok(reloaded) => {
+                                                this.spec = reloaded;
+                                                this.last_io_status = Some(format!(
+                                                    "Reloaded SDD spec from {}",
+                                                    reload_directory.display()
+                                                ));
+                                            }
+                                            Err(error) => {
+                                                this.last_io_status =
+                                                    Some(format!("Reload error: {error}"));
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Reload"),
+                            ),
+                    ),
+            );
+        }
+
+        if let Some(status) = &self.last_io_status {
+            let is_error = status.starts_with("Save error:") || status.starts_with("Reload error:");
+            root = root.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(if is_error {
+                        rgb(0x3d1c1e)
+                    } else {
+                        rgb(0x162b1f)
+                    })
+                    .text_color(if is_error {
+                        rgb(0xf85149)
+                    } else {
+                        rgb(0x3fb950)
+                    })
+                    .child(status.clone()),
+            );
+        }
+
+        let mut requirements_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x1f242c))
+            .child("EARS Requirements");
+        for requirement in &self.spec.requirements {
+            requirements_section = requirements_section.child(
+                div()
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x16181d))
+                    .child(format!(
+                        "{}: WHEN {}, THE SYSTEM SHALL {}.",
+                        requirement.id, requirement.when_condition, requirement.system_shall
+                    )),
+            );
+        }
+        root = root.child(requirements_section);
+
+        let mut non_goals_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x1f242c))
+            .child("Non-Goals");
+        for non_goal in &self.spec.non_goals {
+            non_goals_section = non_goals_section.child(
+                div()
+                    .text_color(rgb(0x8b949e))
+                    .child(format!("• {non_goal}")),
+            );
+        }
+        root = root.child(non_goals_section);
+
+        let mut interfaces_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x1f242c))
+            .child("Design Interfaces");
+        for design_interface in &self.spec.design_interfaces {
+            interfaces_section = interfaces_section.child(
+                div()
+                    .text_color(rgb(0x8b949e))
+                    .child(format!("• {design_interface}")),
+            );
+        }
+        root = root.child(interfaces_section);
+
+        let mut waves_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x1f242c))
+            .child("Parallel Task Waves");
+        let mut task_toggle_index = 0_usize;
+        for (wave_index, wave) in wave_snapshots.into_iter().enumerate() {
+            let mut wave_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(6.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x16181d))
+                .child(format!("Wave {}", wave_index + 1));
+
+            for (task_id, title, depends_on, completed) in wave {
+                let checkbox_label = if completed { "[x]" } else { "[ ]" };
+                let task_label = if depends_on.is_empty() {
+                    format!("{checkbox_label} {task_id}: {title}")
+                } else {
+                    format!(
+                        "{checkbox_label} {task_id}: {title} (depends on: {})",
+                        depends_on.join(", ")
+                    )
+                };
+                let task_id_for_toggle = task_id;
+                wave_box = wave_box.child(
+                    div()
+                        .id(("sdd-task-toggle", task_toggle_index))
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x21262d))
+                        .text_color(if completed {
+                            rgb(0x3fb950)
+                        } else {
+                            rgb(0xe6edf3)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.spec.toggle_task_completed(&task_id_for_toggle);
+                            cx.notify();
+                        }))
+                        .child(task_label),
+                );
+                task_toggle_index += 1;
+            }
+            waves_section = waves_section.child(wave_box);
+        }
+        root = root.child(waves_section);
+
+        root
     }
 }

@@ -38,6 +38,64 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
 
+/// Default permission mode used by Mizan AI inside Barq.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BarqMizanMode {
+    Auto,
+    AutoEdits,
+    #[default]
+    Ask,
+    Plan,
+}
+
+impl BarqMizanMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::AutoEdits => "auto_edits",
+            Self::Ask => "ask",
+            Self::Plan => "plan",
+        }
+    }
+}
+
+/// Configuration for Barq's Mizan AI backend and bundled ForgeKit integration.
+/// Secrets are never stored here; Mizan API keys are read strictly from OS Keychain.
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
+pub struct BarqSettingsContent {
+    /// Whether Mizan AI is enabled as Barq's default agent backend.
+    ///
+    /// Default: true
+    pub mizan_enabled: Option<bool>,
+    /// HTTPS URL of the Mizan server (plain HTTP is restricted to loopback hosts).
+    ///
+    /// Default: "https://mizan.jubershaikh.com"
+    pub mizan_server_url: Option<String>,
+    /// Default permission mode sent on Mizan chat stream turns.
+    ///
+    /// Default: ask
+    pub mizan_default_mode: Option<BarqMizanMode>,
+    /// Whether bundled ForgeKit runs background `forge doctor --json` when `.forge/` exists.
+    ///
+    /// Default: true
+    pub forgekit_auto_doctor: Option<bool>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
 #[serde(default)]
 pub struct ExperimentalSettingsContent {
@@ -375,6 +433,7 @@ pub struct SettingsContent {
 
     pub agent: Option<AgentSettingsContent>,
     pub agent_servers: Option<AllAgentServersSettings>,
+    pub barq: Option<BarqSettingsContent>,
 
     /// Configuration of audio in Zed.
     pub audio: Option<AudioSettingsContent>,
@@ -575,7 +634,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
         call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
-        agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
+        agent_servers, audio, auto_update, barq, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,

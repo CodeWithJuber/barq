@@ -22,6 +22,8 @@ use project::agent_server_store::AllAgentServersSettings;
 use project::{AgentId, ProjectItem};
 use serde::{Deserialize, Serialize};
 
+const ENABLE_ZED_NATIVE_AGENT_AND_ONBOARDING: bool = false;
+
 use zed_actions::{
     DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFontSize,
     agent::{
@@ -170,6 +172,7 @@ impl Render for AgentAccountLabels {
 const AGENT_PANEL_KEY: &str = "agent_panel";
 const MIN_PANEL_WIDTH: Pixels = px(300.);
 const LAST_USED_AGENT_KEY: &str = "agent_panel__last_used_external_agent";
+const BARQ_MIZAN_DEFAULT_MIGRATION_KEY: &str = "barq_mizan_default_agent_migrated_v1";
 const LAST_CREATED_ENTRY_KIND_KEY: &str = "agent_panel__last_created_entry_kind";
 const TERMINAL_AGENT_TELEMETRY_ID: &str = "terminal";
 const TERMINAL_INIT_COMMAND_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -282,6 +285,49 @@ async fn write_global_last_used_agent(kvp: KeyValueStore, agent: Agent) {
             .await
             .log_err();
     }
+}
+
+async fn migrate_persisted_native_agent_once(
+    kvp: &KeyValueStore,
+    workspace_id: Option<workspace::WorkspaceId>,
+    serialized_panel: &mut Option<SerializedAgentPanel>,
+    global_last_used_agent: &mut Option<Agent>,
+) -> bool {
+    if kvp
+        .read_kvp(BARQ_MIZAN_DEFAULT_MIGRATION_KEY)
+        .log_err()
+        .flatten()
+        .as_deref()
+        == Some("true")
+    {
+        return false;
+    }
+
+    if let Some(panel) = serialized_panel.as_mut()
+        && panel.selected_agent == Some(Agent::NativeAgent)
+    {
+        let migrated = Agent::default();
+        panel.selected_agent = Some(migrated);
+        if let Some(id) = workspace_id {
+            save_serialized_panel(id, panel.clone(), kvp.clone())
+                .await
+                .log_err();
+        }
+    }
+
+    if *global_last_used_agent == Some(Agent::NativeAgent) {
+        let migrated = Agent::default();
+        *global_last_used_agent = Some(migrated.clone());
+        write_global_last_used_agent(kvp.clone(), migrated).await;
+    }
+
+    kvp.write_kvp(
+        BARQ_MIZAN_DEFAULT_MIGRATION_KEY.to_string(),
+        "true".to_string(),
+    )
+    .await
+    .log_err();
+    true
 }
 
 fn read_global_last_created_entry_kind(kvp: &KeyValueStore) -> Option<AgentPanelEntryKind> {
@@ -443,7 +489,7 @@ enum AgentPanelEntryKind {
     Terminal,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 struct SerializedAgentPanel {
     selected_agent: Option<Agent>,
     #[serde(default)]
@@ -456,7 +502,7 @@ struct SerializedAgentPanel {
     new_draft_thread_id: Option<ThreadId>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 struct SerializedActiveThread {
     /// For drafts this is `None`; use `thread_id` to address them instead.
     session_id: Option<String>,
@@ -1364,10 +1410,17 @@ impl AgentPanel {
                 .background_spawn(async move {
                     match kvp {
                         Some(kvp) => {
-                            let panel = workspace_id
+                            let mut panel = workspace_id
                                 .and_then(|id| read_serialized_panel(id, &kvp))
                                 .or_else(|| read_legacy_serialized_panel(&kvp));
-                            let global_agent = read_global_last_used_agent(&kvp);
+                            let mut global_agent = read_global_last_used_agent(&kvp);
+                            migrate_persisted_native_agent_once(
+                                &kvp,
+                                workspace_id,
+                                &mut panel,
+                                &mut global_agent,
+                            )
+                            .await;
                             let global_entry_kind = read_global_last_created_entry_kind(&kvp);
                             (panel, global_agent, global_entry_kind)
                         }
@@ -1755,6 +1808,10 @@ impl AgentPanel {
             return true;
         };
 
+        if id.as_ref() == agent_servers::BARQ_DAEMON_ID {
+            return true;
+        }
+
         // Local settings do not list remote agents, and the remote list may not have loaded yet.
         self.project.read(cx).is_via_remote_server()
             || AllAgentServersSettings::get_global(cx).contains_key(id.0.as_ref())
@@ -1764,8 +1821,10 @@ impl AgentPanel {
         let agent = self.selected_agent(cx);
         if self.should_restore_agent(&agent, cx) {
             agent
-        } else {
+        } else if self.project.read(cx).is_via_collab() {
             Agent::NativeAgent
+        } else {
+            Agent::default()
         }
     }
 
@@ -6028,9 +6087,13 @@ impl AgentPanel {
             let store = agent_server_store.read(cx);
             let icon = store.agent_icon(&id);
 
-            let label = store
-                .agent_display_name(&id)
-                .unwrap_or_else(|| self.selected_agent.label());
+            let label = if id.as_ref() == agent_servers::BARQ_DAEMON_ID {
+                "Mizan".into()
+            } else {
+                store
+                    .agent_display_name(&id)
+                    .unwrap_or_else(|| self.selected_agent.label())
+            };
             (icon, label)
         } else {
             (None, self.selected_agent.label())
@@ -6055,37 +6118,40 @@ impl AgentPanel {
             Rc::new(move |window, cx| {
                 Some(ContextMenu::build(window, cx, |menu, _window, cx| {
                     menu.context(focus_handle.clone())
-                        .item(
-                            ContextMenuEntry::new("Zed Agent")
-                                .when(
-                                    !showing_terminal && is_agent_selected(Agent::NativeAgent),
-                                    |this| this.action(Box::new(NewThread)),
-                                )
-                                .icon(IconName::ZedAgent)
-                                .icon_color(Color::Muted)
-                                .handler({
-                                    let workspace = workspace.clone();
-                                    move |window, cx| {
-                                        if let Some(workspace) = workspace.upgrade() {
-                                            workspace.update(cx, |workspace, cx| {
-                                                if let Some(panel) =
-                                                    workspace.panel::<AgentPanel>(cx)
-                                                {
-                                                    panel.update(cx, |panel, cx| {
-                                                        panel.selected_agent = Agent::NativeAgent;
-                                                        panel.activate_new_thread(
-                                                            true,
-                                                            AgentThreadSource::AgentPanel,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            });
+                        .when(ENABLE_ZED_NATIVE_AGENT_AND_ONBOARDING, |menu| {
+                            menu.item(
+                                ContextMenuEntry::new("Zed Agent")
+                                    .when(
+                                        !showing_terminal && is_agent_selected(Agent::NativeAgent),
+                                        |this| this.action(Box::new(NewThread)),
+                                    )
+                                    .icon(IconName::ZedAgent)
+                                    .icon_color(Color::Muted)
+                                    .handler({
+                                        let workspace = workspace.clone();
+                                        move |window, cx| {
+                                            if let Some(workspace) = workspace.upgrade() {
+                                                workspace.update(cx, |workspace, cx| {
+                                                    if let Some(panel) =
+                                                        workspace.panel::<AgentPanel>(cx)
+                                                    {
+                                                        panel.update(cx, |panel, cx| {
+                                                            panel.selected_agent =
+                                                                Agent::NativeAgent;
+                                                            panel.activate_new_thread(
+                                                                true,
+                                                                AgentThreadSource::AgentPanel,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                });
+                                            }
                                         }
-                                    }
-                                }),
-                        )
+                                    }),
+                            )
+                        })
                         .when(supports_terminal, |menu| {
                             menu.item(
                                 ContextMenuEntry::new("Terminal")
@@ -6131,15 +6197,20 @@ impl AgentPanel {
                             let agent_items = agent_server_store
                                 .external_agents()
                                 .map(|agent_id| {
-                                    let display_name = agent_server_store
-                                        .agent_display_name(agent_id)
-                                        .or_else(|| {
-                                            registry_store_ref
-                                                .as_ref()
-                                                .and_then(|store| store.agent(agent_id))
-                                                .map(|a| a.name().clone())
-                                        })
-                                        .unwrap_or_else(|| agent_id.0.clone());
+                                    let display_name =
+                                        if agent_id.as_ref() == agent_servers::BARQ_DAEMON_ID {
+                                            "Mizan".into()
+                                        } else {
+                                            agent_server_store
+                                                .agent_display_name(agent_id)
+                                                .or_else(|| {
+                                                    registry_store_ref
+                                                        .as_ref()
+                                                        .and_then(|store| store.agent(agent_id))
+                                                        .map(|a| a.name().clone())
+                                                })
+                                                .unwrap_or_else(|| agent_id.0.clone())
+                                        };
                                     AgentMenuItem {
                                         id: agent_id.clone(),
                                         display_name,
@@ -6389,6 +6460,9 @@ impl AgentPanel {
     }
 
     fn should_render_trial_end_upsell(&self, cx: &mut Context<Self>) -> bool {
+        if !ENABLE_ZED_NATIVE_AGENT_AND_ONBOARDING {
+            return false;
+        }
         if TrialEndUpsell::dismissed(cx) {
             return false;
         }
@@ -6422,6 +6496,9 @@ impl AgentPanel {
     }
 
     fn should_render_new_user_onboarding(&mut self, cx: &mut Context<Self>) -> bool {
+        if !ENABLE_ZED_NATIVE_AGENT_AND_ONBOARDING {
+            return false;
+        }
         if self
             .new_user_onboarding_upsell_dismissed
             .load(Ordering::Acquire)
@@ -12694,7 +12771,7 @@ mod tests {
         panel.read_with(cx, |panel, _cx| {
             assert_eq!(
                 panel.selected_agent,
-                Agent::NativeAgent,
+                Agent::default(),
                 "a workspace should not inherit a last-used agent that is no longer installed"
             );
         });
@@ -12818,7 +12895,7 @@ mod tests {
         panel_b.read_with(cx, |panel, _cx| {
             assert_eq!(
                 panel.selected_agent,
-                Agent::NativeAgent,
+                Agent::default(),
                 "a newly opened project should not inherit an uninstalled agent"
             );
         });
@@ -12951,12 +13028,12 @@ mod tests {
             );
             assert_eq!(
                 *draft.read(cx).agent_key(),
-                Agent::NativeAgent,
+                Agent::default(),
                 "a restored draft should drop an uninstalled agent"
             );
             assert_eq!(
                 panel.selected_agent,
-                Agent::NativeAgent,
+                Agent::default(),
                 "the panel should not stay selected on the uninstalled agent"
             );
         });
@@ -13213,21 +13290,21 @@ mod tests {
             panel
         });
 
-        // Create a draft with the default NativeAgent.
+        // Create a draft with the default agent (Mizan).
         panel.update_in(cx, |panel, window, cx| {
             panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
         });
 
         let first_draft_id = panel.read_with(cx, |panel, cx| {
             assert!(panel.draft_thread.is_some());
-            assert_eq!(panel.selected_agent, Agent::NativeAgent);
+            assert_eq!(panel.selected_agent, Agent::default());
             let draft = panel.draft_thread.as_ref().unwrap();
-            assert_eq!(*draft.read(cx).agent_key(), Agent::NativeAgent);
+            assert_eq!(*draft.read(cx).agent_key(), Agent::default());
             draft.entity_id()
         });
 
         // Switch selected_agent to a custom agent, then activate_draft again.
-        // The stale NativeAgent draft should be replaced.
+        // The stale default-agent draft should be replaced.
         let custom_agent = Agent::Custom {
             id: "my-custom-agent".into(),
         };
@@ -14848,7 +14925,7 @@ mod tests {
             let draft = panel.draft_thread.as_ref().expect("draft should exist");
             assert_eq!(
                 *draft.read(cx).agent_key(),
-                Agent::NativeAgent,
+                Agent::default(),
                 "destination draft should start on the default agent"
             );
             draft.entity_id()
@@ -15316,5 +15393,88 @@ mod tests {
                 &session_id
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_persisted_native_agent_migrates_once_to_mizan(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            cx.set_global(db::AppDatabase::test_new());
+        });
+
+        let workspace_id = workspace::WorkspaceId::from_i64(42);
+        let kvp = cx.update(|cx| KeyValueStore::global(cx));
+        save_serialized_panel(
+            workspace_id,
+            SerializedAgentPanel {
+                selected_agent: Some(Agent::NativeAgent),
+                last_created_entry_kind: AgentPanelEntryKind::Thread,
+                last_active_thread: None,
+                last_active_terminal_id: None,
+                new_draft_thread_id: None,
+            },
+            kvp.clone(),
+        )
+        .await
+        .expect("save initial serialized panel");
+        write_global_last_used_agent(kvp.clone(), Agent::NativeAgent).await;
+
+        let mut panel = read_serialized_panel(workspace_id, &kvp);
+        let mut global_agent = read_global_last_used_agent(&kvp);
+        let migrated_first = migrate_persisted_native_agent_once(
+            &kvp,
+            Some(workspace_id),
+            &mut panel,
+            &mut global_agent,
+        )
+        .await;
+        assert!(
+            migrated_first,
+            "first run should perform one-time migration"
+        );
+        assert_eq!(
+            panel.as_ref().and_then(|p| p.selected_agent.clone()),
+            Some(Agent::mizan())
+        );
+        assert_eq!(global_agent, Some(Agent::mizan()));
+        assert_eq!(
+            read_serialized_panel(workspace_id, &kvp).and_then(|p| p.selected_agent),
+            Some(Agent::mizan())
+        );
+        assert_eq!(read_global_last_used_agent(&kvp), Some(Agent::mizan()));
+
+        // User explicitly switches back to Zed Agent (NativeAgent); migration must NOT re-run.
+        save_serialized_panel(
+            workspace_id,
+            SerializedAgentPanel {
+                selected_agent: Some(Agent::NativeAgent),
+                last_created_entry_kind: AgentPanelEntryKind::Thread,
+                last_active_thread: None,
+                last_active_terminal_id: None,
+                new_draft_thread_id: None,
+            },
+            kvp.clone(),
+        )
+        .await
+        .expect("save user override");
+        write_global_last_used_agent(kvp.clone(), Agent::NativeAgent).await;
+
+        let mut panel_second = read_serialized_panel(workspace_id, &kvp);
+        let mut global_second = read_global_last_used_agent(&kvp);
+        let migrated_second = migrate_persisted_native_agent_once(
+            &kvp,
+            Some(workspace_id),
+            &mut panel_second,
+            &mut global_second,
+        )
+        .await;
+        assert!(!migrated_second, "migration must run at most once");
+        assert_eq!(
+            panel_second.and_then(|p| p.selected_agent),
+            Some(Agent::NativeAgent)
+        );
+        assert_eq!(global_second, Some(Agent::NativeAgent));
     }
 }

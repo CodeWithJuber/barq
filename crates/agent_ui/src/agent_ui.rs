@@ -496,11 +496,10 @@ pub struct NewNativeAgentThreadFromSummary {
     from_session_id: acp_v2::SessionId,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Agent {
-    #[default]
     #[serde(alias = "NativeAgent", alias = "TextThread")]
     NativeAgent,
     #[serde(alias = "Custom")]
@@ -510,6 +509,12 @@ pub enum Agent {
     },
     #[cfg(any(test, feature = "test-support"))]
     Stub,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self::mizan()
+    }
 }
 
 impl From<AgentId> for Agent {
@@ -526,6 +531,16 @@ impl From<AgentId> for Agent {
 }
 
 impl Agent {
+    pub fn mizan() -> Self {
+        Self::Custom {
+            id: AgentId(agent_servers::BARQ_DAEMON_ID.into()),
+        }
+    }
+
+    pub fn is_mizan(&self) -> bool {
+        matches!(self, Self::Custom { id } if id.as_ref() == agent_servers::BARQ_DAEMON_ID)
+    }
+
     pub fn id(&self) -> AgentId {
         match self {
             Self::NativeAgent => agent::ZED_AGENT_ID.clone(),
@@ -542,7 +557,13 @@ impl Agent {
     pub fn label(&self) -> SharedString {
         match self {
             Self::NativeAgent => "Zed Agent".into(),
-            Self::Custom { id, .. } => id.0.clone(),
+            Self::Custom { id, .. } => {
+                if id.as_ref() == agent_servers::BARQ_DAEMON_ID {
+                    "Mizan".into()
+                } else {
+                    id.0.clone()
+                }
+            }
             #[cfg(any(test, feature = "test-support"))]
             Self::Stub => "Stub Agent".into(),
         }
@@ -1455,5 +1476,16 @@ mod tests {
         assert_eq!(action.agent, Agent::NativeAgent.id());
 
         assert!(serde_json::from_str::<NewExternalAgentThread>(r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn test_agent_default_is_mizan_barq_daemon() {
+        let default_agent = Agent::default();
+        assert_eq!(default_agent, Agent::mizan());
+        assert_eq!(default_agent.id().as_ref(), agent_servers::BARQ_DAEMON_ID);
+        assert_eq!(default_agent.label(), "Mizan");
+        assert!(default_agent.is_mizan());
+        assert!(!default_agent.is_native());
+        assert_eq!(Agent::NativeAgent.label(), "Zed Agent");
     }
 }

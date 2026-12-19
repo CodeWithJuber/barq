@@ -13,6 +13,7 @@ path = "src/barq_ui.rs"
 
 [dependencies]
 anyhow.workspace = true
+barq_forge.workspace = true
 barq_memory.workspace = true
 barq_router.workspace = true
 barq_worktree.workspace = true

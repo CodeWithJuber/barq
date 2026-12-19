@@ -7,7 +7,7 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -110,6 +110,17 @@ fn default_daily_limit_usd() -> f64 {
     50.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
+pub fn budget_utilization_ratio(spent: f64, limit: f64) -> f64 {
+    if !spent.is_finite() || !limit.is_finite() || limit <= 0.0 {
+        return 0.0;
+    }
+    (spent / limit).clamp(0.0, 1.0)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpendCacheMeter {
     pub task_spent_usd: f64,
@@ -135,6 +146,80 @@ impl Default for SpendCacheMeter {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SakkReceiptBadge {
+    pub receipt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MizanAttestationBadge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sakk_receipt: Option<SakkReceiptBadge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isnad_grade: Option<String>,
+}
+
+impl MizanAttestationBadge {
+    pub fn is_empty(&self) -> bool {
+        self.sakk_receipt.is_none() && self.isnad_grade.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowStepBadge {
+    pub stage: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuardStatusBadge {
+    pub guard: String,
+    pub verdict: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForgeCatalogSummary {
+    pub skills_count: usize,
+    pub crew_count: usize,
+    pub guards_count: usize,
+    pub commands_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BarqStripSummary {
+    pub active_stage: String,
+    pub verify_label: String,
+    pub guards_blocked: usize,
+    pub task_spent_usd: f64,
+    pub skills_count: usize,
+    pub crew_count: usize,
+}
+
+impl Default for BarqStripSummary {
+    fn default() -> Self {
+        Self {
+            active_stage: "Ready".to_string(),
+            verify_label: "Pending".to_string(),
+            guards_blocked: 0,
+            task_spent_usd: 0.0,
+            skills_count: 0,
+            crew_count: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CockpitDaemonSnapshot {
     pub task_spent_usd: f64,
@@ -151,20 +236,79 @@ pub struct CockpitDaemonSnapshot {
     pub pending_steers: Vec<String>,
     #[serde(default)]
     pub control_state: Option<AgentRunState>,
+    #[serde(default)]
+    pub mizan_attestation: Option<MizanAttestationBadge>,
+    #[serde(default)]
+    pub workflow_steps: Vec<WorkflowStepBadge>,
+    #[serde(default = "default_true")]
+    pub dhikr_memory_enabled: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CockpitState {
     pub meter: SpendCacheMeter,
     pub control: ExternalControlGate,
     pub worktrees: Vec<WorktreeCard>,
     pub conflicts: Vec<ConflictQueueItem>,
     pub pending_steers: Vec<String>,
+    #[serde(default)]
+    pub steer_draft: String,
     pub last_control_error: Option<String>,
     #[serde(default)]
     pub repo_root: Option<PathBuf>,
     #[serde(default)]
     pub last_refresh_status: Option<String>,
+    #[serde(default)]
+    pub forge_onboarding: Option<ForgeOnboardingCardState>,
+    #[serde(default)]
+    pub mizan_attestation: Option<MizanAttestationBadge>,
+    #[serde(default)]
+    pub workflow_steps: Vec<WorkflowStepBadge>,
+    #[serde(default = "default_true")]
+    pub dhikr_memory_enabled: bool,
+    #[serde(default)]
+    pub guard_results: Vec<GuardStatusBadge>,
+    #[serde(default)]
+    pub forge_catalog: Option<ForgeCatalogSummary>,
+}
+
+impl Default for CockpitState {
+    fn default() -> Self {
+        Self {
+            meter: SpendCacheMeter::default(),
+            control: ExternalControlGate::default(),
+            worktrees: Vec::new(),
+            conflicts: Vec::new(),
+            pending_steers: Vec::new(),
+            steer_draft: String::new(),
+            last_control_error: None,
+            repo_root: None,
+            last_refresh_status: None,
+            forge_onboarding: None,
+            mizan_attestation: None,
+            workflow_steps: Vec::new(),
+            dhikr_memory_enabled: true,
+            guard_results: Vec::new(),
+            forge_catalog: None,
+        }
+    }
+}
+
+/// ForgeKit workspace onboarding, doctor status, and AGENTS.md shadow warnings for the Cockpit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForgeOnboardingCardState {
+    pub repo_root: PathBuf,
+    pub forge_dir_present: bool,
+    pub consent_pending: bool,
+    pub consent_dismissed: bool,
+    pub forgekit_version: Option<String>,
+    pub node_version: Option<String>,
+    pub doctor_summary: Option<String>,
+    pub overall_ok: Option<bool>,
+    pub cortex_pinned: bool,
+    pub cortex_tools_count: usize,
+    pub shadow_warnings: Vec<String>,
+    pub status_note: Option<String>,
 }
 
 impl CockpitState {
@@ -178,9 +322,45 @@ impl CockpitState {
         self.worktrees = snapshot.worktrees;
         self.conflicts = snapshot.conflicts;
         self.pending_steers = snapshot.pending_steers;
+        self.mizan_attestation = snapshot.mizan_attestation.filter(|att| !att.is_empty());
+        self.workflow_steps = snapshot.workflow_steps;
+        self.dhikr_memory_enabled = snapshot.dhikr_memory_enabled;
         if let Some(control_state) = snapshot.control_state {
             self.control.state = control_state;
             self.last_control_error = None;
+        }
+    }
+
+    pub fn status_strip_summary(&self) -> BarqStripSummary {
+        let active_stage = self
+            .workflow_steps
+            .last()
+            .map(|step| title_case_stage(&step.stage))
+            .unwrap_or_else(|| "Ready".to_string());
+        let verify_label = match self.forge_onboarding.as_ref() {
+            Some(card) if card.overall_ok == Some(true) => "OK".to_string(),
+            Some(card) if card.overall_ok == Some(false) => "ISSUES".to_string(),
+            Some(card) if !card.forge_dir_present => "Uninit".to_string(),
+            _ => "Pending".to_string(),
+        };
+        let guards_blocked = self
+            .guard_results
+            .iter()
+            .filter(|item| item.verdict.eq_ignore_ascii_case("block"))
+            .count();
+        let (skills_count, crew_count) = self
+            .forge_catalog
+            .as_ref()
+            .map(|cat| (cat.skills_count, cat.crew_count))
+            .unwrap_or((0, 0));
+
+        BarqStripSummary {
+            active_stage,
+            verify_label,
+            guards_blocked,
+            task_spent_usd: self.meter.task_spent_usd,
+            skills_count,
+            crew_count,
         }
     }
 
@@ -188,6 +368,82 @@ impl CockpitState {
         let snapshot: CockpitDaemonSnapshot = serde_json::from_str(json)?;
         self.apply_daemon_snapshot(snapshot);
         Ok(())
+    }
+
+    pub fn apply_forge_onboarding(&mut self, status: &barq_forge::ForgeOnboardingStatus) {
+        let (prev_dismissed, prev_cortex_pinned, prev_cortex_tools_count) = self
+            .forge_onboarding
+            .as_ref()
+            .filter(|existing| existing.repo_root == status.repo_root)
+            .map(|existing| {
+                (
+                    existing.consent_dismissed,
+                    existing.cortex_pinned,
+                    existing.cortex_tools_count,
+                )
+            })
+            .unwrap_or((false, false, 0));
+
+        let doctor_summary = status.doctor.as_ref().map(|report| {
+            format!(
+                "{} passed, {} warned, {} failed ({} total)",
+                report.ok_count,
+                report.warn_count,
+                report.fail_count,
+                report.results.len()
+            )
+        });
+
+        self.repo_root = Some(status.repo_root.clone());
+        self.forge_onboarding = Some(ForgeOnboardingCardState {
+            repo_root: status.repo_root.clone(),
+            forge_dir_present: status.forge_dir_present,
+            consent_pending: status.consent_required,
+            consent_dismissed: if status.consent_required {
+                prev_dismissed
+            } else {
+                false
+            },
+            forgekit_version: status
+                .doctor
+                .as_ref()
+                .and_then(|report| report.forgekit_version.clone()),
+            node_version: status
+                .doctor
+                .as_ref()
+                .and_then(|report| report.node_version.clone()),
+            doctor_summary,
+            overall_ok: status.doctor.as_ref().map(|report| report.overall_ok),
+            cortex_pinned: prev_cortex_pinned,
+            cortex_tools_count: prev_cortex_tools_count,
+            shadow_warnings: status.shadow_warnings.clone(),
+            status_note: None,
+        });
+    }
+
+    pub fn apply_forge_cortex_probe(
+        &mut self,
+        repo_root: &Path,
+        probe: &barq_forge::CortexProbeSummary,
+    ) {
+        let card = self
+            .forge_onboarding
+            .get_or_insert_with(|| ForgeOnboardingCardState {
+                repo_root: repo_root.to_path_buf(),
+                forge_dir_present: repo_root.join(".forge").is_dir(),
+                consent_pending: !repo_root.join(".forge").is_dir(),
+                ..Default::default()
+            });
+        if card.repo_root == repo_root {
+            card.cortex_pinned = true;
+            card.cortex_tools_count = probe.tools.len();
+        }
+    }
+
+    pub fn dismiss_forge_onboarding(&mut self) {
+        if let Some(card) = &mut self.forge_onboarding {
+            card.consent_dismissed = true;
+        }
     }
     pub fn merge_worktree(&mut self, task_id: &str) -> bool {
         if let Some(card) = self.worktrees.iter_mut().find(|card| {
@@ -201,6 +457,24 @@ impl CockpitState {
         } else {
             false
         }
+    }
+
+    pub fn merge_worktree_with_feedback(&mut self, task_id: &str) -> bool {
+        if self.merge_worktree(task_id) {
+            self.last_control_error = None;
+            return true;
+        }
+        if let Some(card) = self.worktrees.iter().find(|card| {
+            card.task_id == task_id
+                && card.action_state == WorktreeActionState::Pending
+                && card.verify_verdict != "PASS"
+        }) {
+            self.last_control_error = Some(format!(
+                "Cannot merge {}: verify verdict is {} (PASS required)",
+                task_id, card.verify_verdict
+            ));
+        }
+        false
     }
 
     pub fn discard_worktree(&mut self, task_id: &str) -> bool {
@@ -233,6 +507,16 @@ impl CockpitState {
         if !trimmed.is_empty() {
             self.pending_steers.push(trimmed.to_string());
         }
+    }
+
+    pub fn submit_steer_draft(&mut self) -> Option<String> {
+        let trimmed = self.steer_draft.trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.pending_steers.push(trimmed.clone());
+        self.steer_draft.clear();
+        Some(trimmed)
     }
 
     pub fn drain_steers(&mut self) -> Vec<String> {
@@ -300,6 +584,69 @@ impl BarqCockpitView {
         });
     }
 
+    fn initialize_forgekit(&mut self, cx: &mut Context<Self>) {
+        let Some(repo_root) = self
+            .state
+            .forge_onboarding
+            .as_ref()
+            .map(|card| card.repo_root.clone())
+            .or_else(|| self.state.repo_root.clone())
+        else {
+            return;
+        };
+
+        if let Some(card) = &mut self.state.forge_onboarding {
+            card.status_note = Some("Initializing ForgeKit and running sync...".to_string());
+            cx.notify();
+        }
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let run_onboarding = async {
+                        let client =
+                            barq_forge::ForgeClient::discover().map_err(|err| err.to_string())?;
+                        barq_forge::apply_consented_onboarding(&client, &repo_root)
+                            .await
+                            .map_err(|err| err.to_string())
+                    };
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        run_onboarding.await
+                    } else {
+                        match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(runtime) => runtime.block_on(run_onboarding),
+                            Err(error) => Err(format!("failed to build tokio runtime: {error}")),
+                        }
+                    }
+                })
+                .await;
+
+            if let Err(error) = this.update(cx, |view, cx| {
+                match result {
+                    Ok(status) => {
+                        view.state.apply_forge_onboarding(&status);
+                        if let Some(card) = &mut view.state.forge_onboarding {
+                            card.status_note =
+                                Some("ForgeKit initialized and synced (.forge/).".to_string());
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(card) = &mut view.state.forge_onboarding {
+                            card.status_note = Some(format!("ForgeKit init failed: {error}"));
+                        }
+                    }
+                }
+                cx.notify();
+            }) {
+                eprintln!("barq_ui: failed to update cockpit view after ForgeKit init: {error:#}");
+            }
+        })
+        .detach();
+    }
+
     fn mutate_worktree_and_sync(
         &mut self,
         task_id: String,
@@ -307,7 +654,7 @@ impl BarqCockpitView {
         cx: &mut Context<Self>,
     ) {
         let applied = if is_merge {
-            self.state.merge_worktree(&task_id)
+            self.state.merge_worktree_with_feedback(&task_id)
         } else {
             self.state.discard_worktree(&task_id)
         };
@@ -348,6 +695,39 @@ impl BarqCockpitView {
         }
         cx.notify();
     }
+}
+
+fn render_budget_progress_bar(label: &str, spent: f64, limit: f64) -> gpui::Div {
+    let ratio = budget_utilization_ratio(spent, limit);
+    let track_width = 180.0_f32;
+    let fill_width = (ratio as f32) * track_width;
+    let fill_color = if ratio >= 0.9 {
+        rgb(0xf85149)
+    } else if ratio >= 0.7 {
+        rgb(0xd29922)
+    } else {
+        rgb(0x2ea043)
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(format!("{label}: {:.0}%", ratio * 100.0))
+        .child(
+            div()
+                .w(px(track_width))
+                .h(px(6.0))
+                .rounded(px(3.0))
+                .bg(rgb(0x30363d))
+                .child(
+                    div()
+                        .w(px(fill_width))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(fill_color),
+                ),
+        )
 }
 
 impl Render for BarqCockpitView {
@@ -479,6 +859,23 @@ impl Render for BarqCockpitView {
                 self.state.meter.cache_hit_ratio * 100.0,
                 self.state.meter.thinking_tokens
             ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(16.0))
+                    .child(render_budget_progress_bar(
+                        "Task Budget",
+                        self.state.meter.task_spent_usd,
+                        self.state.meter.per_task_limit_usd,
+                    ))
+                    .child(render_budget_progress_bar(
+                        "Daily Budget",
+                        self.state.meter.daily_spent_usd,
+                        self.state.meter.daily_limit_usd,
+                    )),
+            )
             .child(format!("Disclosure: {}", self.state.control.ai_disclosure));
 
         if let Some(error) = &self.state.last_control_error {
@@ -515,78 +912,417 @@ impl Render for BarqCockpitView {
             );
         }
 
+        if let Some(attestation) = &self.state.mizan_attestation
+            && !attestation.is_empty()
+        {
+            let mut row = div().flex().flex_row().items_center().gap(px(8.0));
+            if let Some(receipt) = &attestation.sakk_receipt {
+                let status_label = receipt
+                    .status
+                    .as_deref()
+                    .or(match receipt.verified {
+                        Some(true) => Some("verified"),
+                        Some(false) => Some("unverified"),
+                        None => None,
+                    })
+                    .unwrap_or("recorded");
+                let hash_suffix = receipt
+                    .sha256
+                    .as_deref()
+                    .map(|hash| {
+                        let short = if hash.len() > 12 { &hash[..12] } else { hash };
+                        format!(" sha256={short}")
+                    })
+                    .unwrap_or_default();
+                row = row.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x162b1f))
+                        .text_color(rgb(0x3fb950))
+                        .child(format!(
+                            "Sakk Receipt: {} ({status_label}{hash_suffix})",
+                            receipt.receipt_id
+                        )),
+                );
+            }
+            if let Some(grade) = &attestation.isnad_grade {
+                row = row.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x1b2b3a))
+                        .text_color(rgb(0x58a6ff))
+                        .child(format!("Isnad: {grade}")),
+                );
+            }
+            root = root.child(row);
+        }
+
+        // Mizan workflow pipeline strip + Dhikr memory status badge.
+        {
+            const STAGES: [(&str, &str); 8] = [
+                ("task", "Task"),
+                ("fahm", "Fahm"),
+                ("tadbir", "Tadbir"),
+                ("izn", "Izn"),
+                ("guards", "Guards"),
+                ("sandbox", "Sandbox"),
+                ("sidq", "Sidq"),
+                ("sakk", "Sakk"),
+            ];
+            let latest_stage = self
+                .state
+                .workflow_steps
+                .last()
+                .map(|step| step.stage.to_ascii_lowercase());
+            let mut pipeline_row = div().flex().flex_wrap().items_center().gap(px(4.0));
+            for (index, (stage_key, label)) in STAGES.iter().enumerate() {
+                if index > 0 {
+                    pipeline_row = pipeline_row.child(div().text_color(rgb(0x484f58)).child("→"));
+                }
+                let observed = self
+                    .state
+                    .workflow_steps
+                    .iter()
+                    .any(|step| step.stage.eq_ignore_ascii_case(stage_key));
+                let is_active = latest_stage.as_deref() == Some(*stage_key);
+                let (bg_hex, fg_hex) = if is_active {
+                    (0xf59e0b, 0x111827)
+                } else if observed {
+                    (0x0f3d39, 0x14b8a6)
+                } else {
+                    (0x1f242c, 0x8b949e)
+                };
+                pipeline_row = pipeline_row.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(bg_hex))
+                        .text_color(rgb(fg_hex))
+                        .child(*label),
+                );
+            }
+
+            let dhikr_badge = if self.state.dhikr_memory_enabled {
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x0f3d39))
+                    .text_color(rgb(0x14b8a6))
+                    .child("Dhikr Memory: Active")
+            } else {
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x21262d))
+                    .text_color(rgb(0x8b949e))
+                    .child("Dhikr Memory: Off")
+            };
+
+            let mut workflow_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(rgb(0x1b1f27))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(pipeline_row)
+                        .child(dhikr_badge),
+                );
+
+            let recent_start = self.state.workflow_steps.len().saturating_sub(4);
+            for step in &self.state.workflow_steps[recent_start..] {
+                let detail_suffix = step
+                    .detail
+                    .as_deref()
+                    .map(|detail| format!(" — {detail}"))
+                    .unwrap_or_default();
+                workflow_box = workflow_box.child(div().text_color(rgb(0x8b949e)).child(format!(
+                    "[{}] {} ({}){}",
+                    title_case_stage(&step.stage),
+                    step.label,
+                    step.status,
+                    detail_suffix
+                )));
+            }
+
+            root = root.child(workflow_box);
+        }
+
+        if let Some(forge_card) = &self.state.forge_onboarding {
+            let version_text = forge_card.forgekit_version.as_deref().unwrap_or("2.7.0");
+            let node_text = forge_card
+                .node_version
+                .as_deref()
+                .unwrap_or("Node >=22 managed/system");
+            let doctor_text = match (forge_card.overall_ok, &forge_card.doctor_summary) {
+                (Some(true), Some(summary)) => format!("Doctor OK — {summary}"),
+                (Some(false), Some(summary)) => format!("Doctor ISSUES — {summary}"),
+                (_, Some(summary)) => summary.clone(),
+                _ => "Doctor pending".to_string(),
+            };
+            let cortex_text = if forge_card.cortex_pinned {
+                format!(
+                    "Cortex MCP: Pinned ({} tools)",
+                    forge_card.cortex_tools_count
+                )
+            } else {
+                "Cortex MCP: Registered (forge-cortex)".to_string()
+            };
+
+            let mut forge_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(rgb(0x1f242c))
+                .child(format!(
+                    "ForgeKit v{version_text} | {node_text} | {cortex_text}"
+                ))
+                .child(doctor_text);
+
+            for warning in &forge_card.shadow_warnings {
+                forge_box = forge_box.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x3a2c14))
+                        .text_color(rgb(0xd29922))
+                        .child(format!("Instruction precedence notice: {warning}")),
+                );
+            }
+
+            if let Some(note) = &forge_card.status_note {
+                forge_box = forge_box.child(div().text_color(rgb(0x8b949e)).child(note.clone()));
+            }
+
+            if let Some(catalog) = &self.state.forge_catalog {
+                forge_box = forge_box.child(div().text_color(rgb(0x14b8a6)).child(format!(
+                    "Skills: {} | Crew: {} | Guards: {} | Commands: {}",
+                    catalog.skills_count,
+                    catalog.crew_count,
+                    catalog.guards_count,
+                    catalog.commands_count
+                )));
+            }
+
+            for guard in &self.state.guard_results {
+                let (bg_hex, fg_hex) = if guard.verdict.eq_ignore_ascii_case("block") {
+                    (0x3d1c1e, 0xf85149)
+                } else if guard.verdict.eq_ignore_ascii_case("warn") {
+                    (0x3a2c14, 0xf59e0b)
+                } else {
+                    (0x0f3d39, 0x14b8a6)
+                };
+                forge_box = forge_box.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(bg_hex))
+                        .text_color(rgb(fg_hex))
+                        .child(format!(
+                            "Guard [{}] {}: {}",
+                            guard.guard, guard.verdict, guard.detail
+                        )),
+                );
+            }
+
+            if forge_card.consent_pending && !forge_card.consent_dismissed {
+                forge_box = forge_box
+                    .child(
+                        div()
+                            .text_color(rgb(0xc9d1d9))
+                            .child(format!(
+                                "No .forge/ directory detected in '{}'. Barq has NOT written any files. Initialize ForgeKit here?",
+                                forge_card.repo_root.display()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("barq-forge-init-consent")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x238636))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .child("Initialize ForgeKit")
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.initialize_forgekit(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("barq-forge-dismiss-consent")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x30363d))
+                                    .text_color(rgb(0xc9d1d9))
+                                    .cursor_pointer()
+                                    .child("Dismiss")
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.state.dismiss_forge_onboarding();
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+            }
+
+            root = root.child(forge_box);
+        } else if self.state.forge_catalog.is_some() || !self.state.guard_results.is_empty() {
+            let mut standalone = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(rgb(0x1f242c))
+                .child("ForgeKit Bundled Engine");
+            if let Some(catalog) = &self.state.forge_catalog {
+                standalone = standalone.child(div().text_color(rgb(0x14b8a6)).child(format!(
+                    "Skills: {} | Crew: {} | Guards: {} | Commands: {}",
+                    catalog.skills_count,
+                    catalog.crew_count,
+                    catalog.guards_count,
+                    catalog.commands_count
+                )));
+            }
+            for guard in &self.state.guard_results {
+                let (bg_hex, fg_hex) = if guard.verdict.eq_ignore_ascii_case("block") {
+                    (0x3d1c1e, 0xf85149)
+                } else if guard.verdict.eq_ignore_ascii_case("warn") {
+                    (0x3a2c14, 0xf59e0b)
+                } else {
+                    (0x0f3d39, 0x14b8a6)
+                };
+                standalone = standalone.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(bg_hex))
+                        .text_color(rgb(fg_hex))
+                        .child(format!(
+                            "Guard [{}] {}: {}",
+                            guard.guard, guard.verdict, guard.detail
+                        )),
+                );
+            }
+            root = root.child(standalone);
+        }
+
         for (idx, card) in self.state.worktrees.iter().enumerate() {
             let verdict = BadgeVerifyVerdict::from_str_lossy(&card.verify_verdict);
             let badge = GovernanceBadgeView::new(verdict, card.lean_warning, None);
             let task_id_for_merge = card.task_id.clone();
             let task_id_for_discard = card.task_id.clone();
 
-            root = root.child(
-                div()
+            let mut card_element = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(rgb(0x1f242c))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(format!(
+                            "Worktree {} [{}] port={} state={:?} ({} files)",
+                            card.task_id,
+                            card.branch_name,
+                            card.port,
+                            card.action_state,
+                            card.changed_files.len()
+                        ))
+                        .child(badge),
+                );
+
+            if !card.changed_files.is_empty() {
+                let mut files_list = div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(0x1f242c))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(format!(
-                                "Worktree {} [{}] port={} state={:?} ({} files)",
-                                card.task_id,
-                                card.branch_name,
-                                card.port,
-                                card.action_state,
-                                card.changed_files.len()
-                            ))
-                            .child(badge),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id(("cockpit-wt-merge", idx))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(0x2ea043))
-                                    .text_color(rgb(0xffffff))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.mutate_worktree_and_sync(
-                                            task_id_for_merge.clone(),
-                                            true,
-                                            cx,
-                                        );
-                                    }))
-                                    .child("Merge"),
-                            )
-                            .child(
-                                div()
-                                    .id(("cockpit-wt-discard", idx))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(0x30363d))
-                                    .text_color(rgb(0xe6edf3))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.mutate_worktree_and_sync(
-                                            task_id_for_discard.clone(),
-                                            false,
-                                            cx,
-                                        );
-                                    }))
-                                    .child("Discard"),
-                            ),
-                    ),
+                    .gap(px(2.0))
+                    .pl(px(8.0))
+                    .text_color(rgb(0x8b949e));
+                for file_path in card.changed_files.iter().take(5) {
+                    files_list = files_list.child(format!("• {file_path}"));
+                }
+                if card.changed_files.len() > 5 {
+                    files_list =
+                        files_list.child(format!("+{} more", card.changed_files.len() - 5));
+                }
+                card_element = card_element.child(files_list);
+            }
+
+            root = root.child(
+                card_element.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id(("cockpit-wt-merge", idx))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x2ea043))
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    this.mutate_worktree_and_sync(
+                                        task_id_for_merge.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                }))
+                                .child("Merge"),
+                        )
+                        .child(
+                            div()
+                                .id(("cockpit-wt-discard", idx))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x30363d))
+                                .text_color(rgb(0xe6edf3))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    this.mutate_worktree_and_sync(
+                                        task_id_for_discard.clone(),
+                                        false,
+                                        cx,
+                                    );
+                                }))
+                                .child("Discard"),
+                        ),
+                ),
             );
         }
 
@@ -597,102 +1333,240 @@ impl Render for BarqCockpitView {
             let primary_value = conflict.competing_values.keys().next().cloned();
             let supersede_value = conflict.competing_values.keys().next_back().cloned();
 
-            root = root.child(
+            let mut conflict_card = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(rgb(0x1f242c))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(format!(
+                            "Hikmah Conflict [{}] ({} values) -> {:?}",
+                            conflict.claim_key,
+                            conflict.competing_values.len(),
+                            conflict.resolution
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(("cockpit-conflict-approve", idx))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0x2ea043))
+                                        .text_color(rgb(0xffffff))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                                            if let Some(value) = primary_value.clone() {
+                                                this.resolve_conflict_and_sync(
+                                                    claim_key_approve.clone(),
+                                                    ConflictResolution::AcceptValue {
+                                                        value: value.clone(),
+                                                    },
+                                                    "approve",
+                                                    Some(value),
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child("Approve"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("cockpit-conflict-supersede", idx))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0x1f6feb))
+                                        .text_color(rgb(0xffffff))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                                            if let Some(value) = supersede_value.clone() {
+                                                this.resolve_conflict_and_sync(
+                                                    claim_key_supersede.clone(),
+                                                    ConflictResolution::AcceptValue {
+                                                        value: value.clone(),
+                                                    },
+                                                    "supersede",
+                                                    Some(value),
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child("Supersede"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("cockpit-conflict-purge", idx))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0xf85149))
+                                        .text_color(rgb(0xffffff))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                                            this.resolve_conflict_and_sync(
+                                                claim_key_purge.clone(),
+                                                ConflictResolution::PurgeAll,
+                                                "purge",
+                                                None,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Purge"),
+                                ),
+                        ),
+                );
+
+            if !conflict.competing_values.is_empty() {
+                let mut values_row = div().flex().flex_wrap().items_start().gap(px(8.0));
+                for (value, trace_ids) in &conflict.competing_values {
+                    let traces_label = if trace_ids.is_empty() {
+                        "none".to_string()
+                    } else {
+                        trace_ids.join(", ")
+                    };
+                    values_row = values_row.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .p(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x16181d))
+                            .child(format!("Value: {value}"))
+                            .child(
+                                div()
+                                    .text_color(rgb(0x8b949e))
+                                    .child(format!("Traces: {traces_label}")),
+                            ),
+                    );
+                }
+                conflict_card = conflict_card.child(values_row);
+            }
+
+            root = root.child(conflict_card);
+        }
+
+        let preset_steers = [
+            ("Focus scope", "Keep changes strictly within target crate"),
+            ("Run tests", "Run targeted unit tests before continuing"),
+            ("Summarize", "Pause edits and summarize current findings"),
+        ];
+        let mut preset_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (preset_index, (label, instruction)) in preset_steers.iter().enumerate() {
+            let preset_instruction = (*instruction).to_string();
+            preset_row = preset_row.child(
+                div()
+                    .id(("cockpit-steer-preset", preset_index))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x21262d))
+                    .text_color(rgb(0xe6edf3))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.state.steer_draft = preset_instruction.clone();
+                        cx.notify();
+                    }))
+                    .child(*label),
+            );
+        }
+
+        let draft_display = if self.state.steer_draft.trim().is_empty() {
+            "<no steer draft>".to_string()
+        } else {
+            self.state.steer_draft.clone()
+        };
+
+        let mut steer_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x1f242c))
+            .child("Operator Steer")
+            .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(0x1f242c))
-                    .child(format!(
-                        "Hikmah Conflict [{}] ({} values) -> {:?}",
-                        conflict.claim_key,
-                        conflict.competing_values.len(),
-                        conflict.resolution
-                    ))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id(("cockpit-conflict-approve", idx))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(0x2ea043))
-                                    .text_color(rgb(0xffffff))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        if let Some(value) = primary_value.clone() {
-                                            this.resolve_conflict_and_sync(
-                                                claim_key_approve.clone(),
-                                                ConflictResolution::AcceptValue {
-                                                    value: value.clone(),
-                                                },
-                                                "approve",
-                                                Some(value),
-                                                cx,
-                                            );
-                                        }
-                                    }))
-                                    .child("Approve"),
-                            )
-                            .child(
-                                div()
-                                    .id(("cockpit-conflict-supersede", idx))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(0x1f6feb))
-                                    .text_color(rgb(0xffffff))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        if let Some(value) = supersede_value.clone() {
-                                            this.resolve_conflict_and_sync(
-                                                claim_key_supersede.clone(),
-                                                ConflictResolution::AcceptValue {
-                                                    value: value.clone(),
-                                                },
-                                                "supersede",
-                                                Some(value),
-                                                cx,
-                                            );
-                                        }
-                                    }))
-                                    .child("Supersede"),
-                            )
-                            .child(
-                                div()
-                                    .id(("cockpit-conflict-purge", idx))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(0xf85149))
-                                    .text_color(rgb(0xffffff))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.resolve_conflict_and_sync(
-                                            claim_key_purge.clone(),
-                                            ConflictResolution::PurgeAll,
-                                            "purge",
-                                            None,
-                                            cx,
-                                        );
-                                    }))
-                                    .child("Purge"),
-                            ),
+                            .p(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x16181d))
+                            .text_color(if self.state.steer_draft.trim().is_empty() {
+                                rgb(0x8b949e)
+                            } else {
+                                rgb(0xe6edf3)
+                            })
+                            .child(format!("Draft: {draft_display}")),
+                    )
+                    .child(
+                        div()
+                            .id("cockpit-send-steer")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x1f6feb))
+                            .text_color(rgb(0xffffff))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                if let Some(instruction) = this.state.submit_steer_draft()
+                                    && let Some(repo_root) = this.state.repo_root.clone()
+                                {
+                                    let status = format!("steer sent: {instruction}");
+                                    Self::spawn_daemon_sync(cx, status, move |client| async move {
+                                        client.send_steer(&repo_root, &instruction).await
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                            .child("Send Steer"),
                     ),
-            );
-        }
+            )
+            .child(preset_row);
 
         for steer in &self.state.pending_steers {
-            root = root.child(format!("Steer queued: {steer}"));
+            steer_section = steer_section.child(format!("Steer queued: {steer}"));
         }
 
+        root = root.child(steer_section);
+
         root
+    }
+}
+
+fn title_case_stage(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "task" => "Task".to_string(),
+        "fahm" => "Fahm".to_string(),
+        "tadbir" => "Tadbir".to_string(),
+        "izn" => "Izn".to_string(),
+        "guards" => "Guards".to_string(),
+        "sandbox" => "Sandbox".to_string(),
+        "sidq" => "Sidq".to_string(),
+        "sakk" => "Sakk".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Ready".to_string(),
+            }
+        }
     }
 }
