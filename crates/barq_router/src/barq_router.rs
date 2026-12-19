@@ -17,12 +17,14 @@ pub use budget::{
 };
 pub use error::RouterError;
 pub use eval::{
-    CalibrationOutcome, CalibrationScorecard, CalibrationStatus, EvalSummary, EvalTaskRun,
-    HIKMAH_CALIBRATION_MIN_OUTCOMES, evaluate_suite, score_calibration,
+    CalibrationOutcome, CalibrationScorecard, CalibrationStatus, ChurnTelemetryReport,
+    DirectoryChurnMetrics, EvalSummary, EvalTaskRun, FileChurnSample,
+    HIKMAH_CALIBRATION_MIN_OUTCOMES, analyze_churn_telemetry, evaluate_suite, score_calibration,
 };
 pub use http_provider::{
-    AnthropicCompatHttpClient, ChatCompletionResponse, HttpLocalModelProvider,
-    InlineCompletionResponse, OpenAiCompatHttpClient, UnifiedModelRouter,
+    AnthropicCompatHttpClient, ChatCompletionResponse, HttpLocalModelProvider, HttpScheme,
+    InlineCompletionResponse, OpenAiCompatHttpClient, UnifiedModelRouter, build_tls_client_config,
+    resolve_tls_server_name,
 };
 pub use keychain::{
     AsyncOsKeychain, CredentialBackend, LocalVaultFallback, VerifiedCredentialStore,
@@ -315,5 +317,240 @@ mod tests {
         assert!(report.verification_passed);
         assert_eq!(report.egress_requests_attempted, 0);
         assert_eq!(report.prediction.model_id, "zeta-2.1-local");
+    }
+
+    #[test]
+    fn churn_telemetry_handles_empty_input_and_directory_metrics() {
+        let empty = analyze_churn_telemetry(&[], 0.30);
+        assert!(empty.directories.is_empty());
+        assert_eq!(empty.total_lines_added, 0);
+        assert_eq!(empty.overall_churn_rate, 0.0);
+        assert_eq!(empty.overall_duplication_rate, 0.0);
+        assert!(empty.high_churn_directories.is_empty());
+
+        let samples = vec![
+            FileChurnSample {
+                file_path: "src\\alpha.rs".to_string(),
+                lines_added: 100,
+                lines_deleted: 20,
+                lines_moved: 50,
+                duplicated_lines: 15,
+                lines_churned_within_14d: 40,
+            },
+            FileChurnSample {
+                file_path: "src/beta.rs".to_string(),
+                lines_added: 100,
+                lines_deleted: 10,
+                lines_moved: 50,
+                duplicated_lines: 5,
+                lines_churned_within_14d: 20,
+            },
+            FileChurnSample {
+                file_path: "Cargo.toml".to_string(),
+                lines_added: 20,
+                lines_deleted: 5,
+                lines_moved: 0,
+                duplicated_lines: 4,
+                lines_churned_within_14d: 1,
+            },
+            FileChurnSample {
+                file_path: "crates/zero/empty.rs".to_string(),
+                lines_added: 0,
+                lines_deleted: 12,
+                lines_moved: 0,
+                duplicated_lines: 0,
+                lines_churned_within_14d: 0,
+            },
+        ];
+
+        let report = analyze_churn_telemetry(&samples, 0.30);
+        assert_eq!(report.total_lines_added, 220);
+        assert!((report.overall_churn_rate - (61.0 / 220.0)).abs() < 1e-9);
+        assert!((report.overall_duplication_rate - (24.0 / 220.0)).abs() < 1e-9);
+        assert_eq!(report.high_churn_directories, vec!["src".to_string()]);
+
+        let directory_names: Vec<&str> = report
+            .directories
+            .iter()
+            .map(|metrics| metrics.directory.as_str())
+            .collect();
+        assert_eq!(directory_names, vec![".", "crates/zero", "src"]);
+
+        let root_metrics = &report.directories[0];
+        assert_eq!(root_metrics.file_count, 1);
+        assert!((root_metrics.churn_rate - 0.05).abs() < 1e-9);
+        assert!((root_metrics.duplication_rate - 0.20).abs() < 1e-9);
+        assert_eq!(root_metrics.move_refactor_ratio, 0.0);
+
+        let zero_metrics = &report.directories[1];
+        assert_eq!(zero_metrics.file_count, 1);
+        assert_eq!(zero_metrics.lines_deleted, 12);
+        assert_eq!(zero_metrics.churn_rate, 0.0);
+        assert_eq!(zero_metrics.duplication_rate, 0.0);
+        assert_eq!(zero_metrics.move_refactor_ratio, 0.0);
+
+        let src_metrics = &report.directories[2];
+        assert_eq!(src_metrics.file_count, 2);
+        assert_eq!(src_metrics.lines_added, 200);
+        assert_eq!(src_metrics.lines_deleted, 30);
+        assert_eq!(src_metrics.lines_moved, 100);
+        assert_eq!(src_metrics.duplicated_lines, 20);
+        assert_eq!(src_metrics.lines_churned_within_14d, 60);
+        assert!((src_metrics.churn_rate - 0.30).abs() < 1e-9);
+        assert!((src_metrics.duplication_rate - 0.10).abs() < 1e-9);
+        assert!((src_metrics.move_refactor_ratio - (100.0 / 300.0)).abs() < 1e-9);
+
+        // Zero-added directories must not trigger alerts even when threshold is 0.0.
+        let zero_threshold_report = analyze_churn_telemetry(&samples, 0.0);
+        assert_eq!(
+            zero_threshold_report.high_churn_directories,
+            vec![".".to_string(), "src".to_string()]
+        );
+
+        let move_only = analyze_churn_telemetry(
+            &[FileChurnSample {
+                file_path: "./refactor/moved.rs".to_string(),
+                lines_added: 0,
+                lines_deleted: 10,
+                lines_moved: 25,
+                duplicated_lines: 0,
+                lines_churned_within_14d: 0,
+            }],
+            0.25,
+        );
+        assert_eq!(move_only.directories.len(), 1);
+        assert_eq!(move_only.directories[0].directory, "refactor");
+        assert_eq!(move_only.directories[0].churn_rate, 0.0);
+        assert_eq!(move_only.directories[0].duplication_rate, 0.0);
+        assert!((move_only.directories[0].move_refactor_ratio - 1.0).abs() < 1e-9);
+        assert!(move_only.high_churn_directories.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn air_gapped_local_http_end_to_end_verification() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(matches!(
+            AirGappedSession::<HttpLocalModelProvider>::assert_local_provider(
+                ProviderKind::Anthropic
+            ),
+            Err(RouterError::AirGappedEgressDenied { .. })
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback openai listener");
+        let address = listener.local_addr().expect("listener local address");
+        let endpoint = format!("http://{address}");
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept local http request");
+                let mut buffer = Vec::new();
+                let mut scratch = [0u8; 2048];
+                let header_end = loop {
+                    if let Some(position) =
+                        buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position;
+                    }
+                    let bytes_read = socket.read(&mut scratch).await.expect("read http headers");
+                    assert!(bytes_read > 0, "unexpected EOF reading request headers");
+                    buffer.extend_from_slice(&scratch[..bytes_read]);
+                };
+
+                let header_text = String::from_utf8_lossy(&buffer[..header_end]);
+                let request_line = header_text.lines().next().unwrap_or_default().to_string();
+                let content_length = header_text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+
+                while buffer.len() < header_end + 4 + content_length {
+                    let bytes_read = socket.read(&mut scratch).await.expect("read http body");
+                    assert!(bytes_read > 0, "unexpected EOF reading request body");
+                    buffer.extend_from_slice(&scratch[..bytes_read]);
+                }
+
+                let request_json: serde_json::Value = serde_json::from_slice(
+                    &buffer[header_end + 4..header_end + 4 + content_length],
+                )
+                .expect("valid json request payload");
+
+                let response_json = if request_line.starts_with("POST /v1/completions ") {
+                    let model = request_json["model"].as_str().unwrap_or("zeta-2.1-local");
+                    serde_json::json!({
+                        "model": model,
+                        "choices": [{ "text": " -> bool { true }" }],
+                        "usage": {
+                            "prompt_tokens": 90,
+                            "completion_tokens": 12
+                        }
+                    })
+                } else if request_line.starts_with("POST /v1/chat/completions ") {
+                    let model = request_json["model"].as_str().unwrap_or("qwen3-32b-local");
+                    serde_json::json!({
+                        "model": model,
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "pub fn ok() -> bool { true }\n"
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 240,
+                            "completion_tokens": 24
+                        }
+                    })
+                } else {
+                    panic!("unexpected request line: {request_line}");
+                };
+
+                let body = serde_json::to_vec(&response_json).expect("serialize json response");
+                let response_headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket
+                    .write_all(response_headers.as_bytes())
+                    .await
+                    .expect("write response headers");
+                socket.write_all(&body).await.expect("write response body");
+                socket.shutdown().await.expect("shutdown socket");
+            }
+        });
+
+        let provider =
+            HttpLocalModelProvider::from_endpoint(&endpoint).expect("valid loopback endpoint");
+        let scheduler = LocalInferenceScheduler::new(
+            LocalBackend::AppleMlx {
+                endpoint: endpoint.clone(),
+            },
+            1,
+        );
+        let mut session = AirGappedSession::new(scheduler, provider);
+        let report = session
+            .run_coding_and_verify_cycle(
+                "src/lib.rs",
+                "pub fn ok()",
+                "Implement ok() returning true",
+                |patch| patch.updated_content.contains("pub fn ok() -> bool"),
+            )
+            .expect("air-gapped http coding and verify cycle succeeds");
+
+        assert!(report.verification_passed);
+        assert_eq!(report.egress_requests_attempted, 0);
+        assert_eq!(report.prediction.model_id, "zeta-2.1-local");
+        assert_eq!(report.patch.model_id, "qwen3-32b-local");
+
+        server_task.await.expect("loopback server completes");
     }
 }

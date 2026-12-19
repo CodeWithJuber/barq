@@ -4,11 +4,17 @@ use crate::budget::{
 };
 use crate::error::RouterError;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::future::Future;
-use std::sync::Mutex;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::ClientConfig;
+use tokio_rustls::rustls::RootCertStore;
+use tokio_rustls::rustls::pki_types::ServerName;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -29,10 +35,39 @@ pub struct InlineCompletionResponse {
     pub usage: TurnUsage,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpScheme {
+    Http,
+    Https,
+}
+
+impl HttpScheme {
+    fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct OpenAiCompatHttpClient {
     parsed: ParsedHttpEndpoint,
+    api_key: Option<String>,
     timeout: Duration,
+}
+
+impl fmt::Debug for OpenAiCompatHttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiCompatHttpClient")
+            .field("endpoint", &self.parsed.endpoint)
+            .field("scheme", &self.parsed.scheme)
+            .field("connect_addr", &self.parsed.connect_addr)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl OpenAiCompatHttpClient {
@@ -46,11 +81,41 @@ impl OpenAiCompatHttpClient {
     ) -> Result<Self, RouterError> {
         let raw = endpoint.into();
         let parsed = parse_http_endpoint(&raw)?;
-        Ok(Self { parsed, timeout })
+        Ok(Self {
+            parsed,
+            api_key: None,
+            timeout,
+        })
+    }
+
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        let key = api_key.into();
+        if key.trim().is_empty() {
+            self.api_key = None;
+        } else {
+            self.api_key = Some(key);
+        }
+        self
     }
 
     pub fn endpoint(&self) -> &str {
         &self.parsed.endpoint
+    }
+
+    pub fn scheme(&self) -> HttpScheme {
+        self.parsed.scheme
+    }
+
+    pub fn uses_tls(&self) -> bool {
+        self.parsed.scheme == HttpScheme::Https
+    }
+
+    pub fn host(&self) -> &str {
+        &self.parsed.host
+    }
+
+    pub fn connect_addr(&self) -> &str {
+        &self.parsed.connect_addr
     }
 
     pub fn timeout(&self) -> Duration {
@@ -121,16 +186,40 @@ impl OpenAiCompatHttpClient {
         path: &str,
         payload: &serde_json::Value,
     ) -> Result<Vec<u8>, RouterError> {
-        post_json_with_headers(&self.parsed, path, &[], payload, self.timeout).await
+        if let Some(api_key) = self.api_key.as_deref() {
+            let auth_header = format!("Bearer {api_key}");
+            let headers = [("Authorization", auth_header.as_str())];
+            post_json_with_headers(&self.parsed, path, &headers, payload, self.timeout).await
+        } else {
+            post_json_with_headers(&self.parsed, path, &[], payload, self.timeout).await
+        }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AnthropicCompatHttpClient {
     pub endpoint: String,
     pub api_key: String,
     pub timeout_ms: u64,
     pub anthropic_version: String,
+}
+
+impl fmt::Debug for AnthropicCompatHttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnthropicCompatHttpClient")
+            .field("endpoint", &self.endpoint)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    "[EMPTY]"
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("timeout_ms", &self.timeout_ms)
+            .field("anthropic_version", &self.anthropic_version)
+            .finish()
+    }
 }
 
 impl AnthropicCompatHttpClient {
@@ -146,6 +235,11 @@ impl AnthropicCompatHttpClient {
     pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = timeout_ms;
         self
+    }
+
+    pub fn parsed_endpoint_info(&self) -> Result<(HttpScheme, String, String), RouterError> {
+        let parsed = parse_http_endpoint(&self.endpoint)?;
+        Ok((parsed.scheme, parsed.host, parsed.connect_addr))
     }
 
     pub async fn messages(
@@ -203,10 +297,11 @@ impl AnthropicCompatHttpClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UnifiedModelRouter {
     pub air_gapped: bool,
     pub local_client: Option<OpenAiCompatHttpClient>,
+    pub openai_client: Option<OpenAiCompatHttpClient>,
     pub anthropic_client: Option<AnthropicCompatHttpClient>,
 }
 
@@ -272,6 +367,24 @@ impl UnifiedModelRouter {
                 budget.record_usage(ProviderKind::Anthropic, &response.usage);
                 Ok(response)
             }
+            ProviderKind::OpenAi => {
+                if self.air_gapped {
+                    return Err(RouterError::AirGappedEgressDenied {
+                        provider: "OpenAi".to_string(),
+                    });
+                }
+                let client = self.openai_client.as_ref().ok_or_else(|| {
+                    RouterError::LocalInferenceFailed(
+                        "openai_client (OpenAi) is not configured for OpenAi route".to_string(),
+                    )
+                })?;
+                let mut response = client
+                    .chat_completion(&route.model_id, system_prefix, user_prompt)
+                    .await?;
+                response.usage.stage = stage.to_string();
+                budget.record_usage(ProviderKind::OpenAi, &response.usage);
+                Ok(response)
+            }
             other => {
                 if self.air_gapped {
                     return Err(RouterError::AirGappedEgressDenied {
@@ -289,7 +402,9 @@ impl UnifiedModelRouter {
 
 #[derive(Debug, Clone)]
 struct ParsedHttpEndpoint {
+    scheme: HttpScheme,
     endpoint: String,
+    host: String,
     connect_addr: String,
     host_header: String,
     base_path: String,
@@ -307,11 +422,24 @@ impl ParsedHttpEndpoint {
     }
 }
 
+fn is_localhost_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .map(|addr| addr.is_loopback())
+        .unwrap_or(false)
+}
+
 fn parse_http_endpoint(endpoint: &str) -> Result<ParsedHttpEndpoint, RouterError> {
     let trimmed = endpoint.trim().trim_end_matches('/').to_string();
-    let Some(without_scheme) = trimmed.strip_prefix("http://") else {
+    let (scheme, without_scheme) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (HttpScheme::Https, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (HttpScheme::Http, rest)
+    } else {
         return Err(RouterError::LocalInferenceFailed(format!(
-            "unsupported endpoint scheme in '{trimmed}' (expected http://host:port)"
+            "unsupported endpoint scheme in '{trimmed}' (expected https:// or http://localhost)"
         )));
     };
     if without_scheme.is_empty() {
@@ -330,16 +458,58 @@ fn parse_http_endpoint(endpoint: &str) -> Result<ParsedHttpEndpoint, RouterError
         )));
     }
 
-    let connect_addr = parse_connect_addr(authority)?;
+    let (host, connect_addr) = parse_host_and_connect_addr(authority, scheme.default_port())?;
+    if scheme == HttpScheme::Http && !is_localhost_host(&host) {
+        return Err(RouterError::InsecureRemoteEndpoint { endpoint: trimmed });
+    }
     let host_header = authority.to_string();
     let base_path = raw_path.trim_end_matches('/').to_string();
 
     Ok(ParsedHttpEndpoint {
+        scheme,
         endpoint: trimmed,
+        host,
         connect_addr,
         host_header,
         base_path,
     })
+}
+
+pub fn build_tls_client_config() -> Result<Arc<ClientConfig>, RouterError> {
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| RouterError::TlsError {
+            endpoint: "tls_config".to_string(),
+            detail: err.to_string(),
+        })?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+pub fn resolve_tls_server_name(host: &str) -> Result<ServerName<'static>, RouterError> {
+    ServerName::try_from(host.to_string()).map_err(|err| RouterError::TlsError {
+        endpoint: host.to_string(),
+        detail: format!("invalid TLS server name '{host}': {err}"),
+    })
+}
+
+async fn write_and_read_http<S>(
+    stream: &mut S,
+    request_head: &[u8],
+    body: &[u8],
+) -> Result<HttpRawResponse, RouterError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream.write_all(request_head).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+    read_http_response(stream).await
 }
 
 async fn post_json_with_headers(
@@ -360,13 +530,31 @@ async fn post_json_with_headers(
     }
     request.push_str("\r\n");
 
+    let scheme = endpoint.scheme;
+    let endpoint_label = endpoint.endpoint.clone();
+    let host = endpoint.host.clone();
     let connect_addr = endpoint.connect_addr.clone();
     let future = async move {
-        let mut stream = TcpStream::connect(&connect_addr).await?;
-        stream.write_all(request.as_bytes()).await?;
-        stream.write_all(&json_bytes).await?;
-        stream.flush().await?;
-        read_http_response(&mut stream).await
+        let mut tcp_stream = TcpStream::connect(&connect_addr).await?;
+        match scheme {
+            HttpScheme::Http => {
+                write_and_read_http(&mut tcp_stream, request.as_bytes(), &json_bytes).await
+            }
+            HttpScheme::Https => {
+                let tls_config = build_tls_client_config()?;
+                let server_name = resolve_tls_server_name(&host)?;
+                let connector = TlsConnector::from(tls_config);
+                let mut tls_stream =
+                    connector
+                        .connect(server_name, tcp_stream)
+                        .await
+                        .map_err(|err| RouterError::TlsError {
+                            endpoint: endpoint_label,
+                            detail: err.to_string(),
+                        })?;
+                write_and_read_http(&mut tls_stream, request.as_bytes(), &json_bytes).await
+            }
+        }
     };
 
     let response = tokio::time::timeout(timeout_duration, future)
@@ -534,16 +722,25 @@ where
     }
 }
 
-fn parse_connect_addr(authority: &str) -> Result<String, RouterError> {
+fn parse_host_and_connect_addr(
+    authority: &str,
+    default_port: u16,
+) -> Result<(String, String), RouterError> {
     if authority.starts_with('[') {
         let Some(end_bracket) = authority.find(']') else {
             return Err(RouterError::LocalInferenceFailed(format!(
                 "malformed IPv6 host in '{authority}'"
             )));
         };
+        let host = &authority[1..end_bracket];
+        if host.is_empty() {
+            return Err(RouterError::LocalInferenceFailed(format!(
+                "missing IPv6 host in '{authority}'"
+            )));
+        }
         let rest = &authority[end_bracket + 1..];
         if rest.is_empty() {
-            return Ok(format!("{authority}:80"));
+            return Ok((host.to_string(), format!("{authority}:{default_port}")));
         }
         let Some(port_str) = rest.strip_prefix(':') else {
             return Err(RouterError::LocalInferenceFailed(format!(
@@ -553,7 +750,7 @@ fn parse_connect_addr(authority: &str) -> Result<String, RouterError> {
         port_str.parse::<u16>().map_err(|_| {
             RouterError::LocalInferenceFailed(format!("invalid port '{port_str}' in '{authority}'"))
         })?;
-        return Ok(authority.to_string());
+        return Ok((host.to_string(), authority.to_string()));
     }
 
     if let Some((host, port_str)) = authority.rsplit_once(':') {
@@ -565,9 +762,9 @@ fn parse_connect_addr(authority: &str) -> Result<String, RouterError> {
         port_str.parse::<u16>().map_err(|_| {
             RouterError::LocalInferenceFailed(format!("invalid port '{port_str}' in '{authority}'"))
         })?;
-        Ok(authority.to_string())
+        Ok((host.to_string(), authority.to_string()))
     } else {
-        Ok(format!("{authority}:80"))
+        Ok((authority.to_string(), format!("{authority}:{default_port}")))
     }
 }
 
@@ -576,7 +773,9 @@ struct HttpRawResponse {
     body: Vec<u8>,
 }
 
-async fn read_http_response(stream: &mut TcpStream) -> Result<HttpRawResponse, RouterError> {
+async fn read_http_response<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<HttpRawResponse, RouterError> {
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
 
@@ -660,8 +859,8 @@ fn parse_status_code(status_line: &str) -> Result<u16, RouterError> {
         .map_err(|_| RouterError::LocalInferenceFailed(format!("invalid status code '{code_str}'")))
 }
 
-async fn read_fixed_body(
-    stream: &mut TcpStream,
+async fn read_fixed_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
     mut buf: Vec<u8>,
     expected_len: usize,
 ) -> Result<Vec<u8>, RouterError> {
@@ -680,7 +879,10 @@ async fn read_fixed_body(
     Ok(buf)
 }
 
-async fn read_until_eof(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>, RouterError> {
+async fn read_until_eof<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    mut buf: Vec<u8>,
+) -> Result<Vec<u8>, RouterError> {
     let mut chunk = [0u8; 4096];
     loop {
         let read = stream.read(&mut chunk).await?;
@@ -692,8 +894,8 @@ async fn read_until_eof(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<
     Ok(buf)
 }
 
-async fn read_chunked_body(
-    stream: &mut TcpStream,
+async fn read_chunked_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
     mut buf: Vec<u8>,
 ) -> Result<Vec<u8>, RouterError> {
     let mut out = Vec::new();
@@ -1145,6 +1347,7 @@ mod tests {
         let router = UnifiedModelRouter {
             air_gapped: false,
             local_client: None,
+            openai_client: None,
             anthropic_client: Some(anthropic_client.clone()),
         };
 
@@ -1172,6 +1375,7 @@ mod tests {
         let airgapped_router = UnifiedModelRouter {
             air_gapped: true,
             local_client: None,
+            openai_client: None,
             anthropic_client: Some(anthropic_client),
         };
         let cloud_route = route_for_role(WorkloadRole::DeepPlanning, false);
@@ -1203,6 +1407,145 @@ mod tests {
             unsupported,
             Err(RouterError::LocalInferenceFailed(ref msg)) if msg.contains("OpenAi")
         ));
+
+        server_handle.await.expect("server completes");
+    }
+
+    #[test]
+    fn https_endpoints_configure_tls_and_remote_plain_http_is_rejected() {
+        let openai_cloud = OpenAiCompatHttpClient::new("https://api.openai.com/v1")
+            .expect("https openai endpoint parses");
+        assert!(openai_cloud.uses_tls());
+        assert_eq!(openai_cloud.host(), "api.openai.com");
+        assert_eq!(openai_cloud.connect_addr(), "api.openai.com:443");
+        assert_eq!(
+            openai_cloud.resolve_api_path("/chat/completions"),
+            "/v1/chat/completions"
+        );
+
+        let custom_port = OpenAiCompatHttpClient::new("https://proxy.example.com:8443/custom")
+            .expect("custom https port parses");
+        assert!(custom_port.uses_tls());
+        assert_eq!(custom_port.connect_addr(), "proxy.example.com:8443");
+        assert_eq!(
+            custom_port.resolve_api_path("/chat/completions"),
+            "/custom/v1/chat/completions"
+        );
+
+        let anthropic = AnthropicCompatHttpClient::new("https://api.anthropic.com", "sk-secret");
+        let (scheme, host, connect_addr) = anthropic
+            .parsed_endpoint_info()
+            .expect("anthropic https endpoint parses");
+        assert_eq!(scheme, HttpScheme::Https);
+        assert_eq!(host, "api.anthropic.com");
+        assert_eq!(connect_addr, "api.anthropic.com:443");
+
+        let tls_config = build_tls_client_config().expect("tls config builds");
+        assert_eq!(tls_config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert!(resolve_tls_server_name("api.anthropic.com").is_ok());
+        assert!(resolve_tls_server_name("127.0.0.1").is_ok());
+
+        for local_url in [
+            "http://127.0.0.1:8080",
+            "http://localhost:11434/v1",
+            "http://[::1]:8080",
+        ] {
+            let local_client =
+                OpenAiCompatHttpClient::new(local_url).expect("localhost plain http allowed");
+            assert!(!local_client.uses_tls());
+        }
+
+        for remote_http in ["http://api.openai.com/v1", "http://api.anthropic.com"] {
+            let err = OpenAiCompatHttpClient::new(remote_http)
+                .expect_err("non-localhost plain http must fail closed");
+            assert!(
+                matches!(err, RouterError::InsecureRemoteEndpoint { .. }),
+                "expected InsecureRemoteEndpoint, got {err:?}"
+            );
+        }
+
+        let redacted_openai = format!("{:?}", openai_cloud.with_api_key("sk-live-secret-999"));
+        assert!(!redacted_openai.contains("sk-live-secret-999"));
+        assert!(redacted_openai.contains("[REDACTED]"));
+
+        let redacted_anthropic = format!("{anthropic:?}");
+        assert!(!redacted_anthropic.contains("sk-secret"));
+        assert!(redacted_anthropic.contains("[REDACTED]"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn openai_router_sends_bearer_token_and_records_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock openai auth listener");
+        let addr = listener.local_addr().expect("local addr");
+        let endpoint = format!("http://{addr}");
+
+        let server_handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            let header_end = loop {
+                if let Some(pos) = find_header_end(&buf) {
+                    break pos;
+                }
+                let n = socket.read(&mut tmp).await.expect("read req");
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            let header_str = String::from_utf8_lossy(&buf[..header_end]);
+            let mut seen_auth = None;
+            let mut content_length = 0usize;
+            for line in header_str.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let lower = k.trim().to_ascii_lowercase();
+                    let val = v.trim().to_string();
+                    if lower == "authorization" {
+                        seen_auth = Some(val);
+                    } else if lower == "content-length" {
+                        content_length = val.parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            assert_eq!(seen_auth.as_deref(), Some("Bearer sk-openai-test-42"));
+            while buf.len() < header_end + 4 + content_length {
+                let n = socket.read(&mut tmp).await.expect("read body");
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let resp_json = serde_json::json!({
+                "model": "gpt-4.1-mini",
+                "choices": [{ "message": { "role": "assistant", "content": "OpenAI reply ok" } }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+            });
+            let body = serde_json::to_vec(&resp_json).expect("serialize");
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(headers.as_bytes()).await.expect("write");
+            socket.write_all(&body).await.expect("write");
+            socket.shutdown().await.expect("shutdown");
+        });
+
+        let openai_client = OpenAiCompatHttpClient::new(&endpoint)
+            .expect("valid endpoint")
+            .with_api_key("sk-openai-test-42");
+        let router = UnifiedModelRouter {
+            air_gapped: false,
+            local_client: None,
+            openai_client: Some(openai_client),
+            anthropic_client: None,
+        };
+        let mut budget = HardBudgetBreaker::new(2.00, 10.00).expect("budget");
+        let route = route_for_role(WorkloadRole::FastApply, false);
+        let response = router
+            .dispatch_route(&route, "mutate", "sys", "apply edit", &mut budget)
+            .await
+            .expect("openai route dispatch");
+        assert_eq!(response.content, "OpenAI reply ok");
+        assert_eq!(budget.turns_recorded, 1);
+        assert!(budget.task_spent_usd > 0.0);
 
         server_handle.await.expect("server completes");
     }

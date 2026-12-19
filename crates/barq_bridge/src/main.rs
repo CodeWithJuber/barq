@@ -1,5 +1,7 @@
 use anyhow::Result;
-use barq_bridge::acp::{build_cockpit_snapshot, evaluate_scorecard_json, list_repo_worktrees};
+use barq_bridge::acp::{
+    append_repo_steer, build_cockpit_snapshot, evaluate_scorecard_json, list_repo_worktrees,
+};
 use barq_bridge::{
     AcpServer, BridgeConfig, DigestPinStore, SubprocessSupervisor, run_forge_verify,
     run_verify_ledger,
@@ -168,17 +170,68 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Query types/classes implementing a trait or base class in CodeGraph.
+    Implementations {
+        symbol: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record runtime test coverage for a symbol inside CodeGraph.
+    RecordCoverage {
+        symbol: String,
+        test_file: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Queue an operator steer instruction persisted under .barq/steers.jsonl.
+    Steer {
+        instruction: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn apply_mizan_env_overrides(
+    config: &mut BridgeConfig,
+    enabled_raw: Option<&str>,
+    server_url_raw: Option<&str>,
+    default_mode_raw: Option<&str>,
+) {
+    if let Some(raw) = enabled_raw {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => config.mizan.enabled = true,
+            "false" | "0" | "no" => config.mizan.enabled = false,
+            _ => {}
+        }
+    }
+    if let Some(raw) = server_url_raw {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            config.mizan.server_url = Some(trimmed.to_string());
+        }
+    }
+    if let Some(raw) = default_mode_raw
+        && let Some(mode) = barq_bridge::MizanMode::parse_mode_id(raw)
+    {
+        config.mizan.default_mode = mode;
+    }
 }
 
 fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
     let config_path = repo_root.join(".barq").join("bridge.json");
-    if config_path.is_file() {
+    let mut config = if config_path.is_file() {
         let raw = std::fs::read_to_string(&config_path)?;
-        let config: BridgeConfig = serde_json::from_str(&raw)?;
-        Ok(config)
+        serde_json::from_str::<BridgeConfig>(&raw)?
     } else {
-        Ok(BridgeConfig::default_for_repo(repo_root))
-    }
+        BridgeConfig::default_for_repo(repo_root)
+    };
+    apply_mizan_env_overrides(
+        &mut config,
+        std::env::var("BARQ_MIZAN_ENABLED").ok().as_deref(),
+        std::env::var("BARQ_MIZAN_SERVER_URL").ok().as_deref(),
+        std::env::var("BARQ_MIZAN_DEFAULT_MODE").ok().as_deref(),
+    );
+    Ok(config)
 }
 
 #[tokio::main]
@@ -608,6 +661,50 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Command::Implementations { symbol, json } => {
+            let db_path = repo_root.join(".barq").join("codegraph.sqlite");
+            let graph = CodeGraph::open_file(&db_path)?;
+            let implementations = graph.go_to_implementation(&symbol)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&implementations)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&implementations)?);
+            }
+        }
+        Command::RecordCoverage {
+            symbol,
+            test_file,
+            json,
+        } => {
+            let db_path = repo_root.join(".barq").join("codegraph.sqlite");
+            let graph = CodeGraph::open_file(&db_path)?;
+            graph.record_test_coverage(&symbol, &test_file)?;
+            let payload = serde_json::json!({
+                "recorded": true,
+                "symbol": symbol,
+                "test_file": test_file,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("recorded coverage: {symbol} -> {test_file}");
+            }
+        }
+        Command::Steer { instruction, json } => {
+            let trimmed = instruction.trim();
+            let queued = !trimmed.is_empty();
+            let queue_len = append_repo_steer(&repo_root, trimmed)?;
+            let payload = serde_json::json!({
+                "queued": queued,
+                "instruction": trimmed,
+                "queue_len": queue_len,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("steer queued={queued} queue_len={queue_len}");
+            }
+        }
     }
 
     Ok(())
@@ -623,4 +720,34 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mizan_env_overrides_apply_non_secret_settings_and_ignore_invalid_mode() {
+        let mut cfg = BridgeConfig::default_for_repo("/tmp/barq-env-test");
+        apply_mizan_env_overrides(
+            &mut cfg,
+            Some("false"),
+            Some("https://mizan.example.org"),
+            Some("plan"),
+        );
+        assert!(!cfg.mizan.enabled);
+        assert_eq!(
+            cfg.mizan.server_url.as_deref(),
+            Some("https://mizan.example.org")
+        );
+        assert_eq!(cfg.mizan.default_mode, barq_bridge::MizanMode::Plan);
+
+        apply_mizan_env_overrides(&mut cfg, Some("1"), Some("  "), Some("invalid_mode"));
+        assert!(cfg.mizan.enabled);
+        assert_eq!(
+            cfg.mizan.server_url.as_deref(),
+            Some("https://mizan.example.org")
+        );
+        assert_eq!(cfg.mizan.default_mode, barq_bridge::MizanMode::Plan);
+    }
 }

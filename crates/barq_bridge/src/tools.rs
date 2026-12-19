@@ -95,4 +95,3 @@ fn parse_forge_verdict(stdout: &str, stderr: &str, success: bool) -> ForgeVerify
         ForgeVerifyVerdict::Fail
     }
 }
-

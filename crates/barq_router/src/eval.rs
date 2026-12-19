@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EvalTaskRun {
@@ -176,5 +177,138 @@ pub fn score_calibration(outcomes: &[CalibrationOutcome]) -> CalibrationScorecar
         ece,
         spiegelhalter_z,
         status,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileChurnSample {
+    pub file_path: String,
+    pub lines_added: u64,
+    pub lines_deleted: u64,
+    pub lines_moved: u64,
+    pub duplicated_lines: u64,
+    pub lines_churned_within_14d: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DirectoryChurnMetrics {
+    pub directory: String,
+    pub file_count: usize,
+    pub lines_added: u64,
+    pub lines_deleted: u64,
+    pub lines_moved: u64,
+    pub duplicated_lines: u64,
+    pub lines_churned_within_14d: u64,
+    pub churn_rate: f64,
+    pub duplication_rate: f64,
+    pub move_refactor_ratio: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChurnTelemetryReport {
+    pub directories: Vec<DirectoryChurnMetrics>,
+    pub total_lines_added: u64,
+    pub overall_churn_rate: f64,
+    pub overall_duplication_rate: f64,
+    pub high_churn_directories: Vec<String>,
+}
+
+#[derive(Default)]
+struct DirectoryChurnAccumulator {
+    file_count: usize,
+    lines_added: u64,
+    lines_deleted: u64,
+    lines_moved: u64,
+    duplicated_lines: u64,
+    lines_churned_within_14d: u64,
+}
+
+fn normalize_parent_directory(file_path: &str) -> String {
+    let normalized = file_path.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./").trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((parent, _)) => {
+            let cleaned_parent = parent.trim_end_matches('/');
+            if cleaned_parent.is_empty() {
+                ".".to_string()
+            } else {
+                cleaned_parent.to_string()
+            }
+        }
+        None => ".".to_string(),
+    }
+}
+
+fn safe_rate(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
+    }
+}
+
+/// Computes GitClear-style per-directory churn, duplication, and move-refactor telemetry.
+pub fn analyze_churn_telemetry(
+    samples: &[FileChurnSample],
+    churn_alert_threshold: f64,
+) -> ChurnTelemetryReport {
+    let mut grouped: BTreeMap<String, DirectoryChurnAccumulator> = BTreeMap::new();
+    let mut total_lines_added = 0u64;
+    let mut total_duplicated_lines = 0u64;
+    let mut total_lines_churned_within_14d = 0u64;
+
+    for sample in samples {
+        let directory = normalize_parent_directory(&sample.file_path);
+        let entry = grouped.entry(directory).or_default();
+        entry.file_count = entry.file_count.saturating_add(1);
+        entry.lines_added = entry.lines_added.saturating_add(sample.lines_added);
+        entry.lines_deleted = entry.lines_deleted.saturating_add(sample.lines_deleted);
+        entry.lines_moved = entry.lines_moved.saturating_add(sample.lines_moved);
+        entry.duplicated_lines = entry
+            .duplicated_lines
+            .saturating_add(sample.duplicated_lines);
+        entry.lines_churned_within_14d = entry
+            .lines_churned_within_14d
+            .saturating_add(sample.lines_churned_within_14d);
+
+        total_lines_added = total_lines_added.saturating_add(sample.lines_added);
+        total_duplicated_lines = total_duplicated_lines.saturating_add(sample.duplicated_lines);
+        total_lines_churned_within_14d =
+            total_lines_churned_within_14d.saturating_add(sample.lines_churned_within_14d);
+    }
+
+    let mut directories = Vec::with_capacity(grouped.len());
+    let mut high_churn_directories = Vec::new();
+
+    for (directory, totals) in grouped {
+        let churn_rate = safe_rate(totals.lines_churned_within_14d, totals.lines_added);
+        let duplication_rate = safe_rate(totals.duplicated_lines, totals.lines_added);
+        let move_denominator = totals.lines_moved.saturating_add(totals.lines_added);
+        let move_refactor_ratio = safe_rate(totals.lines_moved, move_denominator);
+
+        if totals.lines_added > 0 && churn_rate >= churn_alert_threshold {
+            high_churn_directories.push(directory.clone());
+        }
+
+        directories.push(DirectoryChurnMetrics {
+            directory,
+            file_count: totals.file_count,
+            lines_added: totals.lines_added,
+            lines_deleted: totals.lines_deleted,
+            lines_moved: totals.lines_moved,
+            duplicated_lines: totals.duplicated_lines,
+            lines_churned_within_14d: totals.lines_churned_within_14d,
+            churn_rate,
+            duplication_rate,
+            move_refactor_ratio,
+        });
+    }
+
+    ChurnTelemetryReport {
+        directories,
+        total_lines_added,
+        overall_churn_rate: safe_rate(total_lines_churned_within_14d, total_lines_added),
+        overall_duplication_rate: safe_rate(total_duplicated_lines, total_lines_added),
+        high_churn_directories,
     }
 }

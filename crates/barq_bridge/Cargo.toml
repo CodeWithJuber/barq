@@ -26,7 +26,9 @@ barq_sandbox.workspace = true
 barq_worktree.workspace = true
 chrono.workspace = true
 clap.workspace = true
+futures.workspace = true
 hex.workspace = true
+reqwest.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true

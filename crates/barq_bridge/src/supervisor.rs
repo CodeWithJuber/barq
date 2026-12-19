@@ -1,7 +1,8 @@
-use crate::config::{BridgeConfig, SubprocessKind, SubprocessSpec};
+use crate::config::{BridgeConfig, MizanConfig, SubprocessKind, SubprocessSpec};
 use crate::digest::{DigestPinStore, McpToolDescriptor, PinVerdict};
 use crate::error::BridgeError;
 use crate::mcp::McpStdioClient;
+use crate::mizan::{MizanClient, MizanError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -28,6 +29,7 @@ pub struct SubprocessSupervisor {
     specs: BTreeMap<String, SubprocessSpec>,
     clients: BTreeMap<String, McpStdioClient>,
     statuses: BTreeMap<String, ManagedServerStatus>,
+    mizan_config: MizanConfig,
 }
 
 impl SubprocessSupervisor {
@@ -35,19 +37,25 @@ impl SubprocessSupervisor {
         let mut specs = BTreeMap::new();
         let mut statuses = BTreeMap::new();
         for spec in &config.subprocesses {
+            let mut spec = spec.clone();
+            if spec.kind == SubprocessKind::MizanAgent {
+                spec.enabled = config.mizan.enabled;
+            }
             let initial_status = if spec.enabled {
                 ManagedServerStatus::Stopped
             } else {
                 ManagedServerStatus::Disabled
             };
-            specs.insert(spec.id.clone(), spec.clone());
-            statuses.insert(spec.id.clone(), initial_status);
+            let id = spec.id.clone();
+            specs.insert(id.clone(), spec);
+            statuses.insert(id, initial_status);
         }
 
         Self {
             specs,
             clients: BTreeMap::new(),
             statuses,
+            mizan_config: config.mizan.clone(),
         }
     }
 
@@ -102,7 +110,25 @@ impl SubprocessSupervisor {
         }
 
         if spec.kind == SubprocessKind::MizanAgent {
-            let status = check_executable_status(&spec).await;
+            let status = if !self.mizan_config.enabled {
+                ManagedServerStatus::Disabled
+            } else {
+                match MizanClient::probe_health_for_config(&self.mizan_config, None).await {
+                    Ok(health) => ManagedServerStatus::Running {
+                        tool_count: health.modes.len(),
+                        digest: format!("mizan-http:{}", health.version.unwrap_or(health.status)),
+                    },
+                    Err(MizanError::Unreachable { detail, .. }) => {
+                        ManagedServerStatus::Unavailable { reason: detail }
+                    }
+                    Err(err @ MizanError::Timeout { .. }) => ManagedServerStatus::Unavailable {
+                        reason: err.to_string(),
+                    },
+                    Err(other) => ManagedServerStatus::Failed {
+                        error: other.to_string(),
+                    },
+                }
+            };
             self.statuses.insert(server_id.to_string(), status.clone());
             return Ok(ProbeEntry {
                 id: spec.id,
@@ -204,13 +230,13 @@ impl SubprocessSupervisor {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, BridgeError> {
-        let client = self
-            .clients
-            .get_mut(server_id)
-            .ok_or_else(|| BridgeError::ServerUnavailable {
-                server_id: server_id.to_string(),
-                reason: "server is not running or failed verification".to_string(),
-            })?;
+        let client =
+            self.clients
+                .get_mut(server_id)
+                .ok_or_else(|| BridgeError::ServerUnavailable {
+                    server_id: server_id.to_string(),
+                    reason: "server is not running or failed verification".to_string(),
+                })?;
         client.call_tool(tool_name, arguments).await
     }
 
@@ -218,13 +244,13 @@ impl SubprocessSupervisor {
         &mut self,
         server_id: &str,
     ) -> Result<Vec<McpToolDescriptor>, BridgeError> {
-        let client = self
-            .clients
-            .get_mut(server_id)
-            .ok_or_else(|| BridgeError::ServerUnavailable {
-                server_id: server_id.to_string(),
-                reason: "server is not running".to_string(),
-            })?;
+        let client =
+            self.clients
+                .get_mut(server_id)
+                .ok_or_else(|| BridgeError::ServerUnavailable {
+                    server_id: server_id.to_string(),
+                    reason: "server is not running".to_string(),
+                })?;
         client.list_tools().await
     }
 
@@ -246,28 +272,92 @@ impl SubprocessSupervisor {
     }
 }
 
-async fn check_executable_status(spec: &SubprocessSpec) -> ManagedServerStatus {
-    match tokio::process::Command::new(&spec.command)
-        .arg("--version")
-        .current_dir(&spec.working_dir)
-        .output()
-        .await
-    {
-        Ok(output) if output.status.success() => ManagedServerStatus::Running {
-            tool_count: 0,
-            digest: "subprocess-ready".to_string(),
-        },
-        Ok(output) => ManagedServerStatus::Failed {
-            error: format!("exit code {:?}", output.status.code()),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            ManagedServerStatus::Unavailable {
-                reason: format!("executable '{}' not found in PATH", spec.command),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn mizan_supervisor_probe_zero_network_when_disabled_and_http_health_when_enabled() {
+        let temp_dir = TempDir::new().expect("temp dir");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock health server");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let body =
+                r#"{"status":"ok","version":"3.1.2","modes":["auto","auto_edits","ask","plan"]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.expect("write");
+            socket.shutdown().await.expect("shutdown");
+        });
+
+        // 1. Disabled by default: 0 network hits even if server_url is set.
+        let mut disabled_cfg = BridgeConfig::default_for_repo(temp_dir.path());
+        disabled_cfg.mizan.enabled = false;
+        disabled_cfg.mizan.server_url = Some(format!("http://{addr}"));
+        let mut supervisor = SubprocessSupervisor::from_config(&disabled_cfg);
+        let mut pin_store = DigestPinStore::load(&disabled_cfg.pin_store_path).expect("pins");
+        let entry = supervisor
+            .probe_one("mizan", &mut pin_store)
+            .await
+            .expect("probe disabled");
+        assert_eq!(entry.status, ManagedServerStatus::Disabled);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. Enabled: probes HTTP /health and transitions to Running.
+        let mut enabled_cfg = BridgeConfig::default_for_repo(temp_dir.path());
+        enabled_cfg.mizan.enabled = true;
+        enabled_cfg.mizan.server_url = Some(format!("http://{addr}"));
+        let mut enabled_sup = SubprocessSupervisor::from_config(&enabled_cfg);
+        let ok_entry = enabled_sup
+            .probe_one("mizan", &mut pin_store)
+            .await
+            .expect("probe enabled");
+        assert_eq!(
+            ok_entry.status,
+            ManagedServerStatus::Running {
+                tool_count: 4,
+                digest: "mizan-http:3.1.2".to_string(),
             }
-        }
-        Err(error) => ManagedServerStatus::Failed {
-            error: error.to_string(),
-        },
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server_task.await.expect("health task finishes");
+
+        // 3. Enabled but closed loopback port: returns Unavailable.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+
+        enabled_cfg.mizan.server_url = Some(format!("http://{closed_addr}"));
+        enabled_cfg.mizan.health_timeout_ms = 500;
+        let mut unreachable_sup = SubprocessSupervisor::from_config(&enabled_cfg);
+        let unreachable_entry = unreachable_sup
+            .probe_one("mizan", &mut pin_store)
+            .await
+            .expect("probe unreachable");
+        assert!(
+            matches!(
+                unreachable_entry.status,
+                ManagedServerStatus::Unavailable { .. }
+            ),
+            "expected Unavailable, got {:?}",
+            unreachable_entry.status
+        );
     }
 }
-

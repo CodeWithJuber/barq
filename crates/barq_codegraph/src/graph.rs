@@ -96,9 +96,15 @@ impl CodeGraph {
                 caller_name TEXT NOT NULL,
                 callee_name TEXT NOT NULL,
                 edge_kind TEXT NOT NULL DEFAULT 'ast_call',
-                PRIMARY KEY (caller_id, callee_name)
+                PRIMARY KEY (caller_id, callee_name, edge_kind)
             );",
             "CREATE INDEX IF NOT EXISTS idx_edges_callee ON edges(callee_name);",
+            "CREATE TABLE IF NOT EXISTS routes (
+                symbol_id TEXT NOT NULL,
+                route TEXT NOT NULL,
+                PRIMARY KEY (symbol_id, route)
+            );",
+            "CREATE INDEX IF NOT EXISTS idx_routes_route ON routes(route);",
             "CREATE TABLE IF NOT EXISTS test_coverage (
                 symbol_name TEXT NOT NULL,
                 test_file TEXT NOT NULL,
@@ -119,6 +125,27 @@ impl CodeGraph {
             self.conn
                 .exec("ALTER TABLE edges ADD COLUMN edge_kind TEXT NOT NULL DEFAULT 'ast_call'")?(
             )?;
+        }
+        let has_edge_kind_in_pk = edge_columns
+            .iter()
+            .any(|(_, name, _, _, _, pk)| name == "edge_kind" && *pk > 0);
+        if !has_edge_kind_in_pk {
+            for migration_sql in [
+                "CREATE TABLE edges_migrated (
+                    caller_id TEXT NOT NULL,
+                    caller_name TEXT NOT NULL,
+                    callee_name TEXT NOT NULL,
+                    edge_kind TEXT NOT NULL DEFAULT 'ast_call',
+                    PRIMARY KEY (caller_id, callee_name, edge_kind)
+                );",
+                "INSERT OR IGNORE INTO edges_migrated (caller_id, caller_name, callee_name, edge_kind)
+                 SELECT caller_id, caller_name, callee_name, edge_kind FROM edges;",
+                "DROP TABLE edges;",
+                "ALTER TABLE edges_migrated RENAME TO edges;",
+                "CREATE INDEX IF NOT EXISTS idx_edges_callee ON edges(callee_name);",
+            ] {
+                self.conn.exec(migration_sql)?()?;
+            }
         }
         Ok(())
     }
@@ -175,6 +202,9 @@ impl CodeGraph {
             "DELETE FROM symbols_fts WHERE symbol_id IN (SELECT id FROM symbols WHERE file_path = ?)",
         )?(file_path)?;
         self.conn.exec_bound::<&str>(
+            "DELETE FROM routes WHERE symbol_id IN (SELECT id FROM symbols WHERE file_path = ?)",
+        )?(file_path)?;
+        self.conn.exec_bound::<&str>(
             "DELETE FROM edges WHERE caller_id IN (SELECT id FROM symbols WHERE file_path = ?)",
         )?(file_path)?;
         self.conn
@@ -206,7 +236,11 @@ impl CodeGraph {
         )?;
         let mut insert_edge = Statement::prepare(
             &self.conn,
-            "INSERT OR IGNORE INTO edges (caller_id, caller_name, callee_name, edge_kind) VALUES (?, ?, ?, 'ast_call')",
+            "INSERT OR IGNORE INTO edges (caller_id, caller_name, callee_name, edge_kind) VALUES (?, ?, ?, ?)",
+        )?;
+        let mut insert_route = Statement::prepare(
+            &self.conn,
+            "INSERT OR IGNORE INTO routes (symbol_id, route) VALUES (?, ?)",
         )?;
 
         for symbol in &parsed.symbols {
@@ -238,7 +272,29 @@ impl CodeGraph {
 
             for callee in &symbol.calls {
                 insert_edge
-                    .with_bindings(&(symbol.id.as_str(), symbol.name.as_str(), callee.as_str()))?
+                    .with_bindings(&(
+                        symbol.id.as_str(),
+                        symbol.name.as_str(),
+                        callee.as_str(),
+                        "ast_call",
+                    ))?
+                    .exec()?;
+            }
+
+            for impl_target in &symbol.impl_targets {
+                insert_edge
+                    .with_bindings(&(
+                        symbol.id.as_str(),
+                        symbol.name.as_str(),
+                        impl_target.as_str(),
+                        "implements",
+                    ))?
+                    .exec()?;
+            }
+
+            for route in &symbol.routes {
+                insert_route
+                    .with_bindings(&(symbol.id.as_str(), route.as_str()))?
                     .exec()?;
             }
         }
@@ -256,30 +312,56 @@ impl CodeGraph {
     }
 
     pub fn find_callers(&self, symbol_name: &str) -> Result<Vec<SymbolRecord>, CodeGraphError> {
-        let rows: Vec<(String, String, String, String, String, i32, i32, i32)> = self
+        let rows: Vec<SymbolRecordRow> = self
             .conn
-            .select_bound::<&str, (String, String, String, String, String, i32, i32, i32)>(
+            .select_bound::<&str, SymbolRecordRow>(
                 "SELECT DISTINCT s.id, s.file_path, s.name, s.kind, s.signature, s.start_line, s.end_line, s.is_test
                  FROM edges e
                  JOIN symbols s ON s.id = e.caller_id
-                 WHERE e.callee_name = ?
+                 WHERE e.callee_name = ? AND e.edge_kind != 'implements'
                  ORDER BY s.file_path, s.start_line",
             )?(symbol_name)?;
+
+        Ok(rows_to_symbol_records(rows))
+    }
+
+    pub fn go_to_implementation(
+        &self,
+        symbol_name: &str,
+    ) -> Result<Vec<SymbolRecord>, CodeGraphError> {
+        let rows: Vec<SymbolRecordRow> = self
+            .conn
+            .select_bound::<&str, SymbolRecordRow>(
+                "SELECT DISTINCT s.id, s.file_path, s.name, s.kind, s.signature, s.start_line, s.end_line, s.is_test
+                 FROM edges e
+                 JOIN symbols s ON s.id = e.caller_id
+                 WHERE e.callee_name = ? AND e.edge_kind = 'implements'
+                 ORDER BY s.file_path, s.start_line",
+            )?(symbol_name)?;
+
+        Ok(rows_to_symbol_records(rows))
+    }
+
+    pub fn find_http_routes(&self) -> Result<Vec<(String, SymbolRecord)>, CodeGraphError> {
+        let rows: Vec<(String, String, String, String, String, String, i32, i32, i32)> = self
+            .conn
+            .select::<(String, String, String, String, String, String, i32, i32, i32)>(
+                "SELECT r.route, s.id, s.file_path, s.name, s.kind, s.signature, s.start_line, s.end_line, s.is_test
+                 FROM routes r
+                 JOIN symbols s ON s.id = r.symbol_id
+                 ORDER BY r.route, s.file_path, s.start_line",
+            )?()?;
 
         Ok(rows
             .into_iter()
             .map(
-                |(id, file_path, name, kind, signature, start_line, end_line, is_test)| {
-                    SymbolRecord {
-                        id,
-                        file_path,
-                        name,
-                        kind,
-                        signature,
-                        start_line: start_line as u32,
-                        end_line: end_line as u32,
-                        is_test: is_test != 0,
-                    }
+                |(route, id, file_path, name, kind, signature, start_line, end_line, is_test)| {
+                    (
+                        route,
+                        symbol_record_from_row((
+                            id, file_path, name, kind, signature, start_line, end_line, is_test,
+                        )),
+                    )
                 },
             )
             .collect())
@@ -338,7 +420,7 @@ impl CodeGraph {
                     }
                     let already_exists: Option<i64> =
                         self.conn.select_row_bound::<(&str, &str), i64>(
-                            "SELECT 1 FROM edges WHERE caller_id = ? AND callee_name = ? LIMIT 1",
+                            "SELECT 1 FROM edges WHERE caller_id = ? AND callee_name = ? AND edge_kind != 'implements' LIMIT 1",
                         )?((caller_id.as_str(), target_symbol))?;
                     if already_exists.is_some() {
                         continue;
@@ -525,26 +607,53 @@ impl CodeGraph {
                  FROM symbols WHERE file_path = ? ORDER BY start_line",
         )?(file_path)?;
 
-        Ok(rows
-            .into_iter()
-            .map(
-                |(id, file_path, name, kind, signature, body, start_line, end_line, is_test)| {
-                    SymbolChunk {
-                        id,
-                        file_path,
-                        name,
-                        kind,
-                        signature,
-                        body,
-                        start_line: start_line as u32,
-                        end_line: end_line as u32,
-                        is_test: is_test != 0,
-                        calls: Vec::new(),
-                    }
-                },
-            )
-            .collect())
+        let mut chunks = Vec::with_capacity(rows.len());
+        for (id, file_path, name, kind, signature, body, start_line, end_line, is_test) in rows {
+            let impl_targets: Vec<String> = self.conn.select_bound::<&str, String>(
+                "SELECT callee_name FROM edges WHERE caller_id = ? AND edge_kind = 'implements' ORDER BY callee_name",
+            )?(id.as_str())?;
+            let routes: Vec<String> = self.conn.select_bound::<&str, String>(
+                "SELECT route FROM routes WHERE symbol_id = ? ORDER BY route",
+            )?(id.as_str())?;
+            chunks.push(SymbolChunk {
+                id,
+                file_path,
+                name,
+                kind,
+                signature,
+                body,
+                start_line: start_line as u32,
+                end_line: end_line as u32,
+                is_test: is_test != 0,
+                calls: Vec::new(),
+                impl_targets,
+                routes,
+            });
+        }
+
+        Ok(chunks)
     }
+}
+
+type SymbolRecordRow = (String, String, String, String, String, i32, i32, i32);
+
+fn symbol_record_from_row(
+    (id, file_path, name, kind, signature, start_line, end_line, is_test): SymbolRecordRow,
+) -> SymbolRecord {
+    SymbolRecord {
+        id,
+        file_path,
+        name,
+        kind,
+        signature,
+        start_line: start_line as u32,
+        end_line: end_line as u32,
+        is_test: is_test != 0,
+    }
+}
+
+fn rows_to_symbol_records(rows: Vec<SymbolRecordRow>) -> Vec<SymbolRecord> {
+    rows.into_iter().map(symbol_record_from_row).collect()
 }
 
 fn sanitize_fts_query(query: &str) -> String {

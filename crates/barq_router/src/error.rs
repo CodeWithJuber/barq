@@ -31,6 +31,15 @@ pub enum RouterError {
     #[error("local inference failed: {0}")]
     LocalInferenceFailed(String),
 
+    #[error("missing API key for provider '{provider}': {detail}")]
+    MissingApiKey { provider: String, detail: String },
+
+    #[error("TLS error for '{endpoint}': {detail}")]
+    TlsError { endpoint: String, detail: String },
+
+    #[error("plain HTTP is only permitted for localhost endpoints; use https:// for '{endpoint}'")]
+    InsecureRemoteEndpoint { endpoint: String },
+
     #[error("http provider error ({status}): {body}")]
     HttpStatus { status: u16, body: String },
 

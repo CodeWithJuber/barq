@@ -1,6 +1,10 @@
-use crate::config::BridgeConfig;
+use crate::config::{BridgeConfig, ConfiguredProvider, MizanMode};
 use crate::digest::DigestPinStore;
 use crate::error::BridgeError;
+use crate::mizan::{
+    MizanApprovalDecision, MizanAttestation, MizanChatStreamRequest, MizanClient, MizanError,
+    MizanSseEvent, MizanWorkflowStage, MizanWorkflowStep, resolve_mizan_api_key,
+};
 use crate::supervisor::SubprocessSupervisor;
 use crate::tools::{read_handoff_summary, run_forge_verify, run_verify_ledger};
 use agent_client_protocol::v1::schema as acp;
@@ -11,20 +15,22 @@ use barq_harness::{
 };
 use barq_memory::{BarqMemory, DEFAULT_STATE_MAX_BYTES, SessionStartContext};
 use barq_router::{
-    CacheAuditor, CalibrationOutcome, CalibrationScorecard, EvalSummary, EvalTaskRun,
-    HardBudgetBreaker, evaluate_suite, score_calibration,
+    AnthropicCompatHttpClient, AsyncOsKeychain, CacheAuditor, CalibrationOutcome,
+    CalibrationScorecard, ChatCompletionResponse, EvalSummary, EvalTaskRun, HardBudgetBreaker,
+    LocalVaultFallback, ModelRoute, OpenAiCompatHttpClient, ProviderKind, RouterError,
+    UnifiedModelRouter, VerifiedCredentialStore, WorkloadRole, evaluate_suite, score_calibration,
 };
 use barq_sandbox::{HostFilesystemLocation, SandboxPolicy, probe_sandbox_support, run_sandboxed};
 use barq_worktree::{CheckpointStore, ParallelWorktreeManager, RewindMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct InboundMessage {
     #[allow(dead_code)]
     jsonrpc: Option<String>,
@@ -32,6 +38,18 @@ struct InboundMessage {
     method: Option<String>,
     #[serde(default)]
     params: serde_json::Value,
+    #[serde(default)]
+    result: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct OutboundRequest<'a, T: Serialize> {
+    jsonrpc: &'static str,
+    id: serde_json::Value,
+    method: &'a str,
+    params: T,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,6 +70,8 @@ struct OutboundError<'a> {
 struct JsonRpcErrorBody {
     code: i64,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,6 +86,9 @@ struct AcpSessionState {
     cwd: PathBuf,
     session_start: Option<SessionStartContext>,
     pub pending_steers: Vec<String>,
+    pub mode: MizanMode,
+    pub last_attestation: Option<MizanAttestation>,
+    pub workflow_steps: Vec<MizanWorkflowStep>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,6 +130,12 @@ pub struct CockpitStatusSnapshot {
     pub sandbox_available: bool,
     pub ledger_ok: bool,
     pub control_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mizan_attestation: Option<MizanAttestation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_steps: Vec<MizanWorkflowStep>,
+    #[serde(default)]
+    pub dhikr_memory_enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,9 +188,15 @@ pub struct AcpServer {
     pin_store: DigestPinStore,
     sessions: HashMap<String, AcpSessionState>,
     cancelled_sessions: HashSet<String>,
+    pending_inbound: VecDeque<InboundMessage>,
     next_session_seq: u64,
+    next_outbound_request_seq: u64,
+    last_attestation: Option<MizanAttestation>,
+    last_workflow_steps: Vec<MizanWorkflowStep>,
     budget_breaker: HardBudgetBreaker,
     cache_auditor: CacheAuditor,
+    keychain: AsyncOsKeychain,
+    local_vault: Option<LocalVaultFallback>,
 }
 
 impl AcpServer {
@@ -175,10 +210,26 @@ impl AcpServer {
             pin_store,
             sessions: HashMap::new(),
             cancelled_sessions: HashSet::new(),
+            pending_inbound: VecDeque::new(),
             next_session_seq: 1,
+            next_outbound_request_seq: 1,
+            last_attestation: None,
+            last_workflow_steps: Vec::new(),
             budget_breaker,
             cache_auditor: CacheAuditor::default(),
+            keychain: AsyncOsKeychain::new(),
+            local_vault: None,
         })
+    }
+
+    pub fn with_os_keychain(mut self, keychain: AsyncOsKeychain) -> Self {
+        self.keychain = keychain;
+        self
+    }
+
+    pub fn with_local_vault(mut self, vault: LocalVaultFallback) -> Self {
+        self.local_vault = Some(vault);
+        self
     }
 
     pub fn supervisor_mut(&mut self) -> &mut SubprocessSupervisor {
@@ -199,21 +250,24 @@ impl AcpServer {
     {
         let mut line = String::new();
         loop {
-            line.clear();
-            let bytes_read = reader.read_line(&mut line).await?;
-            if bytes_read == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let inbound: InboundMessage = match serde_json::from_str(trimmed) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    tracing::warn!(%error, "ignoring malformed JSON-RPC line");
+            let inbound = if let Some(queued) = self.pending_inbound.pop_front() {
+                queued
+            } else {
+                line.clear();
+                let bytes_read = reader.read_line(&mut line).await?;
+                if bytes_read == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
                     continue;
+                }
+                match serde_json::from_str::<InboundMessage>(trimmed) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        tracing::warn!(%error, "ignoring malformed JSON-RPC line");
+                        continue;
+                    }
                 }
             };
 
@@ -223,8 +277,14 @@ impl AcpServer {
 
             match inbound.id {
                 Some(request_id) => {
-                    self.handle_request(&request_id, method, inbound.params, &mut writer)
-                        .await?;
+                    self.handle_request(
+                        &request_id,
+                        method,
+                        inbound.params,
+                        &mut reader,
+                        &mut writer,
+                    )
+                    .await?;
                 }
                 None => {
                     self.handle_notification(method, inbound.params);
@@ -237,19 +297,20 @@ impl AcpServer {
     }
 
     fn handle_notification(&mut self, method: &str, params: serde_json::Value) {
-        if method == "session/cancel" {
-            if let Ok(cancel) = serde_json::from_value::<acp::CancelNotification>(params) {
-                self.cancelled_sessions
-                    .insert(cancel.session_id.0.to_string());
-            }
+        if method == "session/cancel"
+            && let Ok(cancel) = serde_json::from_value::<acp::CancelNotification>(params)
+        {
+            self.cancelled_sessions
+                .insert(cancel.session_id.0.to_string());
         }
     }
 
-    async fn handle_request<W: AsyncWrite + Unpin>(
+    async fn handle_request<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         &mut self,
         request_id: &serde_json::Value,
         method: &str,
         params: serde_json::Value,
+        reader: &mut R,
         writer: &mut W,
     ) -> Result<(), BridgeError> {
         match method {
@@ -292,15 +353,25 @@ impl AcpServer {
                     let session_start = BarqMemory::for_repo(&cwd)
                         .session_start_context(None, 5, DEFAULT_STATE_MAX_BYTES)
                         .ok();
+                    let default_mode = self.config.mizan.default_mode;
                     self.sessions.insert(
                         session_id.clone(),
                         AcpSessionState {
                             cwd,
                             session_start,
                             pending_steers: Vec::new(),
+                            mode: default_mode,
+                            last_attestation: None,
+                            workflow_steps: Vec::new(),
                         },
                     );
-                    let response = acp::NewSessionResponse::new(acp::SessionId::new(session_id));
+                    let mut response =
+                        acp::NewSessionResponse::new(acp::SessionId::new(session_id));
+                    if self.config.mizan.enabled {
+                        response = response
+                            .modes(mizan_session_mode_state(default_mode))
+                            .config_options(mizan_session_config_options(default_mode));
+                    }
                     write_result(writer, request_id, response).await
                 }
                 Err(error) => {
@@ -321,6 +392,7 @@ impl AcpServer {
                     } else {
                         request.cwd
                     };
+                    let default_mode = self.config.mizan.default_mode;
                     self.sessions
                         .entry(session_key)
                         .or_insert_with(|| AcpSessionState {
@@ -329,6 +401,9 @@ impl AcpServer {
                                 .ok(),
                             cwd,
                             pending_steers: Vec::new(),
+                            mode: default_mode,
+                            last_attestation: None,
+                            workflow_steps: Vec::new(),
                         });
                     write_result(writer, request_id, acp::LoadSessionResponse::new()).await
                 }
@@ -359,8 +434,100 @@ impl AcpServer {
                     .await
                 }
             },
+            "session/set_mode" => {
+                match serde_json::from_value::<acp::SetSessionModeRequest>(params) {
+                    Ok(request) => {
+                        let session_key = request.session_id.0.to_string();
+                        match self
+                            .apply_session_mode_change(
+                                &session_key,
+                                request.mode_id.0.as_ref(),
+                                writer,
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                write_result(writer, request_id, acp::SetSessionModeResponse::new())
+                                    .await
+                            }
+                            Err(mizan_err) => {
+                                self.write_mizan_rpc_error(writer, request_id, &mizan_err)
+                                    .await
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        write_error(
+                            writer,
+                            request_id,
+                            -32602,
+                            format!("invalid params: {error}"),
+                        )
+                        .await
+                    }
+                }
+            }
+            "session/set_config_option" => {
+                match serde_json::from_value::<acp::SetSessionConfigOptionRequest>(params) {
+                    Ok(request) => {
+                        if request.config_id.0.as_ref() != "mode" {
+                            return write_error(
+                                writer,
+                                request_id,
+                                -32602,
+                                format!("unsupported config option '{}'", request.config_id.0),
+                            )
+                            .await;
+                        }
+                        let raw_mode = match request.value {
+                            acp::SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
+                            _ => {
+                                return write_error(
+                                    writer,
+                                    request_id,
+                                    -32602,
+                                    "mode config option requires a string value".to_string(),
+                                )
+                                .await;
+                            }
+                        };
+                        let session_key = request.session_id.0.to_string();
+                        match self
+                            .apply_session_mode_change(&session_key, &raw_mode, writer)
+                            .await
+                        {
+                            Ok(mode) => {
+                                write_result(
+                                    writer,
+                                    request_id,
+                                    acp::SetSessionConfigOptionResponse::new(
+                                        mizan_session_config_options(mode),
+                                    ),
+                                )
+                                .await
+                            }
+                            Err(mizan_err) => {
+                                self.write_mizan_rpc_error(writer, request_id, &mizan_err)
+                                    .await
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        write_error(
+                            writer,
+                            request_id,
+                            -32602,
+                            format!("invalid params: {error}"),
+                        )
+                        .await
+                    }
+                }
+            }
             "session/prompt" => match serde_json::from_value::<acp::PromptRequest>(params) {
-                Ok(request) => self.handle_prompt(request_id, request, writer).await,
+                Ok(request) => {
+                    self.handle_prompt(request_id, request, reader, writer)
+                        .await
+                }
                 Err(error) => {
                     write_error(
                         writer,
@@ -383,10 +550,11 @@ impl AcpServer {
         }
     }
 
-    async fn handle_prompt<W: AsyncWrite + Unpin>(
+    async fn handle_prompt<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         &mut self,
         request_id: &serde_json::Value,
         request: acp::PromptRequest,
+        reader: &mut R,
         writer: &mut W,
     ) -> Result<(), BridgeError> {
         let session_key = request.session_id.0.to_string();
@@ -406,21 +574,859 @@ impl AcpServer {
             .unwrap_or_else(|| self.config.repo_root.clone());
 
         let prompt_text = extract_prompt_text(&request.prompt);
-        let reply_text = self
-            .execute_prompt_command(&session_key, &repo_root, &prompt_text)
-            .await?;
+        let trimmed = prompt_text.trim();
+        if trimmed.is_empty() {
+            return write_error(
+                writer,
+                request_id,
+                -32602,
+                "prompt cannot be empty".to_string(),
+            )
+            .await;
+        }
+
+        if trimmed.starts_with('/') {
+            let reply_text = self
+                .execute_prompt_command(&session_key, &repo_root, trimmed)
+                .await?;
+
+            let notification = acp::SessionNotification::new(
+                request.session_id,
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(reply_text.into())),
+            );
+            write_notification(writer, "session/update", notification).await?;
+            return write_result(
+                writer,
+                request_id,
+                acp::PromptResponse::new(acp::StopReason::EndTurn),
+            )
+            .await;
+        }
+
+        if self.config.mizan.enabled {
+            return self
+                .handle_mizan_prompt(
+                    request_id,
+                    request.session_id,
+                    &session_key,
+                    &repo_root,
+                    trimmed,
+                    reader,
+                    writer,
+                )
+                .await;
+        }
+
+        match self
+            .dispatch_model_prompt(&session_key, &repo_root, trimmed)
+            .await
+        {
+            Ok(response) => {
+                let chunk_chars = self.config.model.stream_chunk_chars.max(1);
+                for chunk in split_stream_chunks(&response.content, chunk_chars) {
+                    let notification = acp::SessionNotification::new(
+                        request.session_id.clone(),
+                        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(chunk.into())),
+                    );
+                    write_notification(writer, "session/update", notification).await?;
+                }
+                write_result(
+                    writer,
+                    request_id,
+                    acp::PromptResponse::new(acp::StopReason::EndTurn),
+                )
+                .await
+            }
+            Err(router_err) => {
+                let (code, kind) = classify_router_error(&router_err);
+                let message = router_err.to_string();
+                let data = serde_json::json!({
+                    "kind": kind,
+                    "provider": self.config.model.provider.as_str(),
+                    "model_id": self.config.model.resolved_model_id(),
+                    "detail": message,
+                });
+                write_error_with_data(writer, request_id, code, message, Some(data)).await
+            }
+        }
+    }
+
+    fn record_workflow_step(&mut self, session_key: &str, step: MizanWorkflowStep) {
+        let session_steps = &mut self
+            .sessions
+            .entry(session_key.to_string())
+            .or_insert_with(|| AcpSessionState {
+                cwd: self.config.repo_root.clone(),
+                session_start: None,
+                pending_steers: Vec::new(),
+                mode: self.config.mizan.default_mode,
+                last_attestation: None,
+                workflow_steps: Vec::new(),
+            })
+            .workflow_steps;
+        session_steps.push(step.clone());
+        if session_steps.len() > 24 {
+            let overflow = session_steps.len() - 24;
+            session_steps.drain(0..overflow);
+        }
+        self.last_workflow_steps.push(step);
+        if self.last_workflow_steps.len() > 24 {
+            let overflow = self.last_workflow_steps.len() - 24;
+            self.last_workflow_steps.drain(0..overflow);
+        }
+    }
+
+    fn record_attestation(&mut self, session_key: &str, attestation: &MizanAttestation) {
+        if attestation.is_empty() {
+            return;
+        }
+        let session_att = self
+            .sessions
+            .entry(session_key.to_string())
+            .or_insert_with(|| AcpSessionState {
+                cwd: self.config.repo_root.clone(),
+                session_start: None,
+                pending_steers: Vec::new(),
+                mode: self.config.mizan.default_mode,
+                last_attestation: None,
+                workflow_steps: Vec::new(),
+            })
+            .last_attestation
+            .get_or_insert_with(MizanAttestation::default);
+        session_att.merge_from(attestation);
+
+        let global_att = self
+            .last_attestation
+            .get_or_insert_with(MizanAttestation::default);
+        global_att.merge_from(attestation);
+
+        if let Some(receipt) = &attestation.sakk_receipt {
+            self.record_workflow_step(
+                session_key,
+                MizanWorkflowStep {
+                    stage: MizanWorkflowStage::Sakk,
+                    label: format!("Receipt {}", receipt.receipt_id),
+                    detail: attestation.isnad_grade.clone(),
+                    status: receipt
+                        .status
+                        .clone()
+                        .unwrap_or_else(|| "recorded".to_string()),
+                },
+            );
+        }
+    }
+
+    async fn write_mizan_rpc_error<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut W,
+        request_id: &serde_json::Value,
+        error: &MizanError,
+    ) -> Result<(), BridgeError> {
+        let (code, kind) = error.error_code_and_kind();
+        let message = error.to_string();
+        let data = serde_json::json!({
+            "kind": kind,
+            "backend": "mizan",
+            "server_url": self.config.mizan.server_url,
+            "detail": message,
+        });
+        write_error_with_data(writer, request_id, code, message, Some(data)).await
+    }
+
+    async fn apply_session_mode_change<W: AsyncWrite + Unpin>(
+        &mut self,
+        session_key: &str,
+        raw_mode_id: &str,
+        writer: &mut W,
+    ) -> Result<MizanMode, MizanError> {
+        let mode =
+            MizanMode::parse_mode_id(raw_mode_id).ok_or_else(|| MizanError::UnsupportedMode {
+                mode: raw_mode_id.to_string(),
+            })?;
+
+        if let Some(session) = self.sessions.get_mut(session_key) {
+            session.mode = mode;
+        } else {
+            self.sessions.insert(
+                session_key.to_string(),
+                AcpSessionState {
+                    cwd: self.config.repo_root.clone(),
+                    session_start: None,
+                    pending_steers: Vec::new(),
+                    mode,
+                    last_attestation: None,
+                    workflow_steps: Vec::new(),
+                },
+            );
+        }
 
         let notification = acp::SessionNotification::new(
-            request.session_id,
-            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(reply_text.into())),
+            acp::SessionId::new(session_key.to_string()),
+            acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(mode.as_str())),
         );
-        write_notification(writer, "session/update", notification).await?;
-        write_result(
-            writer,
-            request_id,
-            acp::PromptResponse::new(acp::StopReason::EndTurn),
+        if let Err(err) = write_notification(writer, "session/update", notification).await {
+            tracing::warn!(%err, "failed emitting CurrentModeUpdate notification");
+        }
+
+        Ok(mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_mizan_prompt<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+        &mut self,
+        request_id: &serde_json::Value,
+        acp_session_id: acp::SessionId,
+        session_key: &str,
+        repo_root: &Path,
+        user_prompt: &str,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<(), BridgeError> {
+        let api_key = match resolve_mizan_api_key(
+            &self.config.mizan,
+            &self.keychain,
+            self.local_vault.as_ref(),
         )
         .await
+        {
+            Ok(key) => key,
+            Err(err) => return self.write_mizan_rpc_error(writer, request_id, &err).await,
+        };
+
+        let client = match MizanClient::from_config(&self.config.mizan, api_key) {
+            Ok(client) => client,
+            Err(err) => return self.write_mizan_rpc_error(writer, request_id, &err).await,
+        };
+
+        let (mode, steer) = {
+            let session = self
+                .sessions
+                .entry(session_key.to_string())
+                .or_insert_with(|| AcpSessionState {
+                    cwd: repo_root.to_path_buf(),
+                    session_start: None,
+                    pending_steers: Vec::new(),
+                    mode: self.config.mizan.default_mode,
+                    last_attestation: None,
+                    workflow_steps: Vec::new(),
+                });
+            session.workflow_steps.clear();
+            let pending = std::mem::take(&mut session.pending_steers);
+            let steer = if pending.is_empty() {
+                None
+            } else {
+                Some(pending.join("\n"))
+            };
+            (session.mode, steer)
+        };
+        self.last_workflow_steps.clear();
+        self.record_workflow_step(
+            session_key,
+            MizanWorkflowStep {
+                stage: MizanWorkflowStage::Task,
+                label: "Prompt dispatched".to_string(),
+                detail: Some(format!("mode={}", mode.as_str())),
+                status: "running".to_string(),
+            },
+        );
+
+        let content = match steer {
+            Some(steer_text) => format!("[Operator steer]\n{steer_text}\n\n{user_prompt}"),
+            None => user_prompt.to_string(),
+        };
+        let stream_req = MizanChatStreamRequest {
+            session_id: session_key.to_string(),
+            content,
+            permission_mode: Some(mode),
+        };
+
+        let mut stream = match client.open_chat_stream(&stream_req).await {
+            Ok(stream) => stream,
+            Err(err) => return self.write_mizan_rpc_error(writer, request_id, &err).await,
+        };
+
+        let mut line_buf = String::new();
+        let mut stdin_eof = false;
+        let mut streamed_any_chunk = false;
+
+        loop {
+            let next_step = tokio::select! {
+                stream_res = stream.next_event() => EitherStreamOrInbound::Stream(stream_res),
+                read_res = async {
+                    line_buf.clear();
+                    reader.read_line(&mut line_buf).await
+                }, if !stdin_eof => EitherStreamOrInbound::Inbound(read_res),
+            };
+
+            match next_step {
+                EitherStreamOrInbound::Inbound(read_res) => {
+                    let bytes = read_res?;
+                    if bytes == 0 {
+                        stdin_eof = true;
+                        continue;
+                    }
+                    let trimmed = line_buf.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(inbound) = serde_json::from_str::<InboundMessage>(trimmed) {
+                        if inbound.method.as_deref() == Some("session/cancel")
+                            && let Ok(cancel) = serde_json::from_value::<acp::CancelNotification>(
+                                inbound.params.clone(),
+                            )
+                            && cancel.session_id.0.as_ref() == session_key
+                        {
+                            if let Err(err) = client.stop_session(session_key).await {
+                                tracing::warn!(%err, session_key, "failed posting Mizan stop on session/cancel");
+                            }
+                            return write_result(
+                                writer,
+                                request_id,
+                                acp::PromptResponse::new(acp::StopReason::Cancelled),
+                            )
+                            .await;
+                        }
+                        self.pending_inbound.push_back(inbound);
+                    }
+                }
+                EitherStreamOrInbound::Stream(Err(err)) => {
+                    return self.write_mizan_rpc_error(writer, request_id, &err).await;
+                }
+                EitherStreamOrInbound::Stream(Ok(None)) => {
+                    return write_result(
+                        writer,
+                        request_id,
+                        acp::PromptResponse::new(acp::StopReason::EndTurn),
+                    )
+                    .await;
+                }
+                EitherStreamOrInbound::Stream(Ok(Some(event))) => match event {
+                    MizanSseEvent::Chunk { text, attestation } => {
+                        streamed_any_chunk = true;
+                        self.record_attestation(session_key, &attestation);
+                        let mut notification = acp::SessionNotification::new(
+                            acp_session_id.clone(),
+                            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                                text.into(),
+                            )),
+                        );
+                        if let Some(meta) = attestation.to_acp_meta() {
+                            notification = notification.meta(meta);
+                        }
+                        write_notification(writer, "session/update", notification).await?;
+                    }
+                    MizanSseEvent::WorkflowStep(step) => {
+                        self.record_workflow_step(session_key, step.clone());
+                        let mut notification = acp::SessionNotification::new(
+                            acp_session_id.clone(),
+                            acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
+                                format!("[{}] {}", step.stage.display_name(), step.label).into(),
+                            )),
+                        );
+                        if let Ok(step_value) = serde_json::to_value(&step) {
+                            let mut meta = serde_json::Map::new();
+                            meta.insert("mizan_step".to_string(), step_value);
+                            notification = notification.meta(meta);
+                        }
+                        write_notification(writer, "session/update", notification).await?;
+                    }
+                    MizanSseEvent::Metadata { attestation } => {
+                        self.record_attestation(session_key, &attestation);
+                        let mut notification = acp::SessionNotification::new(
+                            acp_session_id.clone(),
+                            acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new()),
+                        );
+                        if let Some(meta) = attestation.to_acp_meta() {
+                            notification = notification.meta(meta);
+                        }
+                        write_notification(writer, "session/update", notification).await?;
+                    }
+                    MizanSseEvent::ModeChanged { mode: next_mode } => {
+                        if let Some(session) = self.sessions.get_mut(session_key) {
+                            session.mode = next_mode;
+                        }
+                        let notification = acp::SessionNotification::new(
+                            acp_session_id.clone(),
+                            acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(
+                                next_mode.as_str(),
+                            )),
+                        );
+                        write_notification(writer, "session/update", notification).await?;
+                    }
+                    MizanSseEvent::ApprovalHeld {
+                        approval_id,
+                        tool_call_id,
+                        tool_name,
+                        title,
+                        arguments,
+                        decision_path,
+                        attestation,
+                    } => {
+                        self.record_attestation(session_key, &attestation);
+                        self.record_workflow_step(
+                            session_key,
+                            MizanWorkflowStep {
+                                stage: MizanWorkflowStage::Izn,
+                                label: format!("Approval requested: {tool_name}"),
+                                detail: Some(title.clone()),
+                                status: "pending".to_string(),
+                            },
+                        );
+                        let call_id = acp::ToolCallId::new(tool_call_id);
+                        let pending_update = acp::ToolCallUpdate::new(
+                            call_id.clone(),
+                            acp::ToolCallUpdateFields::new()
+                                .title(title)
+                                .name(tool_name.clone())
+                                .status(acp::ToolCallStatus::Pending)
+                                .raw_input(arguments),
+                        );
+
+                        let mut tool_notif = acp::SessionNotification::new(
+                            acp_session_id.clone(),
+                            acp::SessionUpdate::ToolCallUpdate(pending_update.clone()),
+                        );
+                        if let Some(meta) = attestation.to_acp_meta() {
+                            tool_notif = tool_notif.meta(meta);
+                        }
+                        write_notification(writer, "session/update", tool_notif).await?;
+
+                        let perm_req_id = serde_json::json!(format!(
+                            "barq-perm-{}",
+                            self.next_outbound_request_seq
+                        ));
+                        self.next_outbound_request_seq += 1;
+
+                        let perm_req = acp::RequestPermissionRequest::new(
+                            acp_session_id.clone(),
+                            pending_update,
+                            vec![
+                                acp::PermissionOption::new(
+                                    "allow_once",
+                                    "Allow once",
+                                    acp::PermissionOptionKind::AllowOnce,
+                                ),
+                                acp::PermissionOption::new(
+                                    "allow_always",
+                                    "Always allow",
+                                    acp::PermissionOptionKind::AllowAlways,
+                                ),
+                                acp::PermissionOption::new(
+                                    "reject_once",
+                                    "Deny once",
+                                    acp::PermissionOptionKind::RejectOnce,
+                                ),
+                                acp::PermissionOption::new(
+                                    "reject_always",
+                                    "Always deny",
+                                    acp::PermissionOptionKind::RejectAlways,
+                                ),
+                            ],
+                        );
+                        write_request(
+                            writer,
+                            perm_req_id.clone(),
+                            "session/request_permission",
+                            perm_req,
+                        )
+                        .await?;
+
+                        match self
+                            .wait_for_permission_response(
+                                &perm_req_id,
+                                session_key,
+                                client.request_timeout(),
+                                reader,
+                            )
+                            .await
+                        {
+                            Ok(PermissionWaitOutcome::Decided {
+                                approved,
+                                option_id,
+                            }) => {
+                                let decision = MizanApprovalDecision {
+                                    approval_id,
+                                    session_id: session_key.to_string(),
+                                    approved,
+                                    option_id,
+                                    decision_path,
+                                };
+                                if let Err(err) = client.submit_approval(&decision).await {
+                                    return self
+                                        .write_mizan_rpc_error(writer, request_id, &err)
+                                        .await;
+                                }
+                                let next_status = if approved {
+                                    acp::ToolCallStatus::Completed
+                                } else {
+                                    acp::ToolCallStatus::Failed
+                                };
+                                self.record_workflow_step(
+                                    session_key,
+                                    MizanWorkflowStep {
+                                        stage: MizanWorkflowStage::Izn,
+                                        label: format!("Approval resolved: {tool_name}"),
+                                        detail: None,
+                                        status: if approved { "completed" } else { "denied" }
+                                            .to_string(),
+                                    },
+                                );
+                                let resolved_update = acp::ToolCallUpdate::new(
+                                    call_id,
+                                    acp::ToolCallUpdateFields::new().status(next_status),
+                                );
+                                write_notification(
+                                    writer,
+                                    "session/update",
+                                    acp::SessionNotification::new(
+                                        acp_session_id.clone(),
+                                        acp::SessionUpdate::ToolCallUpdate(resolved_update),
+                                    ),
+                                )
+                                .await?;
+                            }
+                            Ok(PermissionWaitOutcome::Cancelled) => {
+                                let decision = MizanApprovalDecision {
+                                    approval_id,
+                                    session_id: session_key.to_string(),
+                                    approved: false,
+                                    option_id: "cancelled".to_string(),
+                                    decision_path,
+                                };
+                                if let Err(err) = client.submit_approval(&decision).await {
+                                    tracing::warn!(%err, "failed posting cancelled approval decision");
+                                }
+                                if let Err(err) = client.stop_session(session_key).await {
+                                    tracing::warn!(%err, "failed stopping Mizan session after permission cancel");
+                                }
+                                return write_result(
+                                    writer,
+                                    request_id,
+                                    acp::PromptResponse::new(acp::StopReason::Cancelled),
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                return self.write_mizan_rpc_error(writer, request_id, &err).await;
+                            }
+                        }
+                    }
+                    MizanSseEvent::Error { message, .. } => {
+                        let err = MizanError::StreamProtocol { detail: message };
+                        return self.write_mizan_rpc_error(writer, request_id, &err).await;
+                    }
+                    MizanSseEvent::Done {
+                        stop_reason,
+                        final_text,
+                        attestation,
+                    } => {
+                        self.record_attestation(session_key, &attestation);
+                        if !streamed_any_chunk
+                            && let Some(text) = final_text
+                            && !text.is_empty()
+                        {
+                            let notification = acp::SessionNotification::new(
+                                acp_session_id.clone(),
+                                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                                    text.into(),
+                                )),
+                            );
+                            write_notification(writer, "session/update", notification).await?;
+                        }
+                        if let Some(meta) = attestation.to_acp_meta() {
+                            let notification =
+                                acp::SessionNotification::new(
+                                    acp_session_id.clone(),
+                                    acp::SessionUpdate::SessionInfoUpdate(
+                                        acp::SessionInfoUpdate::new(),
+                                    ),
+                                )
+                                .meta(meta);
+                            write_notification(writer, "session/update", notification).await?;
+                        }
+                        let reason = match stop_reason.as_deref() {
+                            Some("cancelled") => acp::StopReason::Cancelled,
+                            _ => acp::StopReason::EndTurn,
+                        };
+                        return write_result(writer, request_id, acp::PromptResponse::new(reason))
+                            .await;
+                    }
+                },
+            }
+        }
+    }
+
+    async fn wait_for_permission_response<R: AsyncBufRead + Unpin>(
+        &mut self,
+        perm_req_id: &serde_json::Value,
+        session_key: &str,
+        timeout: std::time::Duration,
+        reader: &mut R,
+    ) -> Result<PermissionWaitOutcome, MizanError> {
+        let mut deferred = VecDeque::new();
+        while let Some(msg) = self.pending_inbound.pop_front() {
+            if let Some(outcome) = try_match_permission_message(&msg, perm_req_id, session_key)? {
+                while let Some(rem) = self.pending_inbound.pop_front() {
+                    deferred.push_back(rem);
+                }
+                self.pending_inbound = deferred;
+                return Ok(outcome);
+            }
+            deferred.push_back(msg);
+        }
+        self.pending_inbound = deferred;
+
+        let mut line = String::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            line.clear();
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(MizanError::Timeout {
+                    endpoint: "session/request_permission".to_string(),
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            let remaining = deadline - now;
+            let bytes = match tokio::time::timeout(remaining, reader.read_line(&mut line)).await {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(err)) => {
+                    return Err(MizanError::StreamProtocol {
+                        detail: format!("stdin read failed awaiting permission: {err}"),
+                    });
+                }
+                Err(_) => {
+                    return Err(MizanError::Timeout {
+                        endpoint: "session/request_permission".to_string(),
+                        timeout_ms: timeout.as_millis() as u64,
+                    });
+                }
+            };
+            if bytes == 0 {
+                return Err(MizanError::StreamProtocol {
+                    detail: "client closed stream before answering permission request".to_string(),
+                });
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<InboundMessage>(trimmed) else {
+                continue;
+            };
+            if let Some(outcome) = try_match_permission_message(&msg, perm_req_id, session_key)? {
+                return Ok(outcome);
+            }
+            self.pending_inbound.push_back(msg);
+        }
+    }
+
+    async fn resolve_provider_api_key(
+        &self,
+        required: bool,
+    ) -> Result<Option<String>, RouterError> {
+        let provider_name = self.config.model.provider.as_str();
+        let service = self.config.model.keychain_service.as_str();
+        let account = self.config.model.resolved_account();
+
+        if let Some(vault) = self.local_vault.as_ref() {
+            let store = VerifiedCredentialStore::new(vault.clone());
+            if let Some(secret) = store.read(service, account)?
+                && !secret.trim().is_empty()
+            {
+                return Ok(Some(secret));
+            }
+        }
+
+        if let Some(vault_path) = self.config.model.vault_path.as_ref()
+            && vault_path.is_file()
+            && let Ok(passphrase) = std::env::var("BARQ_VAULT_PASSPHRASE")
+            && !passphrase.is_empty()
+        {
+            let store =
+                VerifiedCredentialStore::new(LocalVaultFallback::open(vault_path, &passphrase));
+            if let Some(secret) = store.read(service, account)?
+                && !secret.trim().is_empty()
+            {
+                return Ok(Some(secret));
+            }
+        }
+
+        match self.keychain.read(service, account).await {
+            Ok(Some(secret)) if !secret.trim().is_empty() => Ok(Some(secret)),
+            Ok(_) => {
+                if required {
+                    Err(RouterError::MissingApiKey {
+                        provider: provider_name.to_string(),
+                        detail: format!(
+                            "no API key configured in keychain or vault (service='{service}', account='{account}')"
+                        ),
+                    })
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(RouterError::KeychainVerificationFailed { detail, .. }) => {
+                if required {
+                    Err(RouterError::MissingApiKey {
+                        provider: provider_name.to_string(),
+                        detail: format!(
+                            "no API key available in keychain or vault (service='{service}', account='{account}'): {detail}"
+                        ),
+                    })
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn dispatch_model_prompt(
+        &mut self,
+        session_id: &str,
+        repo_root: &Path,
+        user_prompt: &str,
+    ) -> Result<ChatCompletionResponse, RouterError> {
+        let provider = self.config.model.provider;
+        let endpoint = self.config.model.resolved_endpoint().to_string();
+        let model_id = self.config.model.resolved_model_id().to_string();
+        let air_gapped = self.config.model.air_gapped;
+
+        let system_prefix = self.build_model_system_prefix(session_id, repo_root);
+
+        match provider {
+            ConfiguredProvider::Local => {
+                let api_key = self.resolve_provider_api_key(false).await?;
+                let mut client = OpenAiCompatHttpClient::new(endpoint)?;
+                if let Some(key) = api_key {
+                    client = client.with_api_key(key);
+                }
+                let router = UnifiedModelRouter {
+                    air_gapped,
+                    local_client: Some(client),
+                    openai_client: None,
+                    anthropic_client: None,
+                };
+                let route = ModelRoute {
+                    role: WorkloadRole::AirGappedLocal,
+                    provider: ProviderKind::Local,
+                    model_id,
+                    allow_weak_retry: false,
+                };
+                router
+                    .dispatch_route(
+                        &route,
+                        "acp_prompt",
+                        &system_prefix,
+                        user_prompt,
+                        &mut self.budget_breaker,
+                    )
+                    .await
+            }
+            ConfiguredProvider::Anthropic => {
+                if air_gapped {
+                    return Err(RouterError::AirGappedEgressDenied {
+                        provider: "Anthropic".to_string(),
+                    });
+                }
+                let api_key = self.resolve_provider_api_key(true).await?.ok_or_else(|| {
+                    RouterError::MissingApiKey {
+                        provider: "anthropic".to_string(),
+                        detail: "empty API key returned".to_string(),
+                    }
+                })?;
+                let anthropic_client = AnthropicCompatHttpClient::new(endpoint, api_key);
+                let router = UnifiedModelRouter {
+                    air_gapped: false,
+                    local_client: None,
+                    openai_client: None,
+                    anthropic_client: Some(anthropic_client),
+                };
+                let route = ModelRoute {
+                    role: WorkloadRole::DeepPlanning,
+                    provider: ProviderKind::Anthropic,
+                    model_id,
+                    allow_weak_retry: false,
+                };
+                router
+                    .dispatch_route(
+                        &route,
+                        "acp_prompt",
+                        &system_prefix,
+                        user_prompt,
+                        &mut self.budget_breaker,
+                    )
+                    .await
+            }
+            ConfiguredProvider::OpenAi => {
+                if air_gapped {
+                    return Err(RouterError::AirGappedEgressDenied {
+                        provider: "OpenAi".to_string(),
+                    });
+                }
+                let api_key = self.resolve_provider_api_key(true).await?.ok_or_else(|| {
+                    RouterError::MissingApiKey {
+                        provider: "openai".to_string(),
+                        detail: "empty API key returned".to_string(),
+                    }
+                })?;
+                let openai_client = OpenAiCompatHttpClient::new(endpoint)?.with_api_key(api_key);
+                let router = UnifiedModelRouter {
+                    air_gapped: false,
+                    local_client: None,
+                    openai_client: Some(openai_client),
+                    anthropic_client: None,
+                };
+                let route = ModelRoute {
+                    role: WorkloadRole::FastApply,
+                    provider: ProviderKind::OpenAi,
+                    model_id,
+                    allow_weak_retry: false,
+                };
+                router
+                    .dispatch_route(
+                        &route,
+                        "acp_prompt",
+                        &system_prefix,
+                        user_prompt,
+                        &mut self.budget_breaker,
+                    )
+                    .await
+            }
+        }
+    }
+
+    fn build_model_system_prefix(&self, session_id: &str, repo_root: &Path) -> String {
+        let mut sections = vec![format!(
+            "You are Barq, a deterministic Rust agentic coding assistant operating in workspace '{}'. Follow AGENTS.md rules and verify every claim with evidence.",
+            repo_root.display()
+        )];
+
+        if let Some(state) = self.sessions.get(session_id) {
+            if let Some(session_start) = state.session_start.as_ref()
+                && !session_start.rendered_prompt_block.trim().is_empty()
+            {
+                sections.push(session_start.rendered_prompt_block.clone());
+            }
+            if !state.pending_steers.is_empty() {
+                sections.push(format!(
+                    "Active session steers:\n- {}",
+                    state.pending_steers.join("\n- ")
+                ));
+            }
+        }
+
+        if let Ok(repo_steers) = load_repo_steers(repo_root)
+            && !repo_steers.is_empty()
+        {
+            sections.push(format!(
+                "Repository steers:\n- {}",
+                repo_steers.join("\n- ")
+            ));
+        }
+
+        sections.join("\n\n")
     }
 
     async fn execute_prompt_command(
@@ -571,6 +1577,33 @@ impl AcpServer {
             return Ok(serde_json::to_string_pretty(&report)?);
         }
 
+        if let Some(symbol) = trimmed.strip_prefix("/implementations ") {
+            let db_path = repo_root.join(".barq").join("codegraph.sqlite");
+            let graph = CodeGraph::open_file(&db_path)?;
+            let implementations = graph.go_to_implementation(symbol.trim())?;
+            return Ok(serde_json::to_string_pretty(&implementations)?);
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("/record-coverage ") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            let symbol = parts.next().map(str::trim).filter(|val| !val.is_empty());
+            let test_file = parts.next().map(str::trim).filter(|val| !val.is_empty());
+            let (Some(symbol), Some(test_file)) = (symbol, test_file) else {
+                return Err(BridgeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: /record-coverage <symbol> <test_file>",
+                )));
+            };
+            let db_path = repo_root.join(".barq").join("codegraph.sqlite");
+            let graph = CodeGraph::open_file(&db_path)?;
+            graph.record_test_coverage(symbol, test_file)?;
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "recorded": true,
+                "symbol": symbol,
+                "test_file": test_file,
+            }))?);
+        }
+
         if let Some(query) = trimmed.strip_prefix("/code-search ") {
             let db_path = repo_root.join(".barq").join("codegraph.sqlite");
             let graph = CodeGraph::open_file(&db_path)?;
@@ -634,30 +1667,46 @@ impl AcpServer {
                 .get(session_id)
                 .map(|state| state.pending_steers.clone())
                 .unwrap_or_default();
-            let snapshot = build_cockpit_snapshot(
+            let mut snapshot = build_cockpit_snapshot(
                 repo_root,
                 &self.budget_breaker,
                 &self.cache_auditor,
                 pending_steers,
             )
             .await?;
+            snapshot.mizan_attestation = self
+                .sessions
+                .get(session_id)
+                .and_then(|state| state.last_attestation.clone())
+                .or_else(|| self.last_attestation.clone())
+                .filter(|att| !att.is_empty());
+            snapshot.workflow_steps = self
+                .sessions
+                .get(session_id)
+                .map(|state| state.workflow_steps.clone())
+                .filter(|steps| !steps.is_empty())
+                .unwrap_or_else(|| self.last_workflow_steps.clone());
             return Ok(serde_json::to_string_pretty(&snapshot)?);
         }
 
         if lower == "/steer" || lower.starts_with("/steer ") {
             let instruction = trimmed.get(6..).unwrap_or_default().trim();
             let queued = !instruction.is_empty();
+            if queued {
+                append_repo_steer(repo_root, instruction)?;
+            }
             let pending_steers = if let Some(state) = self.sessions.get_mut(session_id) {
-                if queued {
+                if queued
+                    && !state
+                        .pending_steers
+                        .iter()
+                        .any(|existing| existing == instruction)
+                {
                     state.pending_steers.push(instruction.to_string());
                 }
                 state.pending_steers.clone()
             } else {
-                let mut steers = Vec::new();
-                if queued {
-                    steers.push(instruction.to_string());
-                }
-                steers
+                load_repo_steers(repo_root)?
             };
             return Ok(serde_json::to_string_pretty(&serde_json::json!({
                 "queued": queued,
@@ -833,6 +1882,8 @@ impl AcpServer {
                 "/codegraph-index",
                 "/atlas-has <symbol>",
                 "/impact <symbol>",
+                "/implementations <symbol>",
+                "/record-coverage <symbol> <test_file>",
                 "/code-search <query>",
                 "/hashline-render <relative_path>",
                 "/edit-route <rename|patch|refactor> <tokens> <lines>",
@@ -861,6 +1912,47 @@ impl AcpServer {
     }
 }
 
+pub fn append_repo_steer(repo_root: &Path, instruction: &str) -> Result<usize, BridgeError> {
+    let trimmed = instruction.trim();
+    if trimmed.is_empty() {
+        return Ok(load_repo_steers(repo_root)?.len());
+    }
+    let barq_dir = repo_root.join(".barq");
+    std::fs::create_dir_all(&barq_dir)?;
+    let steers_path = barq_dir.join("steers.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&steers_path)?;
+    let entry = serde_json::json!({ "instruction": trimmed });
+    use std::io::Write as _;
+    writeln!(file, "{}", serde_json::to_string(&entry)?)?;
+    Ok(load_repo_steers(repo_root)?.len())
+}
+
+pub fn load_repo_steers(repo_root: &Path) -> Result<Vec<String>, BridgeError> {
+    let steers_path = repo_root.join(".barq").join("steers.jsonl");
+    if !steers_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(&steers_path)?;
+    let mut steers = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: serde_json::Value = serde_json::from_str(trimmed)?;
+        if let Some(instruction) = parsed.get("instruction").and_then(|val| val.as_str()) {
+            let text = instruction.trim();
+            if !text.is_empty() {
+                steers.push(text.to_string());
+            }
+        }
+    }
+    Ok(steers)
+}
+
 pub async fn build_cockpit_snapshot(
     repo_root: &Path,
     budget_breaker: &HardBudgetBreaker,
@@ -872,6 +1964,15 @@ pub async fn build_cockpit_snapshot(
     let worktrees = list_repo_worktrees(repo_root).await;
     let sandbox_available = probe_sandbox_support().available;
     let cache_hit_ratio = cache_auditor.report().hit_ratio;
+    let mut combined_steers = load_repo_steers(repo_root)?;
+    for steer in pending_steers {
+        if !combined_steers.iter().any(|existing| existing == &steer) {
+            combined_steers.push(steer);
+        }
+    }
+    let dhikr_memory_enabled = BarqMemory::for_repo(repo_root)
+        .is_memory_enabled()
+        .unwrap_or(true);
     let control_state = if budget_breaker.check_before_dispatch(0.0).is_err() {
         "stopped_by_budget"
     } else {
@@ -888,10 +1989,13 @@ pub async fn build_cockpit_snapshot(
         thinking_tokens: budget_breaker.total_thinking_tokens,
         worktrees,
         conflicts,
-        pending_steers,
+        pending_steers: combined_steers,
         sandbox_available,
         ledger_ok: ledger_report.ok,
         control_state,
+        mizan_attestation: None,
+        workflow_steps: Vec::new(),
+        dhikr_memory_enabled,
     })
 }
 
@@ -1066,16 +2170,65 @@ async fn write_result<W: AsyncWrite + Unpin, T: Serialize>(
     Ok(())
 }
 
+fn classify_router_error(error: &RouterError) -> (i64, &'static str) {
+    match error {
+        RouterError::MissingApiKey { .. } => (-32001, "missing_api_key"),
+        RouterError::BudgetExceeded { .. } => (-32002, "budget_exceeded"),
+        RouterError::AirGappedEgressDenied { .. } => (-32003, "air_gapped_egress_denied"),
+        RouterError::TlsError { .. } => (-32004, "tls_error"),
+        RouterError::InsecureRemoteEndpoint { .. } => (-32005, "insecure_remote_endpoint"),
+        RouterError::KeychainVerificationFailed { .. } => (-32006, "keychain_verification_failed"),
+        RouterError::HttpStatus { .. } => (-32007, "http_status_error"),
+        _ => (-32010, "model_dispatch_failed"),
+    }
+}
+
+fn split_stream_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let chunk_limit = max_chars.max(1);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        current.push(ch);
+        count += 1;
+        if count >= chunk_limit {
+            chunks.push(std::mem::take(&mut current));
+            count = 0;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 async fn write_error<W: AsyncWrite + Unpin>(
     writer: &mut W,
     request_id: &serde_json::Value,
     code: i64,
     message: String,
 ) -> Result<(), BridgeError> {
+    write_error_with_data(writer, request_id, code, message, None).await
+}
+
+async fn write_error_with_data<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    request_id: &serde_json::Value,
+    code: i64,
+    message: String,
+    data: Option<serde_json::Value>,
+) -> Result<(), BridgeError> {
     let envelope = OutboundError {
         jsonrpc: "2.0",
         id: request_id,
-        error: JsonRpcErrorBody { code, message },
+        error: JsonRpcErrorBody {
+            code,
+            message,
+            data,
+        },
     };
     let mut encoded = serde_json::to_string(&envelope)?;
     encoded.push('\n');
@@ -1099,6 +2252,106 @@ async fn write_notification<W: AsyncWrite + Unpin, T: Serialize>(
     writer.write_all(encoded.as_bytes()).await?;
     writer.flush().await?;
     Ok(())
+}
+
+async fn write_request<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    request_id: serde_json::Value,
+    method: &str,
+    params: T,
+) -> Result<(), BridgeError> {
+    let envelope = OutboundRequest {
+        jsonrpc: "2.0",
+        id: request_id,
+        method,
+        params,
+    };
+    let mut encoded = serde_json::to_string(&envelope)?;
+    encoded.push('\n');
+    writer.write_all(encoded.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+enum EitherStreamOrInbound {
+    Stream(Result<Option<MizanSseEvent>, MizanError>),
+    Inbound(Result<usize, std::io::Error>),
+}
+
+enum PermissionWaitOutcome {
+    Decided { approved: bool, option_id: String },
+    Cancelled,
+}
+
+fn try_match_permission_message(
+    msg: &InboundMessage,
+    perm_req_id: &serde_json::Value,
+    session_key: &str,
+) -> Result<Option<PermissionWaitOutcome>, MizanError> {
+    if msg.method.as_deref() == Some("session/cancel")
+        && let Ok(cancel) = serde_json::from_value::<acp::CancelNotification>(msg.params.clone())
+        && cancel.session_id.0.as_ref() == session_key
+    {
+        return Ok(Some(PermissionWaitOutcome::Cancelled));
+    }
+
+    if msg.id.as_ref() != Some(perm_req_id) || msg.method.is_some() {
+        return Ok(None);
+    }
+
+    if let Some(err) = msg.error.as_ref() {
+        return Err(MizanError::StreamProtocol {
+            detail: format!("permission request rejected by client: {err}"),
+        });
+    }
+
+    let Some(result_val) = msg.result.clone() else {
+        return Ok(Some(PermissionWaitOutcome::Cancelled));
+    };
+
+    let parsed: acp::RequestPermissionResponse =
+        serde_json::from_value(result_val).map_err(|err| MizanError::StreamProtocol {
+            detail: format!("invalid RequestPermissionResponse payload: {err}"),
+        })?;
+
+    match parsed.outcome {
+        acp::RequestPermissionOutcome::Cancelled => Ok(Some(PermissionWaitOutcome::Cancelled)),
+        acp::RequestPermissionOutcome::Selected(selected) => {
+            let option_id = selected.option_id.0.to_string();
+            let approved = matches!(option_id.as_str(), "allow_once" | "allow_always");
+            Ok(Some(PermissionWaitOutcome::Decided {
+                approved,
+                option_id,
+            }))
+        }
+        _ => Ok(Some(PermissionWaitOutcome::Cancelled)),
+    }
+}
+
+fn mizan_session_mode_state(current_mode: MizanMode) -> acp::SessionModeState {
+    let available = MizanMode::all()
+        .into_iter()
+        .map(|mode| {
+            acp::SessionMode::new(mode.as_str(), mode.display_name())
+                .description(mode.description().to_string())
+        })
+        .collect();
+    acp::SessionModeState::new(current_mode.as_str(), available)
+}
+
+fn mizan_session_config_options(current_mode: MizanMode) -> Vec<acp::SessionConfigOption> {
+    let options = MizanMode::all()
+        .into_iter()
+        .map(|mode| {
+            acp::SessionConfigSelectOption::new(mode.as_str(), mode.display_name())
+                .description(mode.description().to_string())
+        })
+        .collect::<Vec<_>>();
+    vec![
+        acp::SessionConfigOption::select("mode", "Mode", current_mode.as_str(), options)
+            .description("Mizan harness execution mode (auto, auto_edits, ask, plan)")
+            .category(acp::SessionConfigOptionCategory::Mode),
+    ]
 }
 
 #[cfg(test)]
@@ -1127,6 +2380,7 @@ mod tests {
         for spec in &mut config.subprocesses {
             spec.enabled = false;
         }
+        config.mizan.enabled = false;
         let mut server = AcpServer::new(config).expect("acp server");
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -1284,6 +2538,7 @@ mod tests {
         for spec in &mut config.subprocesses {
             spec.enabled = false;
         }
+        config.mizan.enabled = false;
         let mut server = AcpServer::new(config).expect("acp server");
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
@@ -1388,6 +2643,7 @@ mod tests {
         for spec in &mut config.subprocesses {
             spec.enabled = false;
         }
+        config.mizan.enabled = false;
         let mut server = AcpServer::new(config).expect("acp server");
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
@@ -1536,6 +2792,7 @@ mod tests {
         for spec in &mut config.subprocesses {
             spec.enabled = false;
         }
+        config.mizan.enabled = false;
         let mut server = AcpServer::new(config).expect("acp server");
         let repo_buf = repo_root.to_path_buf();
 
@@ -1618,5 +2875,1287 @@ mod tests {
         assert_eq!(resolve_json["resolved_count"], 1);
         assert_eq!(resolve_json["remaining_conflicts"], 0);
         assert_eq!(resolve_json["winning_value"], "modern mode");
+    }
+
+    async fn read_http_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> (String, String, serde_json::Value) {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = socket.read(&mut tmp).await.expect("read req");
+            assert!(n > 0, "unexpected EOF reading headers");
+            buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let first_line = header_str.lines().next().unwrap_or_default().to_string();
+        let content_length = header_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        while buf.len() < header_end + 4 + content_length {
+            let n = socket.read(&mut tmp).await.expect("read body");
+            assert!(n > 0, "unexpected EOF reading body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        let body_json: serde_json::Value =
+            serde_json::from_slice(&buf[header_end + 4..header_end + 4 + content_length])
+                .expect("valid request JSON");
+        (first_line, header_str, body_json)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_non_slash_prompt_streams_mock_local_model_and_preserves_slash_commands() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock local model server");
+        let addr = listener.local_addr().expect("local addr");
+        let endpoint = format!("http://{addr}");
+
+        let model_reply = "Hello from Barq local agent! Verified clean response chunking.";
+        let server_handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let (first_line, _headers, req_body) = read_http_request(&mut socket).await;
+            assert!(first_line.starts_with("POST /v1/chat/completions "));
+            assert_eq!(req_body["model"], "qwen3-32b-local");
+            assert_eq!(
+                req_body["messages"][1]["content"],
+                "Explain crates/barq_bridge"
+            );
+
+            let resp_json = serde_json::json!({
+                "model": "qwen3-32b-local",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": model_reply,
+                    }
+                }],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 24,
+                    "prompt_tokens_details": { "cached_tokens": 40 },
+                    "completion_tokens_details": { "reasoning_tokens": 8 }
+                }
+            });
+            let body = serde_json::to_vec(&resp_json).expect("serialize");
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(headers.as_bytes()).await.expect("write");
+            socket.write_all(&body).await.expect("write");
+            socket.shutdown().await.expect("shutdown");
+        });
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut config = BridgeConfig::default_for_repo(temp_dir.path());
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        config.mizan.enabled = false;
+        config.model.provider = ConfiguredProvider::Local;
+        config.model.model_id = "qwen3-32b-local".to_string();
+        config.model.endpoint = Some(endpoint);
+        config.model.stream_chunk_chars = 16;
+
+        let mut server = AcpServer::new(config).expect("acp server");
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let acp_task = tokio::spawn(async move {
+            server
+                .serve(BufReader::new(server_read), server_write)
+                .await
+                .expect("server finishes cleanly");
+        });
+        let mut client_lines = BufReader::new(client_read).lines();
+
+        let new_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": acp::NewSessionRequest::new(temp_dir.path().to_path_buf()),
+        });
+        client_write
+            .write_all(format!("{new_req}\n").as_bytes())
+            .await
+            .expect("write session/new");
+        let new_line = client_lines.next_line().await.expect("read").expect("line");
+        let new_json: serde_json::Value = serde_json::from_str(&new_line).expect("json");
+        let session_id: acp::SessionId =
+            serde_json::from_value(new_json["result"]["sessionId"].clone()).expect("session id");
+
+        // Non-slash prompt dispatches to model and streams multiple chunks.
+        let chat_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(
+                session_id.clone(),
+                vec!["Explain crates/barq_bridge".into()],
+            ),
+        });
+        client_write
+            .write_all(format!("{chat_req}\n").as_bytes())
+            .await
+            .expect("write chat prompt");
+
+        let mut assembled = String::new();
+        let mut chunk_count = 0usize;
+        let final_response: serde_json::Value = loop {
+            let raw = client_lines.next_line().await.expect("read").expect("line");
+            let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+            if parsed.get("method").and_then(|val| val.as_str()) == Some("session/update") {
+                let text = parsed["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .expect("chunk text");
+                assembled.push_str(text);
+                chunk_count += 1;
+            } else {
+                break parsed;
+            }
+        };
+        assert!(
+            chunk_count > 1,
+            "expected multiple streamed chunks, got {chunk_count}"
+        );
+        assert_eq!(assembled, model_reply);
+        assert_eq!(final_response["id"], 2);
+        assert_eq!(final_response["result"]["stopReason"], "end_turn");
+
+        // Slash command continues working unchanged after non-slash model turn, and sees recorded usage.
+        let budget_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id, vec!["/budget-status".into()]),
+        });
+        client_write
+            .write_all(format!("{budget_req}\n").as_bytes())
+            .await
+            .expect("write budget prompt");
+        let budget_notif = client_lines.next_line().await.expect("read").expect("line");
+        let budget_notif_json: serde_json::Value =
+            serde_json::from_str(&budget_notif).expect("parse budget notif");
+        let budget_text = budget_notif_json["params"]["update"]["content"]["text"]
+            .as_str()
+            .expect("budget text");
+        let budget_payload: serde_json::Value =
+            serde_json::from_str(budget_text).expect("parse budget json");
+        assert_eq!(budget_payload["budget"]["turns_recorded"], 1);
+        assert_eq!(budget_payload["budget"]["total_thinking_tokens"], 8);
+        let budget_resp_raw = client_lines.next_line().await.expect("read").expect("line");
+        let budget_resp: serde_json::Value =
+            serde_json::from_str(&budget_resp_raw).expect("parse budget resp");
+        assert_eq!(budget_resp["id"], 3);
+        assert_eq!(budget_resp["result"]["stopReason"], "end_turn");
+
+        client_write.shutdown().await.expect("shutdown");
+        drop(client_write);
+        drop(client_lines);
+        acp_task.await.expect("acp server completes");
+        server_handle.await.expect("mock model completes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_non_slash_prompt_reads_key_from_vault_and_fails_loud_when_missing() {
+        // Part 1: Missing key returns typed MissingApiKey JSON-RPC error without panic or fake EndTurn.
+        let temp_missing = TempDir::new().expect("temp missing");
+        let mut config_missing = BridgeConfig::default_for_repo(temp_missing.path());
+        for spec in &mut config_missing.subprocesses {
+            spec.enabled = false;
+        }
+        config_missing.mizan.enabled = false;
+        config_missing.model.provider = ConfiguredProvider::Anthropic;
+        // Point OS keychain to an isolated nonexistent binary so no host keychain secrets interfere.
+        let isolated_keychain =
+            AsyncOsKeychain::with_binary(temp_missing.path().join("nonexistent-keychain-cli"));
+        let mut server_missing = AcpServer::new(config_missing)
+            .expect("acp server")
+            .with_os_keychain(isolated_keychain);
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let missing_task = tokio::spawn(async move {
+            server_missing
+                .serve(BufReader::new(server_read), server_write)
+                .await
+                .expect("server completes cleanly");
+        });
+        let mut client_lines = BufReader::new(client_read).lines();
+
+        let new_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": acp::NewSessionRequest::new(temp_missing.path().to_path_buf()),
+        });
+        client_write
+            .write_all(format!("{new_req}\n").as_bytes())
+            .await
+            .expect("write session/new");
+        let new_line = client_lines.next_line().await.expect("read").expect("line");
+        let new_json: serde_json::Value = serde_json::from_str(&new_line).expect("json");
+        let session_id: acp::SessionId =
+            serde_json::from_value(new_json["result"]["sessionId"].clone()).expect("session id");
+
+        let prompt_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id.clone(), vec!["Write a Rust parser".into()]),
+        });
+        client_write
+            .write_all(format!("{prompt_req}\n").as_bytes())
+            .await
+            .expect("write prompt");
+        let err_raw = client_lines.next_line().await.expect("read").expect("line");
+        let err_json: serde_json::Value = serde_json::from_str(&err_raw).expect("parse error");
+        assert_eq!(err_json["id"], 2);
+        assert!(err_json.get("result").is_none());
+        assert_eq!(err_json["error"]["code"], -32001);
+        assert_eq!(err_json["error"]["data"]["kind"], "missing_api_key");
+        assert_eq!(err_json["error"]["data"]["provider"], "anthropic");
+
+        // Slash command still succeeds after a typed MissingApiKey error.
+        let status_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id, vec!["/status".into()]),
+        });
+        client_write
+            .write_all(format!("{status_req}\n").as_bytes())
+            .await
+            .expect("write status");
+        let status_notif = client_lines.next_line().await.expect("read").expect("line");
+        assert!(status_notif.contains("barq-daemon"));
+        let status_resp = client_lines.next_line().await.expect("read").expect("line");
+        assert!(status_resp.contains("end_turn"));
+
+        client_write.shutdown().await.expect("shutdown");
+        drop(client_write);
+        drop(client_lines);
+        missing_task.await.expect("missing key server finishes");
+
+        // Part 2: Vault-backed Anthropic key dispatches cleanly to Anthropic endpoint and streams chunks.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock anthropic");
+        let addr = listener.local_addr().expect("local addr");
+        let endpoint = format!("http://{addr}");
+        let server_handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let (first_line, headers, _req_body) = read_http_request(&mut socket).await;
+            assert!(first_line.starts_with("POST /v1/messages "));
+            let has_key = headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("x-api-key: sk-ant-vault-987"));
+            assert!(has_key, "missing x-api-key header in {headers}");
+
+            let resp_json = serde_json::json!({
+                "model": "claude-sonnet-4-20250514",
+                "content": [{ "type": "text", "text": "Anthropic vault-backed streamed answer." }],
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 30,
+                    "cache_read_input_tokens": 300,
+                    "cache_creation_input_tokens": 50
+                }
+            });
+            let body = serde_json::to_vec(&resp_json).expect("serialize");
+            let resp_headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket
+                .write_all(resp_headers.as_bytes())
+                .await
+                .expect("write");
+            socket.write_all(&body).await.expect("write");
+            socket.shutdown().await.expect("shutdown");
+        });
+
+        let temp_vault = TempDir::new().expect("temp vault");
+        let vault = LocalVaultFallback::open(temp_vault.path().join("vault.json"), "test-pass");
+        let mut cred_store = VerifiedCredentialStore::new(vault.clone());
+        cred_store
+            .store_and_verify("barq", "anthropic_api_key", "sk-ant-vault-987")
+            .expect("store key");
+
+        let mut config_ok = BridgeConfig::default_for_repo(temp_vault.path());
+        for spec in &mut config_ok.subprocesses {
+            spec.enabled = false;
+        }
+        config_ok.mizan.enabled = false;
+        config_ok.model.provider = ConfiguredProvider::Anthropic;
+        config_ok.model.endpoint = Some(endpoint);
+        config_ok.model.stream_chunk_chars = 15;
+        let mut server_ok = AcpServer::new(config_ok)
+            .expect("acp server")
+            .with_local_vault(vault);
+
+        let (client_io2, server_io2) = tokio::io::duplex(64 * 1024);
+        let (server_read2, server_write2) = tokio::io::split(server_io2);
+        let (client_read2, mut client_write2) = tokio::io::split(client_io2);
+        let ok_task = tokio::spawn(async move {
+            server_ok
+                .serve(BufReader::new(server_read2), server_write2)
+                .await
+                .expect("ok server completes");
+        });
+        let mut client_lines2 = BufReader::new(client_read2).lines();
+
+        let new_req2 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/new",
+            "params": acp::NewSessionRequest::new(temp_vault.path().to_path_buf()),
+        });
+        client_write2
+            .write_all(format!("{new_req2}\n").as_bytes())
+            .await
+            .expect("write session/new");
+        let new_line2 = client_lines2
+            .next_line()
+            .await
+            .expect("read")
+            .expect("line");
+        let new_json2: serde_json::Value = serde_json::from_str(&new_line2).expect("json");
+        let session_id2: acp::SessionId =
+            serde_json::from_value(new_json2["result"]["sessionId"].clone()).expect("session id");
+
+        let prompt_req2 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id2, vec!["Summarize status".into()]),
+        });
+        client_write2
+            .write_all(format!("{prompt_req2}\n").as_bytes())
+            .await
+            .expect("write prompt");
+
+        let mut streamed = String::new();
+        let resp2: serde_json::Value = loop {
+            let raw = client_lines2
+                .next_line()
+                .await
+                .expect("read")
+                .expect("line");
+            let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
+            if parsed.get("method").and_then(|val| val.as_str()) == Some("session/update") {
+                let text = parsed["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .expect("chunk text");
+                assert!(!text.contains("sk-ant-vault-987"));
+                streamed.push_str(text);
+            } else {
+                break parsed;
+            }
+        };
+        assert_eq!(streamed, "Anthropic vault-backed streamed answer.");
+        assert_eq!(resp2["id"], 11);
+        assert_eq!(resp2["result"]["stopReason"], "end_turn");
+
+        client_write2.shutdown().await.expect("shutdown");
+        drop(client_write2);
+        drop(client_lines2);
+        ok_task.await.expect("ok server finishes");
+        server_handle.await.expect("mock anthropic completes");
+    }
+
+    #[tokio::test]
+    async fn mizan_acp_stream_happy_path_carries_attestation_only_when_provided() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Mutex;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mizan");
+        let addr = listener.local_addr().expect("addr");
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let recorded_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let turn_srv = turn_counter.clone();
+        let paths_srv = recorded_paths.clone();
+
+        let mock_server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let (first_line, headers, parsed_req) = read_http_request(&mut socket).await;
+                paths_srv.lock().await.push(first_line.clone());
+                assert!(
+                    headers.lines().any(|line| line
+                        .eq_ignore_ascii_case("authorization: Bearer mizan-vault-key-001")),
+                    "missing bearer header in {headers}"
+                );
+                assert!(first_line.starts_with("POST /api/chat/stream "));
+                assert_eq!(parsed_req["permission_mode"], "ask");
+                assert!(
+                    parsed_req["content"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()),
+                    "expected non-empty content field in {parsed_req}"
+                );
+
+                let turn = turn_srv.fetch_add(1, Ordering::SeqCst);
+                let headers_out = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                socket
+                    .write_all(headers_out.as_bytes())
+                    .await
+                    .expect("write headers");
+
+                if turn == 0 {
+                    let sse = concat!(
+                        "event: fahm\ndata: {\"label\":\"Understanding repository scope\",\"status\":\"completed\"}\n\n",
+                        "event: tadbir\ndata: {\"label\":\"Planning bounded edits\",\"status\":\"running\"}\n\n",
+                        "data: {\"delta\":\"Mizan \"}\n\n",
+                        "data: {\"delta\":\"streamed.\"}\n\n",
+                        "event: attestation\ndata: {\"sakk_receipt\":{\"receipt_id\":\"sakk-42\",\"status\":\"verified\",\"sha256\":\"abcdef1234567890\",\"verified\":true},\"isnad_grade\":\"A\"}\n\n",
+                        "event: done\ndata: {\"stop_reason\":\"end_turn\"}\n\n"
+                    );
+                    socket.write_all(sse.as_bytes()).await.expect("write sse");
+                } else {
+                    let sse = concat!(
+                        "data: {\"delta\":\"Plain reply\"}\n\n",
+                        "event: done\ndata: {\"stop_reason\":\"end_turn\"}\n\n"
+                    );
+                    socket.write_all(sse.as_bytes()).await.expect("write sse 2");
+                }
+                socket.shutdown().await.expect("shutdown socket");
+            }
+        });
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let vault = LocalVaultFallback::open(temp_dir.path().join("vault.json"), "pass");
+        let mut cred_store = VerifiedCredentialStore::new(vault.clone());
+        cred_store
+            .store_and_verify("barq", "mizan_api_key", "mizan-vault-key-001")
+            .expect("store mizan key");
+
+        let mut config = BridgeConfig::default_for_repo(temp_dir.path());
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        config.mizan.enabled = true;
+        config.mizan.server_url = Some(format!("http://{addr}"));
+        let mut server = AcpServer::new(config)
+            .expect("acp server")
+            .with_local_vault(vault);
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let server_task = tokio::spawn(async move {
+            server
+                .serve(BufReader::new(server_read), server_write)
+                .await
+                .expect("server completes");
+        });
+        let mut lines = BufReader::new(client_read).lines();
+
+        // 1. session/new exposes all 4 modes
+        let new_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": acp::NewSessionRequest::new(temp_dir.path().to_path_buf()),
+        });
+        client_write
+            .write_all(format!("{new_req}\n").as_bytes())
+            .await
+            .expect("write new");
+        let new_resp: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                .expect("json");
+        let session_id: acp::SessionId =
+            serde_json::from_value(new_resp["result"]["sessionId"].clone()).expect("session id");
+        let modes = new_resp["result"]["modes"]["availableModes"]
+            .as_array()
+            .expect("modes");
+        let mode_ids: Vec<&str> = modes
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(mode_ids, vec!["auto", "auto_edits", "ask", "plan"]);
+
+        // 2. First prompt carries Sakk receipt + Isnad grade from SSE attestation
+        let p1 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id.clone(), vec!["Check repo".into()]),
+        });
+        client_write
+            .write_all(format!("{p1}\n").as_bytes())
+            .await
+            .expect("write p1");
+
+        let mut text = String::new();
+        let mut saw_attestation_meta = false;
+        let mut observed_thought_stages = Vec::new();
+        let p1_resp: serde_json::Value = loop {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                    .expect("json");
+            if parsed.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+                let update_kind = parsed["params"]["update"]["sessionUpdate"].as_str();
+                if update_kind == Some("agent_thought_chunk") {
+                    if let Some(stage) = parsed["params"]["_meta"]["mizan_step"]["stage"].as_str() {
+                        observed_thought_stages.push(stage.to_string());
+                    }
+                    continue;
+                }
+                if let Some(chunk) = parsed["params"]["update"]["content"]["text"].as_str() {
+                    text.push_str(chunk);
+                    assert!(parsed["params"].get("_meta").is_none());
+                }
+                if let Some(meta) = parsed["params"].get("_meta") {
+                    assert_eq!(meta["isnad_grade"], "A");
+                    assert_eq!(meta["sakk_receipt"]["receipt_id"], "sakk-42");
+                    saw_attestation_meta = true;
+                }
+            } else {
+                break parsed;
+            }
+        };
+        assert_eq!(text, "Mizan streamed.");
+        assert_eq!(observed_thought_stages, vec!["fahm", "tadbir"]);
+        assert!(saw_attestation_meta);
+        assert_eq!(p1_resp["result"]["stopReason"], "end_turn");
+
+        // 3. /cockpit-status slash command runs locally (0 extra HTTP calls) & surfaces badge
+        let slash_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id.clone(), vec!["/cockpit-status".into()]),
+        });
+        client_write
+            .write_all(format!("{slash_req}\n").as_bytes())
+            .await
+            .expect("write slash");
+        let mut slash_body = String::new();
+        let _slash_resp: serde_json::Value = loop {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                    .expect("json");
+            if parsed.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+                slash_body.push_str(
+                    parsed["params"]["update"]["content"]["text"]
+                        .as_str()
+                        .expect("slash chunk"),
+                );
+            } else {
+                break parsed;
+            }
+        };
+        let cockpit_json: serde_json::Value =
+            serde_json::from_str(&slash_body).expect("cockpit json");
+        assert_eq!(
+            cockpit_json["mizan_attestation"]["sakk_receipt"]["receipt_id"],
+            "sakk-42"
+        );
+        assert_eq!(cockpit_json["mizan_attestation"]["isnad_grade"], "A");
+        assert_eq!(cockpit_json["dhikr_memory_enabled"], true);
+        let step_stages: Vec<&str> = cockpit_json["workflow_steps"]
+            .as_array()
+            .expect("workflow_steps array")
+            .iter()
+            .filter_map(|step| step.get("stage").and_then(|v| v.as_str()))
+            .collect();
+        assert!(
+            step_stages.contains(&"fahm"),
+            "expected fahm in {step_stages:?}"
+        );
+        assert!(
+            step_stages.contains(&"tadbir"),
+            "expected tadbir in {step_stages:?}"
+        );
+        assert!(
+            step_stages.contains(&"sakk"),
+            "expected sakk in {step_stages:?}"
+        );
+
+        // 4. Second prompt without Sakk/Isnad in SSE NEVER invents metadata
+        let p2 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id, vec!["Second turn".into()]),
+        });
+        client_write
+            .write_all(format!("{p2}\n").as_bytes())
+            .await
+            .expect("write p2");
+        let mut p2_text = String::new();
+        let p2_resp: serde_json::Value = loop {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                    .expect("json");
+            if parsed.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+                assert!(
+                    parsed["params"].get("_meta").is_none(),
+                    "must never invent Sakk/Isnad metadata"
+                );
+                if let Some(chunk) = parsed["params"]["update"]["content"]["text"].as_str() {
+                    p2_text.push_str(chunk);
+                }
+            } else {
+                break parsed;
+            }
+        };
+        assert_eq!(p2_text, "Plain reply");
+        assert_eq!(p2_resp["result"]["stopReason"], "end_turn");
+
+        client_write.shutdown().await.expect("shutdown");
+        drop(client_write);
+        drop(lines);
+        server_task.await.expect("server done");
+        mock_server.await.expect("mock done");
+        assert_eq!(recorded_paths.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mizan_acp_approval_roundtrip_blocks_until_approve_and_denies_on_reject() {
+        use std::sync::Arc;
+        use tokio::sync::{Mutex, oneshot};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mizan");
+        let addr = listener.local_addr().expect("addr");
+        let decisions = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let decisions_srv = decisions.clone();
+
+        let (approve_tx, approve_rx) = oneshot::channel::<bool>();
+        let (deny_tx, deny_rx) = oneshot::channel::<bool>();
+        let approve_tx = Arc::new(Mutex::new(Some(approve_tx)));
+        let deny_tx = Arc::new(Mutex::new(Some(deny_tx)));
+
+        let mock_server = tokio::spawn(async move {
+            let approve_rx = Arc::new(Mutex::new(Some(approve_rx)));
+            let deny_rx = Arc::new(Mutex::new(Some(deny_rx)));
+            let mut handlers = Vec::new();
+
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let decisions_srv = decisions_srv.clone();
+                let approve_tx = approve_tx.clone();
+                let deny_tx = deny_tx.clone();
+                let approve_rx = approve_rx.clone();
+                let deny_rx = deny_rx.clone();
+                handlers.push(tokio::spawn(async move {
+                    let (first_line, _headers, parsed) = read_http_request(&mut socket).await;
+                    if first_line.starts_with("POST /api/chat/approvals/") {
+                        decisions_srv.lock().await.push(parsed.clone());
+                        let decision = parsed["decision"].as_str().expect("decision string");
+                        let approved = matches!(decision, "allow" | "always");
+                        let approval_id = first_line
+                            .strip_prefix("POST /api/chat/approvals/")
+                            .and_then(|rest| rest.split_whitespace().next())
+                            .expect("approval_id in path");
+                        if approval_id == "apr-allow" {
+                            if let Some(tx) = approve_tx.lock().await.take() {
+                                let _ = tx.send(approved);
+                            }
+                        } else if let Some(tx) = deny_tx.lock().await.take() {
+                            let _ = tx.send(approved);
+                        }
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        socket.write_all(resp.as_bytes()).await.expect("write ack");
+                        socket.shutdown().await.expect("shutdown ack");
+                    } else if first_line.starts_with("POST /api/chat/stream ") {
+                        let prompt = parsed["content"].as_str().expect("content");
+                        let headers_out = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                        socket
+                            .write_all(headers_out.as_bytes())
+                            .await
+                            .expect("write hdr");
+
+                        if prompt == "Run safe write" {
+                            socket
+                                .write_all(b"event: approval_held\ndata: {\"approval_id\":\"apr-allow\",\"tool_call_id\":\"tc-1\",\"tool_name\":\"tadbir_write\",\"title\":\"Write lib.rs\"}\n\n")
+                                .await
+                                .expect("write hold");
+                            socket.flush().await.expect("flush hold");
+                            let rx = approve_rx.lock().await.take().expect("approve rx");
+                            let approved = rx.await.expect("decision arrives");
+                            assert!(approved);
+                            socket
+                                .write_all(b"data: {\"delta\":\"Executed after approve.\"}\n\nevent: done\ndata: {\"stop_reason\":\"end_turn\"}\n\n")
+                                .await
+                                .expect("write done");
+                        } else {
+                            socket
+                                .write_all(b"event: approval_held\ndata: {\"approval_id\":\"apr-deny\",\"tool_call_id\":\"tc-2\",\"tool_name\":\"tadbir_shell\",\"title\":\"Run rm -rf\"}\n\n")
+                                .await
+                                .expect("write hold 2");
+                            socket.flush().await.expect("flush hold 2");
+                            let rx = deny_rx.lock().await.take().expect("deny rx");
+                            let approved = rx.await.expect("decision arrives");
+                            assert!(!approved);
+                            socket
+                                .write_all(b"data: {\"delta\":\"Blocked by Tadbir denial.\"}\n\nevent: done\ndata: {\"stop_reason\":\"end_turn\"}\n\n")
+                                .await
+                                .expect("write done 2");
+                        }
+                        socket.shutdown().await.expect("shutdown sse");
+                    }
+                }));
+            }
+            for handler in handlers {
+                handler.await.expect("mock conn finishes");
+            }
+        });
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let vault = LocalVaultFallback::open(temp_dir.path().join("vault.json"), "pass");
+        let mut cred_store = VerifiedCredentialStore::new(vault.clone());
+        cred_store
+            .store_and_verify("barq", "mizan_api_key", "mizan-approval-secret")
+            .expect("store key");
+
+        let mut config = BridgeConfig::default_for_repo(temp_dir.path());
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        config.mizan.enabled = true;
+        config.mizan.server_url = Some(format!("http://{addr}"));
+        let mut server = AcpServer::new(config)
+            .expect("acp server")
+            .with_local_vault(vault);
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let server_task = tokio::spawn(async move {
+            server
+                .serve(BufReader::new(server_read), server_write)
+                .await
+                .expect("server completes");
+        });
+        let mut lines = BufReader::new(client_read).lines();
+
+        let new_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": acp::NewSessionRequest::new(temp_dir.path().to_path_buf()),
+        });
+        client_write
+            .write_all(format!("{new_req}\n").as_bytes())
+            .await
+            .expect("write new");
+        let new_resp: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                .expect("json");
+        let session_id: acp::SessionId =
+            serde_json::from_value(new_resp["result"]["sessionId"].clone()).expect("session id");
+
+        // Approve flow
+        let p_allow = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id.clone(), vec!["Run safe write".into()]),
+        });
+        client_write
+            .write_all(format!("{p_allow}\n").as_bytes())
+            .await
+            .expect("write p_allow");
+
+        let mut allow_text = String::new();
+        let allow_resp: serde_json::Value = loop {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                    .expect("json");
+            if parsed.get("method").and_then(|v| v.as_str()) == Some("session/request_permission") {
+                assert_eq!(parsed["params"]["toolCall"]["toolCallId"], "tc-1");
+                let perm_id = parsed["id"].clone();
+                let reply = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": perm_id,
+                    "result": acp::RequestPermissionResponse::new(
+                        acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new("allow_once"))
+                    ),
+                });
+                client_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write allow_once");
+            } else if parsed.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+                if let Some(chunk) = parsed["params"]["update"]["content"]["text"].as_str() {
+                    allow_text.push_str(chunk);
+                }
+            } else {
+                break parsed;
+            }
+        };
+        assert_eq!(allow_text, "Executed after approve.");
+        assert_eq!(allow_resp["result"]["stopReason"], "end_turn");
+
+        // Deny flow
+        let p_deny = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id, vec!["Run dangerous".into()]),
+        });
+        client_write
+            .write_all(format!("{p_deny}\n").as_bytes())
+            .await
+            .expect("write p_deny");
+
+        let mut deny_text = String::new();
+        let mut saw_failed_tool = false;
+        let deny_resp: serde_json::Value = loop {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                    .expect("json");
+            if parsed.get("method").and_then(|v| v.as_str()) == Some("session/request_permission") {
+                assert_eq!(parsed["params"]["toolCall"]["toolCallId"], "tc-2");
+                let perm_id = parsed["id"].clone();
+                let reply = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": perm_id,
+                    "result": acp::RequestPermissionResponse::new(
+                        acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new("reject_once"))
+                    ),
+                });
+                client_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write reject_once");
+            } else if parsed.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+                if parsed["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                    && parsed["params"]["update"]["status"] == "failed"
+                {
+                    saw_failed_tool = true;
+                }
+                if let Some(chunk) = parsed["params"]["update"]["content"]["text"].as_str() {
+                    deny_text.push_str(chunk);
+                }
+            } else {
+                break parsed;
+            }
+        };
+        assert!(saw_failed_tool);
+        assert_eq!(deny_text, "Blocked by Tadbir denial.");
+        assert_eq!(deny_resp["result"]["stopReason"], "end_turn");
+
+        client_write.shutdown().await.expect("shutdown");
+        drop(client_write);
+        drop(lines);
+        server_task.await.expect("server completes");
+        mock_server.await.expect("mock completes");
+
+        let recorded = decisions.lock().await;
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0]["decision"], "allow");
+        assert_eq!(recorded[1]["decision"], "deny");
+    }
+
+    #[tokio::test]
+    async fn mizan_acp_modes_and_cancel_stop_plus_steer_followup() {
+        use std::sync::Arc;
+        use tokio::sync::{Mutex, Notify};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mizan");
+        let addr = listener.local_addr().expect("addr");
+        let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let events_srv = events.clone();
+        let stop_signal = Arc::new(Notify::new());
+        let stop_signal_srv = stop_signal.clone();
+
+        let mock_server = tokio::spawn(async move {
+            let mut handlers = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let events_srv = events_srv.clone();
+                let stop_signal_srv = stop_signal_srv.clone();
+                handlers.push(tokio::spawn(async move {
+                    let (first_line, _headers, parsed) = read_http_request(&mut socket).await;
+                    if first_line.starts_with("POST /api/chat/") && first_line.contains("/stop ") {
+                        events_srv
+                            .lock()
+                            .await
+                            .push(serde_json::json!({"op": "stop", "body": parsed}));
+                        stop_signal_srv.notify_one();
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        socket.write_all(resp.as_bytes()).await.expect("write");
+                        socket.shutdown().await.expect("shutdown");
+                    } else if first_line.starts_with("POST /api/chat/stream ") {
+                        events_srv
+                            .lock()
+                            .await
+                            .push(serde_json::json!({"op": "stream", "body": parsed.clone()}));
+                        let prompt = parsed["content"].as_str().expect("content");
+                        let headers_out = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                        socket
+                            .write_all(headers_out.as_bytes())
+                            .await
+                            .expect("write hdr");
+                        if prompt == "Long run" {
+                            socket
+                                .write_all(b"data: {\"delta\":\"Part 1 \"}\n\n")
+                                .await
+                                .expect("write part 1");
+                            socket.flush().await.expect("flush part 1");
+                            stop_signal_srv.notified().await;
+                            let _ = socket.shutdown().await;
+                        } else {
+                            socket
+                                .write_all(b"data: {\"delta\":\"Steered plan done.\"}\n\nevent: done\ndata: {\"stop_reason\":\"end_turn\"}\n\n")
+                                .await
+                                .expect("write steered");
+                            socket.shutdown().await.expect("shutdown");
+                        }
+                    }
+                }));
+            }
+            for handler in handlers {
+                handler.await.expect("mock conn finishes");
+            }
+        });
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let vault = LocalVaultFallback::open(temp_dir.path().join("vault.json"), "pass");
+        let mut cred_store = VerifiedCredentialStore::new(vault.clone());
+        cred_store
+            .store_and_verify("barq", "mizan_api_key", "mizan-mode-cancel-secret")
+            .expect("store key");
+
+        let mut config = BridgeConfig::default_for_repo(temp_dir.path());
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        config.mizan.enabled = true;
+        config.mizan.server_url = Some(format!("http://{addr}"));
+        let mut server = AcpServer::new(config)
+            .expect("acp server")
+            .with_local_vault(vault);
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let server_task = tokio::spawn(async move {
+            server
+                .serve(BufReader::new(server_read), server_write)
+                .await
+                .expect("server completes");
+        });
+        let mut lines = BufReader::new(client_read).lines();
+
+        let new_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": acp::NewSessionRequest::new(temp_dir.path().to_path_buf()),
+        });
+        client_write
+            .write_all(format!("{new_req}\n").as_bytes())
+            .await
+            .expect("write new");
+        let new_resp: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                .expect("json");
+        let session_id: acp::SessionId =
+            serde_json::from_value(new_resp["result"]["sessionId"].clone()).expect("session id");
+
+        // Switch mode to plan
+        let set_mode = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/set_mode",
+            "params": acp::SetSessionModeRequest::new(session_id.clone(), "plan"),
+        });
+        client_write
+            .write_all(format!("{set_mode}\n").as_bytes())
+            .await
+            .expect("write mode");
+        let mode_update: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                .expect("json");
+        assert_eq!(
+            mode_update["params"]["update"]["sessionUpdate"],
+            "current_mode_update"
+        );
+        assert_eq!(mode_update["params"]["update"]["currentModeId"], "plan");
+        let mode_resp: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                .expect("json");
+        assert_eq!(mode_resp["id"], 2);
+        assert!(mode_resp["result"].is_object());
+
+        // Unsupported mode fails loud with typed error
+        let bad_mode = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_mode",
+            "params": acp::SetSessionModeRequest::new(session_id.clone(), "yolo_unsafe"),
+        });
+        client_write
+            .write_all(format!("{bad_mode}\n").as_bytes())
+            .await
+            .expect("write bad mode");
+        let bad_resp: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                .expect("json");
+        assert_eq!(bad_resp["error"]["data"]["kind"], "unsupported_mode");
+
+        // Start streaming prompt then send session/cancel mid-stream
+        let long_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id.clone(), vec!["Long run".into()]),
+        });
+        client_write
+            .write_all(format!("{long_req}\n").as_bytes())
+            .await
+            .expect("write long");
+
+        let first_chunk: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                .expect("json");
+        assert_eq!(
+            first_chunk["params"]["update"]["content"]["text"],
+            "Part 1 "
+        );
+
+        let cancel_notif = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": acp::CancelNotification::new(session_id.clone()),
+        });
+        client_write
+            .write_all(format!("{cancel_notif}\n").as_bytes())
+            .await
+            .expect("write cancel");
+        let cancel_resp: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                .expect("json");
+        assert_eq!(cancel_resp["id"], 4);
+        assert_eq!(cancel_resp["result"]["stopReason"], "cancelled");
+
+        // Queue steer instruction and run follow-up prompt
+        let steer_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id.clone(), vec!["/steer Keep changes minimal".into()]),
+        });
+        client_write
+            .write_all(format!("{steer_req}\n").as_bytes())
+            .await
+            .expect("write steer");
+        loop {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                    .expect("json");
+            if parsed.get("id") == Some(&serde_json::json!(5)) {
+                break;
+            }
+        }
+
+        let followup_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id, vec!["Follow up".into()]),
+        });
+        client_write
+            .write_all(format!("{followup_req}\n").as_bytes())
+            .await
+            .expect("write followup");
+        let mut followup_text = String::new();
+        let followup_resp: serde_json::Value = loop {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                    .expect("json");
+            if parsed.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+                followup_text.push_str(
+                    parsed["params"]["update"]["content"]["text"]
+                        .as_str()
+                        .expect("text"),
+                );
+            } else {
+                break parsed;
+            }
+        };
+        assert_eq!(followup_text, "Steered plan done.");
+        assert_eq!(followup_resp["result"]["stopReason"], "end_turn");
+
+        client_write.shutdown().await.expect("shutdown");
+        drop(client_write);
+        drop(lines);
+        server_task.await.expect("server completes");
+        mock_server.await.expect("mock completes");
+
+        let recorded = events.lock().await;
+        let last_stream = recorded
+            .iter()
+            .rev()
+            .find(|e| e["op"] == "stream")
+            .expect("last stream");
+        assert_eq!(last_stream["body"]["permission_mode"], "plan");
+        let last_content = last_stream["body"]["content"]
+            .as_str()
+            .expect("content string");
+        assert!(
+            last_content.contains("Keep changes minimal") && last_content.contains("Follow up"),
+            "expected steer + prompt in content, got {last_content:?}"
+        );
+        assert!(recorded.iter().any(|e| e["op"] == "stop"));
+    }
+
+    #[tokio::test]
+    async fn mizan_acp_disabled_zero_network_missing_key_and_unreachable_fail_loud() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Missing API key fails loud with mizan_missing_api_key
+        let temp_dir = TempDir::new().expect("temp dir");
+        let empty_vault = LocalVaultFallback::open(temp_dir.path().join("vault.json"), "pass");
+        let mut cfg_no_key = BridgeConfig::default_for_repo(temp_dir.path());
+        for spec in &mut cfg_no_key.subprocesses {
+            spec.enabled = false;
+        }
+        cfg_no_key.mizan.enabled = true;
+        cfg_no_key.mizan.server_url = Some("http://127.0.0.1:9".to_string());
+        cfg_no_key.mizan.keychain_service = "barq-missing-test".to_string();
+        cfg_no_key.mizan.keychain_account = "mizan_missing_test".to_string();
+        let missing_key_keychain = AsyncOsKeychain::with_binary("nonexistent-keychain-bin-mizan");
+        let mut srv_no_key = AcpServer::new(cfg_no_key)
+            .expect("server")
+            .with_os_keychain(missing_key_keychain)
+            .with_local_vault(empty_vault);
+
+        let req_bytes = format!(
+            "{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/prompt",
+                "params": acp::PromptRequest::new("s-no-key", vec!["hello".into()]),
+            })
+        );
+        let mut out_no_key = Vec::new();
+        srv_no_key
+            .serve(BufReader::new(req_bytes.as_bytes()), &mut out_no_key)
+            .await
+            .expect("serves error cleanly");
+        let parsed_no_key: serde_json::Value =
+            serde_json::from_slice(&out_no_key).expect("error json");
+        assert_eq!(
+            parsed_no_key["error"]["data"]["kind"],
+            "mizan_missing_api_key"
+        );
+
+        // 2. Enabled with closed loopback port fails loud with mizan_unreachable
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+
+        let vault = LocalVaultFallback::open(temp_dir.path().join("vault2.json"), "pass");
+        let mut store = VerifiedCredentialStore::new(vault.clone());
+        store
+            .store_and_verify("barq", "mizan_api_key", "secret-unreachable-test")
+            .expect("store");
+        let mut cfg_unreach = BridgeConfig::default_for_repo(temp_dir.path());
+        for spec in &mut cfg_unreach.subprocesses {
+            spec.enabled = false;
+        }
+        cfg_unreach.mizan.enabled = true;
+        cfg_unreach.mizan.server_url = Some(format!("http://{closed_addr}"));
+        cfg_unreach.mizan.health_timeout_ms = 500;
+        cfg_unreach.mizan.request_timeout_ms = 1_000;
+        let mut srv_unreach = AcpServer::new(cfg_unreach)
+            .expect("server")
+            .with_local_vault(vault);
+
+        let req_unreach = format!(
+            "{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": acp::PromptRequest::new("s-unreach", vec!["hello".into()]),
+            })
+        );
+        let mut out_unreach = Vec::new();
+        srv_unreach
+            .serve(BufReader::new(req_unreach.as_bytes()), &mut out_unreach)
+            .await
+            .expect("serves unreachable cleanly");
+        let out_str = String::from_utf8(out_unreach).expect("utf8");
+        assert!(!out_str.contains("secret-unreachable-test"));
+        let parsed_unreach: serde_json::Value = serde_json::from_str(&out_str).expect("json");
+        assert_eq!(parsed_unreach["error"]["data"]["kind"], "mizan_unreachable");
+
+        // 3. Disabled mode makes 0 HTTP requests even when server_url is reachable
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let live_addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let guard_task = tokio::spawn(async move {
+            if let Ok(Ok((_sock, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(150), listener.accept()).await
+            {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut cfg_disabled = BridgeConfig::default_for_repo(temp_dir.path());
+        for spec in &mut cfg_disabled.subprocesses {
+            spec.enabled = false;
+        }
+        cfg_disabled.mizan.enabled = false;
+        assert!(!cfg_disabled.mizan.enabled);
+        cfg_disabled.mizan.server_url = Some(format!("http://{live_addr}"));
+        let mut srv_disabled = AcpServer::new(cfg_disabled).expect("server");
+        let req_slash = format!(
+            "{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": acp::PromptRequest::new("s-disabled", vec!["/status".into()]),
+            })
+        );
+        let mut out_disabled = Vec::new();
+        srv_disabled
+            .serve(BufReader::new(req_slash.as_bytes()), &mut out_disabled)
+            .await
+            .expect("disabled slash succeeds");
+        guard_task.await.expect("guard done");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }

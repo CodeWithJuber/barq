@@ -381,6 +381,11 @@ while True:
             auto_restart: false,
             startup_timeout_ms: 15_000,
         }],
+        model: barq_bridge::ModelDispatchConfig::default(),
+        mizan: barq_bridge::MizanConfig {
+            enabled: false,
+            ..barq_bridge::MizanConfig::default()
+        },
     };
     std::fs::write(
         barq_dir.join("bridge.json"),
@@ -958,5 +963,109 @@ async fn barq_daemon_cli_worktree_merge_discard_and_conflict_resolve() {
             .expect("open ledger after resolve")
             .conflicts()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn barq_daemon_cli_implementations_coverage_and_steer_roundtrip() {
+    let temp_dir = TempDir::new().expect("create temp repo");
+    let repo_root = temp_dir.path();
+    let repo_arg = repo_root.to_str().expect("temp repo path is valid UTF-8");
+
+    std::fs::create_dir_all(repo_root.join("src")).expect("mkdir src");
+    std::fs::write(
+        repo_root.join("src/engine.rs"),
+        "pub trait Executor { fn execute(&self) -> i32; }\n\
+         pub struct LocalExecutor;\n\
+         impl Executor for LocalExecutor { fn execute(&self) -> i32 { 1 } }\n",
+    )
+    .expect("write engine.rs");
+
+    let index_out = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args(["--repo", repo_arg, "codegraph-index", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run codegraph-index");
+    assert_eq!(index_out.status.code(), Some(0));
+
+    let impl_out = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args(["--repo", repo_arg, "implementations", "Executor", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run implementations");
+    assert_eq!(impl_out.status.code(), Some(0));
+    let impl_json: serde_json::Value =
+        serde_json::from_slice(&impl_out.stdout).expect("parse implementations JSON");
+    let impl_items = impl_json.as_array().expect("implementations array");
+    assert_eq!(impl_items.len(), 1);
+    assert_eq!(impl_items[0]["kind"], "impl");
+
+    let cov_out = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args([
+            "--repo",
+            repo_arg,
+            "record-coverage",
+            "LocalExecutor",
+            "tests/executor_spec.rs",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run record-coverage");
+    assert_eq!(cov_out.status.code(), Some(0));
+    let cov_json: serde_json::Value =
+        serde_json::from_slice(&cov_out.stdout).expect("parse record-coverage JSON");
+    assert_eq!(cov_json["recorded"], true);
+
+    let impact_out = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args(["--repo", repo_arg, "impact", "LocalExecutor", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run impact");
+    assert_eq!(impact_out.status.code(), Some(0));
+    let impact_json: serde_json::Value =
+        serde_json::from_slice(&impact_out.stdout).expect("parse impact JSON");
+    assert!(
+        impact_json["affected_tests"]
+            .as_array()
+            .expect("affected_tests")
+            .iter()
+            .any(|item| item == "tests/executor_spec.rs")
+    );
+
+    let steer_out = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args([
+            "--repo",
+            repo_arg,
+            "steer",
+            "Prioritize local executor tests",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run steer");
+    assert_eq!(steer_out.status.code(), Some(0));
+    let steer_json: serde_json::Value =
+        serde_json::from_slice(&steer_out.stdout).expect("parse steer JSON");
+    assert_eq!(steer_json["queued"], true);
+    assert_eq!(steer_json["queue_len"], 1);
+
+    let cockpit_out = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args(["--repo", repo_arg, "cockpit-status", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run cockpit-status");
+    assert_eq!(cockpit_out.status.code(), Some(0));
+    let cockpit_json: serde_json::Value =
+        serde_json::from_slice(&cockpit_out.stdout).expect("parse cockpit-status JSON");
+    assert_eq!(
+        cockpit_json["pending_steers"],
+        serde_json::json!(["Prioritize local executor tests"])
     );
 }

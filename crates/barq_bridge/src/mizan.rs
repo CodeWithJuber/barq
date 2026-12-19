@@ -1,0 +1,1622 @@
+use crate::config::{MizanConfig, MizanMode};
+use barq_router::{AsyncOsKeychain, LocalVaultFallback, RouterError, VerifiedCredentialStore};
+use futures::StreamExt as _;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fmt;
+use std::pin::Pin;
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum MizanError {
+    #[error("Mizan backend is disabled (set config.mizan.enabled = true to enable)")]
+    Disabled,
+
+    #[error("Mizan server URL is not configured (set config.mizan.server_url)")]
+    MissingServerUrl,
+
+    #[error("invalid Mizan server URL '{url}': {reason}")]
+    InvalidServerUrl { url: String, reason: String },
+
+    #[error(
+        "Mizan API key is not configured in keychain or vault (service='{service}', account='{account}'): {detail}"
+    )]
+    MissingApiKey {
+        service: String,
+        account: String,
+        detail: String,
+    },
+
+    #[error("Mizan keychain/vault error: {0}")]
+    Keychain(String),
+
+    #[error("Mizan server at '{endpoint}' is unreachable: {detail}")]
+    Unreachable { endpoint: String, detail: String },
+
+    #[error("Mizan request to '{endpoint}' timed out after {timeout_ms}ms")]
+    Timeout { endpoint: String, timeout_ms: u64 },
+
+    #[error("Mizan endpoint '{endpoint}' returned HTTP {status}: {body}")]
+    HttpStatus {
+        endpoint: String,
+        status: u16,
+        body: String,
+    },
+
+    #[error("Mizan SSE stream protocol error: {detail}")]
+    StreamProtocol { detail: String },
+
+    #[error("unsupported Mizan session mode '{mode}' (expected auto, auto_edits, ask, or plan)")]
+    UnsupportedMode { mode: String },
+
+    #[error("Mizan prompt cancelled")]
+    Cancelled,
+}
+
+impl MizanError {
+    pub fn error_code_and_kind(&self) -> (i64, &'static str) {
+        match self {
+            Self::Disabled => (-32040, "mizan_disabled"),
+            Self::MissingServerUrl => (-32041, "mizan_missing_url"),
+            Self::InvalidServerUrl { .. } => (-32042, "mizan_invalid_url"),
+            Self::MissingApiKey { .. } => (-32043, "mizan_missing_api_key"),
+            Self::Keychain(_) => (-32044, "mizan_keychain_error"),
+            Self::Unreachable { .. } => (-32045, "mizan_unreachable"),
+            Self::Timeout { .. } => (-32046, "mizan_timeout"),
+            Self::HttpStatus { .. } => (-32047, "mizan_http_error"),
+            Self::StreamProtocol { .. } => (-32048, "mizan_stream_error"),
+            Self::UnsupportedMode { .. } => (-32602, "unsupported_mode"),
+            Self::Cancelled => (-32800, "mizan_cancelled"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SakkReceipt {
+    pub receipt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MizanAttestation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sakk_receipt: Option<SakkReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isnad_grade: Option<String>,
+}
+
+impl MizanAttestation {
+    pub fn is_empty(&self) -> bool {
+        self.sakk_receipt.is_none() && self.isnad_grade.is_none()
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if let Some(receipt) = &other.sakk_receipt {
+            self.sakk_receipt = Some(receipt.clone());
+        }
+        if let Some(grade) = &other.isnad_grade {
+            self.isnad_grade = Some(grade.clone());
+        }
+    }
+
+    pub fn to_acp_meta(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut map = serde_json::Map::new();
+        if let Some(receipt) = &self.sakk_receipt
+            && let Ok(val) = serde_json::to_value(receipt)
+        {
+            map.insert("sakk_receipt".to_string(), val);
+        }
+        if let Some(grade) = &self.isnad_grade {
+            map.insert(
+                "isnad_grade".to_string(),
+                serde_json::Value::String(grade.clone()),
+            );
+        }
+        if map.is_empty() { None } else { Some(map) }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MizanHealthStatus {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub modes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MizanChatStreamRequest {
+    pub session_id: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<MizanMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MizanApprovalDecision {
+    pub approval_id: String,
+    pub session_id: String,
+    pub approved: bool,
+    pub option_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MizanWorkflowStage {
+    Task,
+    Fahm,
+    Tadbir,
+    Izn,
+    Guards,
+    Sandbox,
+    Sidq,
+    Sakk,
+}
+
+impl MizanWorkflowStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Fahm => "fahm",
+            Self::Tadbir => "tadbir",
+            Self::Izn => "izn",
+            Self::Guards => "guards",
+            Self::Sandbox => "sandbox",
+            Self::Sidq => "sidq",
+            Self::Sakk => "sakk",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Task => "Task",
+            Self::Fahm => "Fahm",
+            Self::Tadbir => "Tadbir",
+            Self::Izn => "Izn",
+            Self::Guards => "Guards",
+            Self::Sandbox => "Sandbox",
+            Self::Sidq => "Sidq",
+            Self::Sakk => "Sakk",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "task" => Some(Self::Task),
+            "fahm" | "understand" => Some(Self::Fahm),
+            "tadbir" | "plan" => Some(Self::Tadbir),
+            "izn" | "approval" | "permission" => Some(Self::Izn),
+            "guards" | "guard" => Some(Self::Guards),
+            "sandbox" => Some(Self::Sandbox),
+            "sidq" | "verify" => Some(Self::Sidq),
+            "sakk" | "receipt" => Some(Self::Sakk),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MizanWorkflowStep {
+    pub stage: MizanWorkflowStage,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MizanSseEvent {
+    Chunk {
+        text: String,
+        attestation: MizanAttestation,
+    },
+    WorkflowStep(MizanWorkflowStep),
+    ApprovalHeld {
+        approval_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        title: String,
+        arguments: Option<serde_json::Value>,
+        decision_path: Option<String>,
+        attestation: MizanAttestation,
+    },
+    ModeChanged {
+        mode: MizanMode,
+    },
+    Metadata {
+        attestation: MizanAttestation,
+    },
+    Done {
+        stop_reason: Option<String>,
+        final_text: Option<String>,
+        attestation: MizanAttestation,
+    },
+    Error {
+        message: String,
+        code: Option<String>,
+    },
+}
+
+pub fn validate_mizan_server_url(raw: &str) -> Result<String, MizanError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(MizanError::MissingServerUrl);
+    }
+
+    let parsed = reqwest::Url::parse(trimmed).map_err(|err| MizanError::InvalidServerUrl {
+        url: raw.to_string(),
+        reason: err.to_string(),
+    })?;
+
+    let host = parsed.host_str().unwrap_or_default();
+    if host.is_empty() {
+        return Err(MizanError::InvalidServerUrl {
+            url: raw.to_string(),
+            reason: "URL host is missing".to_string(),
+        });
+    }
+
+    match parsed.scheme() {
+        "https" => Ok(trimmed.to_string()),
+        "http" => {
+            if matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+                Ok(trimmed.to_string())
+            } else {
+                Err(MizanError::InvalidServerUrl {
+                    url: raw.to_string(),
+                    reason: format!(
+                        "plain HTTP is restricted to loopback hosts; use https:// for remote host '{host}'"
+                    ),
+                })
+            }
+        }
+        other => Err(MizanError::InvalidServerUrl {
+            url: raw.to_string(),
+            reason: format!("unsupported URL scheme '{other}' (expected https or loopback http)"),
+        }),
+    }
+}
+
+pub async fn resolve_mizan_api_key(
+    config: &MizanConfig,
+    keychain: &AsyncOsKeychain,
+    local_vault: Option<&LocalVaultFallback>,
+) -> Result<String, MizanError> {
+    let service = config.keychain_service.as_str();
+    let account = config.keychain_account.as_str();
+
+    if let Some(vault) = local_vault {
+        let store = VerifiedCredentialStore::new(vault.clone());
+        match store.read(service, account) {
+            Ok(Some(secret)) if !secret.trim().is_empty() => return Ok(secret),
+            Ok(_) => {}
+            Err(err) => return Err(MizanError::Keychain(err.to_string())),
+        }
+    }
+
+    if let Some(vault_path) = config.vault_path.as_ref()
+        && vault_path.is_file()
+        && let Ok(passphrase) = std::env::var("BARQ_VAULT_PASSPHRASE")
+        && !passphrase.is_empty()
+    {
+        let store = VerifiedCredentialStore::new(LocalVaultFallback::open(vault_path, &passphrase));
+        match store.read(service, account) {
+            Ok(Some(secret)) if !secret.trim().is_empty() => return Ok(secret),
+            Ok(_) => {}
+            Err(err) => return Err(MizanError::Keychain(err.to_string())),
+        }
+    }
+
+    match keychain.read(service, account).await {
+        Ok(Some(secret)) if !secret.trim().is_empty() => Ok(secret),
+        Ok(_) => Err(MizanError::MissingApiKey {
+            service: service.to_string(),
+            account: account.to_string(),
+            detail: "secret missing or empty".to_string(),
+        }),
+        Err(RouterError::KeychainVerificationFailed { detail, .. }) => {
+            Err(MizanError::MissingApiKey {
+                service: service.to_string(),
+                account: account.to_string(),
+                detail,
+            })
+        }
+        Err(other) => Err(MizanError::Keychain(other.to_string())),
+    }
+}
+
+pub fn redact_secret_for_logs(_secret: &str) -> &'static str {
+    "[REDACTED]"
+}
+
+#[derive(Clone)]
+pub struct MizanClient {
+    base_url: String,
+    api_key: String,
+    http: reqwest::Client,
+    health_timeout: Duration,
+    request_timeout: Duration,
+}
+
+impl fmt::Debug for MizanClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MizanClient")
+            .field("base_url", &self.base_url)
+            .field("api_key", &redact_secret_for_logs(&self.api_key))
+            .field("health_timeout", &self.health_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
+}
+
+impl MizanClient {
+    pub fn from_config(config: &MizanConfig, api_key: String) -> Result<Self, MizanError> {
+        if !config.enabled {
+            return Err(MizanError::Disabled);
+        }
+        let raw_url = config
+            .server_url
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(MizanError::MissingServerUrl)?;
+        let base_url = validate_mizan_server_url(raw_url)?;
+        if api_key.trim().is_empty() {
+            return Err(MizanError::MissingApiKey {
+                service: config.keychain_service.clone(),
+                account: config.keychain_account.clone(),
+                detail: "empty API key".to_string(),
+            });
+        }
+
+        let health_timeout = Duration::from_millis(config.health_timeout_ms.max(100));
+        let request_timeout = Duration::from_millis(config.request_timeout_ms.max(250));
+        let http = reqwest::Client::builder()
+            .connect_timeout(health_timeout)
+            .build()
+            .map_err(|err| MizanError::Unreachable {
+                endpoint: base_url.clone(),
+                detail: format!("failed to construct HTTP client: {err}"),
+            })?;
+
+        Ok(Self {
+            base_url,
+            api_key,
+            http,
+            health_timeout,
+            request_timeout,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
+    pub async fn probe_health_for_config(
+        config: &MizanConfig,
+        api_key: Option<&str>,
+    ) -> Result<MizanHealthStatus, MizanError> {
+        if !config.enabled {
+            return Err(MizanError::Disabled);
+        }
+        let raw_url = config
+            .server_url
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(MizanError::MissingServerUrl)?;
+        let base_url = validate_mizan_server_url(raw_url)?;
+        let timeout = Duration::from_millis(config.health_timeout_ms.max(100));
+        let http = reqwest::Client::builder()
+            .connect_timeout(timeout)
+            .build()
+            .map_err(|err| MizanError::Unreachable {
+                endpoint: base_url.clone(),
+                detail: format!("failed to construct HTTP client: {err}"),
+            })?;
+
+        execute_health_probe(&http, &base_url, api_key, timeout).await
+    }
+
+    pub async fn health_probe(&self) -> Result<MizanHealthStatus, MizanError> {
+        execute_health_probe(
+            &self.http,
+            &self.base_url,
+            Some(self.api_key.as_str()),
+            self.health_timeout,
+        )
+        .await
+    }
+
+    pub async fn open_chat_stream(
+        &self,
+        request: &MizanChatStreamRequest,
+    ) -> Result<MizanSseStream, MizanError> {
+        let endpoint = format!("{}/api/chat/stream", self.base_url);
+        let payload = serde_json::to_vec(request).map_err(|err| MizanError::StreamProtocol {
+            detail: format!("failed to serialize chat stream request: {err}"),
+        })?;
+
+        let request_builder = apply_auth_header(
+            self.http
+                .post(&endpoint)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "text/event-stream"),
+            &self.api_key,
+        );
+        let response =
+            tokio::time::timeout(self.request_timeout, request_builder.body(payload).send())
+                .await
+                .map_err(|_| MizanError::Timeout {
+                    endpoint: endpoint.clone(),
+                    timeout_ms: self.request_timeout.as_millis() as u64,
+                })?
+                .map_err(|err| classify_reqwest_error(&endpoint, self.request_timeout, err))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = read_error_body(response).await;
+            return Err(MizanError::HttpStatus {
+                endpoint,
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let stream = response
+            .bytes_stream()
+            .map(|chunk_res| chunk_res.map(|chunk| chunk.to_vec()));
+        Ok(MizanSseStream {
+            endpoint,
+            request_timeout: self.request_timeout,
+            byte_stream: Box::pin(stream),
+            parser: SseFrameParser::default(),
+            buffered_events: VecDeque::new(),
+            eof: false,
+        })
+    }
+
+    pub async fn submit_approval(
+        &self,
+        decision: &MizanApprovalDecision,
+    ) -> Result<(), MizanError> {
+        let endpoint = match decision.decision_path.as_deref() {
+            Some(path) if path.starts_with("http://") || path.starts_with("https://") => {
+                validate_mizan_server_url(path)?
+            }
+            Some(path) => {
+                let normalized = if path.starts_with('/') {
+                    path.to_string()
+                } else {
+                    format!("/{path}")
+                };
+                format!("{}{}", self.base_url, normalized)
+            }
+            None => format!(
+                "{}/api/chat/approvals/{}",
+                self.base_url, decision.approval_id
+            ),
+        };
+
+        let is_held = endpoint.contains("/held/");
+        let decision_str = if !decision.approved {
+            "deny"
+        } else if decision.option_id == "allow_always" && !is_held {
+            "always"
+        } else {
+            "allow"
+        };
+        let body = serde_json::json!({
+            "decision": decision_str,
+        });
+        self.post_json(&endpoint, &body, self.request_timeout).await
+    }
+
+    pub async fn steer_session(&self, session_id: &str, content: &str) -> Result<(), MizanError> {
+        let endpoint = format!("{}/api/chat/{session_id}/steer", self.base_url);
+        let body = serde_json::json!({
+            "content": content,
+        });
+        self.post_json(&endpoint, &body, self.request_timeout).await
+    }
+
+    pub async fn stop_session(&self, session_id: &str) -> Result<(), MizanError> {
+        let endpoint = format!("{}/api/chat/{session_id}/stop", self.base_url);
+        let body = serde_json::json!({});
+        let stop_timeout = self.health_timeout.min(self.request_timeout);
+        self.post_json(&endpoint, &body, stop_timeout).await
+    }
+
+    pub async fn auth_me(&self) -> Result<serde_json::Value, MizanError> {
+        let endpoint = format!("{}/api/auth/me", self.base_url);
+        self.get_json(&endpoint, self.health_timeout).await
+    }
+
+    pub async fn list_approvals(&self) -> Result<serde_json::Value, MizanError> {
+        let endpoint = format!("{}/api/chat/approvals", self.base_url);
+        self.get_json(&endpoint, self.health_timeout).await
+    }
+
+    async fn get_json(
+        &self,
+        endpoint: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, MizanError> {
+        let request_builder = apply_auth_header(self.http.get(endpoint), &self.api_key);
+        let response = tokio::time::timeout(timeout, request_builder.send())
+            .await
+            .map_err(|_| MizanError::Timeout {
+                endpoint: endpoint.to_string(),
+                timeout_ms: timeout.as_millis() as u64,
+            })?
+            .map_err(|err| classify_reqwest_error(endpoint, timeout, err))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let err_body = read_error_body(response).await;
+            return Err(MizanError::HttpStatus {
+                endpoint: endpoint.to_string(),
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+
+        let content_type_is_html = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("text/html"));
+        let bytes = tokio::time::timeout(timeout, response.bytes())
+            .await
+            .map_err(|_| MizanError::Timeout {
+                endpoint: endpoint.to_string(),
+                timeout_ms: timeout.as_millis() as u64,
+            })?
+            .map_err(|err| classify_reqwest_error(endpoint, timeout, err))?;
+        if content_type_is_html {
+            return Err(MizanError::StreamProtocol {
+                detail: format!("endpoint '{endpoint}' returned HTML instead of JSON"),
+            });
+        }
+        serde_json::from_slice(&bytes).map_err(|err| MizanError::StreamProtocol {
+            detail: format!("endpoint '{endpoint}' returned invalid JSON: {err}"),
+        })
+    }
+
+    async fn post_json(
+        &self,
+        endpoint: &str,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<(), MizanError> {
+        let payload = serde_json::to_vec(body).map_err(|err| MizanError::StreamProtocol {
+            detail: format!("failed to serialize request payload: {err}"),
+        })?;
+
+        let request_builder = apply_auth_header(
+            self.http
+                .post(endpoint)
+                .header(reqwest::header::CONTENT_TYPE, "application/json"),
+            &self.api_key,
+        );
+        let response = tokio::time::timeout(timeout, request_builder.body(payload).send())
+            .await
+            .map_err(|_| MizanError::Timeout {
+                endpoint: endpoint.to_string(),
+                timeout_ms: timeout.as_millis() as u64,
+            })?
+            .map_err(|err| classify_reqwest_error(endpoint, timeout, err))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let err_body = read_error_body(response).await;
+            return Err(MizanError::HttpStatus {
+                endpoint: endpoint.to_string(),
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn apply_auth_header(builder: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
+    if api_key.starts_with("mzn_") || api_key.starts_with("mizan_") {
+        builder.header("X-API-Key", api_key)
+    } else {
+        builder.bearer_auth(api_key)
+    }
+}
+
+async fn execute_health_probe(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<MizanHealthStatus, MizanError> {
+    let primary_endpoint = format!("{base_url}/api/health");
+    let (endpoint, response) = {
+        let mut builder = http.get(&primary_endpoint);
+        if let Some(secret) = api_key
+            && !secret.trim().is_empty()
+        {
+            builder = apply_auth_header(builder, secret);
+        }
+        let resp = tokio::time::timeout(timeout, builder.send())
+            .await
+            .map_err(|_| MizanError::Timeout {
+                endpoint: primary_endpoint.clone(),
+                timeout_ms: timeout.as_millis() as u64,
+            })?
+            .map_err(|err| classify_reqwest_error(&primary_endpoint, timeout, err))?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            let fallback_endpoint = format!("{base_url}/health");
+            let mut fallback_builder = http.get(&fallback_endpoint);
+            if let Some(secret) = api_key
+                && !secret.trim().is_empty()
+            {
+                fallback_builder = apply_auth_header(fallback_builder, secret);
+            }
+            let fallback_resp = tokio::time::timeout(timeout, fallback_builder.send())
+                .await
+                .map_err(|_| MizanError::Timeout {
+                    endpoint: fallback_endpoint.clone(),
+                    timeout_ms: timeout.as_millis() as u64,
+                })?
+                .map_err(|err| classify_reqwest_error(&fallback_endpoint, timeout, err))?;
+            (fallback_endpoint, fallback_resp)
+        } else {
+            (primary_endpoint, resp)
+        }
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        let err_body = read_error_body(response).await;
+        return Err(MizanError::HttpStatus {
+            endpoint,
+            status: status.as_u16(),
+            body: err_body,
+        });
+    }
+
+    let content_type_is_html = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/html"));
+
+    let bytes = tokio::time::timeout(timeout, response.bytes())
+        .await
+        .map_err(|_| MizanError::Timeout {
+            endpoint: endpoint.clone(),
+            timeout_ms: timeout.as_millis() as u64,
+        })?
+        .map_err(|err| classify_reqwest_error(&endpoint, timeout, err))?;
+
+    let default_modes = || {
+        MizanMode::all()
+            .into_iter()
+            .map(|m| m.as_str().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    if content_type_is_html {
+        return Err(MizanError::StreamProtocol {
+            detail: "health endpoint returned HTML instead of JSON".to_string(),
+        });
+    }
+
+    if bytes.is_empty() {
+        return Ok(MizanHealthStatus {
+            status: "ok".to_string(),
+            version: None,
+            modes: default_modes(),
+        });
+    }
+
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("<!DOCTYPE")
+        || trimmed.starts_with("<!doctype")
+        || trimmed.starts_with("<html")
+    {
+        return Err(MizanError::StreamProtocol {
+            detail: "health endpoint returned HTML instead of JSON".to_string(),
+        });
+    }
+
+    let mut parsed: MizanHealthStatus =
+        serde_json::from_slice(&bytes).map_err(|err| MizanError::StreamProtocol {
+            detail: format!("health endpoint returned invalid JSON: {err}"),
+        })?;
+    if parsed.modes.is_empty() {
+        parsed.modes = default_modes();
+    }
+    Ok(parsed)
+}
+
+async fn read_error_body(response: reqwest::Response) -> String {
+    match response.bytes().await {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+            if text.len() > 512 {
+                format!("{}...", &text[..512])
+            } else {
+                text
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn classify_reqwest_error(endpoint: &str, timeout: Duration, err: reqwest::Error) -> MizanError {
+    if err.is_timeout() {
+        MizanError::Timeout {
+            endpoint: endpoint.to_string(),
+            timeout_ms: timeout.as_millis() as u64,
+        }
+    } else {
+        MizanError::Unreachable {
+            endpoint: endpoint.to_string(),
+            detail: err.to_string(),
+        }
+    }
+}
+
+type ByteStream =
+    Pin<Box<dyn futures::Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send + 'static>>;
+
+pub struct MizanSseStream {
+    endpoint: String,
+    request_timeout: Duration,
+    byte_stream: ByteStream,
+    parser: SseFrameParser,
+    buffered_events: VecDeque<MizanSseEvent>,
+    eof: bool,
+}
+
+impl MizanSseStream {
+    pub async fn next_event(&mut self) -> Result<Option<MizanSseEvent>, MizanError> {
+        loop {
+            if let Some(event) = self.buffered_events.pop_front() {
+                return Ok(Some(event));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+
+            let next_chunk = tokio::time::timeout(self.request_timeout, self.byte_stream.next())
+                .await
+                .map_err(|_| MizanError::Timeout {
+                    endpoint: self.endpoint.clone(),
+                    timeout_ms: self.request_timeout.as_millis() as u64,
+                })?;
+
+            match next_chunk {
+                Some(Ok(bytes)) => {
+                    let events = self.parser.push_bytes(&bytes)?;
+                    self.buffered_events.extend(events);
+                }
+                Some(Err(err)) => {
+                    return Err(classify_reqwest_error(
+                        &self.endpoint,
+                        self.request_timeout,
+                        err,
+                    ));
+                }
+                None => {
+                    self.eof = true;
+                    let trailing = self.parser.finish()?;
+                    self.buffered_events.extend(trailing);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SseFrameParser {
+    buffer: String,
+}
+
+impl SseFrameParser {
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<Vec<MizanSseEvent>, MizanError> {
+        let text = std::str::from_utf8(bytes).map_err(|err| MizanError::StreamProtocol {
+            detail: format!("non-UTF-8 SSE chunk: {err}"),
+        })?;
+        let normalized = text.replace("\r\n", "\n");
+        self.buffer.push_str(&normalized);
+
+        let mut events = Vec::new();
+        while let Some(separator_idx) = self.buffer.find("\n\n") {
+            let raw_frame = self.buffer[..separator_idx].to_string();
+            self.buffer.drain(..separator_idx + 2);
+            if let Some(event) = parse_sse_frame(&raw_frame)? {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<MizanSseEvent>, MizanError> {
+        let remainder = std::mem::take(&mut self.buffer);
+        let trimmed = remainder.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(parse_sse_frame(trimmed)?.into_iter().collect())
+    }
+}
+
+fn parse_sse_frame(raw_frame: &str) -> Result<Option<MizanSseEvent>, MizanError> {
+    let mut event_name: Option<String> = None;
+    let mut data_lines: Vec<&str> = Vec::new();
+
+    for line in raw_frame.lines() {
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            let value = rest.trim();
+            if !value.is_empty() {
+                event_name = Some(value.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            data_lines.push(value);
+        }
+    }
+
+    if data_lines.is_empty() {
+        return Ok(None);
+    }
+
+    let data = data_lines.join("\n");
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed == "[DONE]" {
+        return Ok(Some(MizanSseEvent::Done {
+            stop_reason: Some("end_turn".to_string()),
+            final_text: None,
+            attestation: MizanAttestation::default(),
+        }));
+    }
+
+    let value: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|err| MizanError::StreamProtocol {
+            detail: format!("invalid JSON in SSE frame: {err}"),
+        })?;
+
+    let frame_type = event_name
+        .as_deref()
+        .or_else(|| value.get("type").and_then(|val| val.as_str()))
+        .or_else(|| value.get("event").and_then(|val| val.as_str()))
+        .unwrap_or("chunk");
+
+    let attestation = extract_attestation(&value);
+
+    match frame_type {
+        "approval_request" | "approval_held" | "approval_required" | "tadbir_hold" => {
+            let approval_id = value
+                .get("approval_id")
+                .or_else(|| value.get("id"))
+                .and_then(|val| val.as_str())
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+                .ok_or_else(|| MizanError::StreamProtocol {
+                    detail: "approval_held frame missing approval_id".to_string(),
+                })?
+                .to_string();
+            let tool_name = value
+                .get("tool_name")
+                .or_else(|| value.get("tool"))
+                .and_then(|val| val.as_str())
+                .unwrap_or("tadbir_tool")
+                .to_string();
+            let tool_call_id = value
+                .get("tool_call_id")
+                .and_then(|val| val.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| approval_id.clone());
+            let title = value
+                .get("title")
+                .or_else(|| value.get("reason"))
+                .and_then(|val| val.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Mizan tool approval: {tool_name}"));
+            let arguments = value
+                .get("arguments")
+                .or_else(|| value.get("input"))
+                .cloned();
+            let decision_path = value
+                .get("decision_path")
+                .and_then(|val| val.as_str())
+                .map(str::to_string);
+            Ok(Some(MizanSseEvent::ApprovalHeld {
+                approval_id,
+                tool_call_id,
+                tool_name,
+                title,
+                arguments,
+                decision_path,
+                attestation,
+            }))
+        }
+        "chat_stream" | "stream" => {
+            if let Some(text) = value
+                .get("chunk")
+                .or_else(|| value.get("delta"))
+                .or_else(|| value.get("content"))
+                .or_else(|| value.get("text"))
+                .and_then(|val| val.as_str())
+            {
+                Ok(Some(MizanSseEvent::Chunk {
+                    text: text.to_string(),
+                    attestation,
+                }))
+            } else if !attestation.is_empty() {
+                Ok(Some(MizanSseEvent::Metadata { attestation }))
+            } else {
+                Ok(None)
+            }
+        }
+        "thinking" => {
+            let phase = value
+                .get("phase")
+                .and_then(|val| val.as_str())
+                .unwrap_or("comprehension");
+            let stage = match phase.trim().to_ascii_lowercase().as_str() {
+                "perception" | "comprehension" | "memory" => MizanWorkflowStage::Fahm,
+                "reasoning" | "generation" => MizanWorkflowStage::Tadbir,
+                "evaluation" | "reflection" => MizanWorkflowStage::Sidq,
+                _ => MizanWorkflowStage::Fahm,
+            };
+            let detail = value
+                .get("content")
+                .or_else(|| value.get("detail"))
+                .and_then(|val| val.as_str())
+                .map(str::to_string);
+            Ok(Some(MizanSseEvent::WorkflowStep(MizanWorkflowStep {
+                stage,
+                label: phase.to_string(),
+                detail,
+                status: "active".to_string(),
+            })))
+        }
+        "tool_start" | "tool_result" => {
+            let tool_name = value
+                .get("tool")
+                .or_else(|| value.get("tool_name"))
+                .or_else(|| value.get("name"))
+                .and_then(|val| val.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let status = if frame_type == "tool_start" {
+                "running"
+            } else {
+                "completed"
+            };
+            Ok(Some(MizanSseEvent::WorkflowStep(MizanWorkflowStep {
+                stage: MizanWorkflowStage::Tadbir,
+                label: tool_name,
+                detail: value
+                    .get("summary")
+                    .and_then(|val| val.as_str())
+                    .map(str::to_string),
+                status: status.to_string(),
+            })))
+        }
+        "connected" | "status" | "typing" | "steer_applied" | "approval_resolved"
+        | "chat_retract" | "checkpoint" | "workspace" | "preview" => {
+            if !attestation.is_empty() {
+                Ok(Some(MizanSseEvent::Metadata { attestation }))
+            } else {
+                Ok(None)
+            }
+        }
+        "mode_changed" => {
+            let mode_str = value
+                .get("mode")
+                .or_else(|| value.get("current_mode"))
+                .and_then(|val| val.as_str())
+                .ok_or_else(|| MizanError::StreamProtocol {
+                    detail: "mode_changed frame missing mode".to_string(),
+                })?;
+            let mode =
+                MizanMode::parse_mode_id(mode_str).ok_or_else(|| MizanError::UnsupportedMode {
+                    mode: mode_str.to_string(),
+                })?;
+            Ok(Some(MizanSseEvent::ModeChanged { mode }))
+        }
+        "attestation" | "receipt" | "sakk" | "isnad" | "metadata" => {
+            Ok(Some(MizanSseEvent::Metadata { attestation }))
+        }
+        "fahm" | "tadbir" | "sidq" | "guards" | "sandbox" | "stage" | "step" | "workflow_step" => {
+            let raw_stage = value
+                .get("stage")
+                .and_then(|val| val.as_str())
+                .unwrap_or(frame_type);
+            let stage = MizanWorkflowStage::parse(raw_stage).unwrap_or(MizanWorkflowStage::Fahm);
+            let label = value
+                .get("label")
+                .or_else(|| value.get("title"))
+                .or_else(|| value.get("summary"))
+                .and_then(|val| val.as_str())
+                .unwrap_or_else(|| stage.display_name())
+                .to_string();
+            let detail = value
+                .get("detail")
+                .or_else(|| value.get("content"))
+                .and_then(|val| val.as_str())
+                .map(str::to_string);
+            let status = value
+                .get("status")
+                .and_then(|val| val.as_str())
+                .unwrap_or("active")
+                .to_string();
+            Ok(Some(MizanSseEvent::WorkflowStep(MizanWorkflowStep {
+                stage,
+                label,
+                detail,
+                status,
+            })))
+        }
+        "done" | "chat_complete" => {
+            let stop_reason = value
+                .get("stop_reason")
+                .or_else(|| value.get("finish_reason"))
+                .and_then(|val| val.as_str())
+                .map(str::to_string);
+            let final_text = value
+                .get("response")
+                .or_else(|| value.get("content"))
+                .and_then(|val| val.as_str())
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+            Ok(Some(MizanSseEvent::Done {
+                stop_reason,
+                final_text,
+                attestation,
+            }))
+        }
+        "error" => {
+            let message = value
+                .get("message")
+                .or_else(|| value.get("error"))
+                .or_else(|| value.get("detail"))
+                .and_then(|val| val.as_str())
+                .unwrap_or("Mizan stream error")
+                .to_string();
+            let code = value
+                .get("code")
+                .or_else(|| value.get("error_code"))
+                .and_then(|val| val.as_str())
+                .map(str::to_string);
+            Ok(Some(MizanSseEvent::Error { message, code }))
+        }
+        _ => {
+            if let Some(text) = value
+                .get("chunk")
+                .or_else(|| value.get("delta"))
+                .or_else(|| value.get("content"))
+                .or_else(|| value.get("text"))
+                .and_then(|val| val.as_str())
+            {
+                Ok(Some(MizanSseEvent::Chunk {
+                    text: text.to_string(),
+                    attestation,
+                }))
+            } else if !attestation.is_empty() {
+                Ok(Some(MizanSseEvent::Metadata { attestation }))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn extract_attestation(value: &serde_json::Value) -> MizanAttestation {
+    let container = value
+        .get("attestation")
+        .or_else(|| value.get("metadata"))
+        .or_else(|| value.get("cognitive"))
+        .unwrap_or(value);
+
+    let receipt_value = container
+        .get("sakk_receipt")
+        .or_else(|| container.get("sakkReceipt"))
+        .or_else(|| value.get("sakk_receipt"))
+        .or_else(|| value.get("sakkReceipt"));
+
+    let sakk_receipt = receipt_value.and_then(parse_sakk_receipt);
+
+    let isnad_grade = container
+        .get("isnad_grade")
+        .or_else(|| container.get("isnadGrade"))
+        .or_else(|| value.get("isnad_grade"))
+        .or_else(|| value.get("isnadGrade"))
+        .and_then(|val| val.as_str())
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map(str::to_string);
+
+    MizanAttestation {
+        sakk_receipt,
+        isnad_grade,
+    }
+}
+
+fn parse_sakk_receipt(value: &serde_json::Value) -> Option<SakkReceipt> {
+    if let Ok(receipt) = serde_json::from_value::<SakkReceipt>(value.clone())
+        && !receipt.receipt_id.trim().is_empty()
+    {
+        return Some(receipt);
+    }
+
+    let receipt_id = value
+        .get("receipt_id")
+        .or_else(|| value.get("id"))
+        .and_then(|val| val.as_str())
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("seq")
+                .and_then(|val| val.as_u64())
+                .map(|n| n.to_string())
+        })?;
+
+    Some(SakkReceipt {
+        receipt_id,
+        status: value
+            .get("status")
+            .or_else(|| value.get("outcome"))
+            .and_then(|val| val.as_str())
+            .map(str::to_string),
+        sha256: value
+            .get("sha256")
+            .or_else(|| value.get("hash"))
+            .and_then(|val| val.as_str())
+            .map(str::to_string),
+        verified: value.get("verified").and_then(|val| val.as_bool()),
+        summary: value
+            .get("summary")
+            .or_else(|| value.get("display"))
+            .and_then(|val| val.as_str())
+            .map(str::to_string),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_validation_permits_https_and_loopback_http_only() {
+        assert_eq!(
+            validate_mizan_server_url("https://mizan.example.com/").expect("https valid"),
+            "https://mizan.example.com"
+        );
+        assert_eq!(
+            validate_mizan_server_url("http://127.0.0.1:8000/").expect("loopback valid"),
+            "http://127.0.0.1:8000"
+        );
+        assert_eq!(
+            validate_mizan_server_url("http://localhost:8000").expect("localhost valid"),
+            "http://localhost:8000"
+        );
+        assert!(matches!(
+            validate_mizan_server_url("http://mizan.example.com"),
+            Err(MizanError::InvalidServerUrl { .. })
+        ));
+        assert!(matches!(
+            validate_mizan_server_url(""),
+            Err(MizanError::MissingServerUrl)
+        ));
+    }
+
+    #[test]
+    fn client_debug_redacts_api_key_and_rejects_disabled_or_missing_config() {
+        let mut cfg = MizanConfig::default();
+        assert!(cfg.enabled, "Mizan must be enabled by default");
+        assert_eq!(
+            cfg.server_url.as_deref(),
+            Some("https://mizan.jubershaikh.com")
+        );
+
+        cfg.enabled = false;
+        assert!(matches!(
+            MizanClient::from_config(&cfg, "secret-token".to_string()),
+            Err(MizanError::Disabled)
+        ));
+
+        cfg.enabled = true;
+        cfg.server_url = None;
+        assert!(matches!(
+            MizanClient::from_config(&cfg, "secret-token".to_string()),
+            Err(MizanError::MissingServerUrl)
+        ));
+
+        cfg.server_url = Some("http://127.0.0.1:8000".to_string());
+        let client = MizanClient::from_config(&cfg, "super-secret-mizan-token".to_string())
+            .expect("client constructs");
+        let debug_str = format!("{client:?}");
+        assert!(!debug_str.contains("super-secret-mizan-token"));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn sse_parser_handles_partial_chunks_approvals_and_never_invents_attestation() {
+        let mut parser = SseFrameParser::default();
+        assert!(
+            parser
+                .push_bytes(b": keepalive\n\n")
+                .expect("comment")
+                .is_empty()
+        );
+
+        let first = parser
+            .push_bytes(b"data: {\"delta\":\"Hel")
+            .expect("partial frame");
+        assert!(first.is_empty());
+
+        let second = parser
+            .push_bytes(b"lo\"}\n\nevent: approval_held\ndata: {\"approval_id\":\"apr-1\",\"tool_name\":\"tadbir_bash\"}\n\n")
+            .expect("completed frames");
+        assert_eq!(second.len(), 2);
+        match &second[0] {
+            MizanSseEvent::Chunk { text, attestation } => {
+                assert_eq!(text, "Hello");
+                assert!(attestation.is_empty());
+                assert!(attestation.to_acp_meta().is_none());
+            }
+            other => panic!("expected chunk, got {other:?}"),
+        }
+        match &second[1] {
+            MizanSseEvent::ApprovalHeld {
+                approval_id,
+                tool_name,
+                attestation,
+                ..
+            } => {
+                assert_eq!(approval_id, "apr-1");
+                assert_eq!(tool_name, "tadbir_bash");
+                assert!(attestation.is_empty());
+            }
+            other => panic!("expected approval_held, got {other:?}"),
+        }
+
+        let third = parser
+            .push_bytes(
+                b"event: attestation\ndata: {\"sakk_receipt\":{\"receipt_id\":\"sakk-77\",\"verified\":true},\"isnad_grade\":\"A+\"}\n\n",
+            )
+            .expect("attestation frame");
+        assert_eq!(third.len(), 1);
+        match &third[0] {
+            MizanSseEvent::Metadata { attestation } => {
+                assert_eq!(attestation.isnad_grade.as_deref(), Some("A+"));
+                assert_eq!(
+                    attestation
+                        .sakk_receipt
+                        .as_ref()
+                        .map(|r| r.receipt_id.as_str()),
+                    Some("sakk-77")
+                );
+                let meta = attestation.to_acp_meta().expect("meta present");
+                assert!(meta.contains_key("sakk_receipt"));
+                assert_eq!(meta.get("isnad_grade").and_then(|v| v.as_str()), Some("A+"));
+            }
+            other => panic!("expected metadata, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn health_probe_prefers_api_health_json_and_rejects_html_spa_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock health");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            // 1. /api/health returns minimal live v3.3.0 JSON
+            let (mut s1, _) = listener.accept().await.expect("accept 1");
+            let mut buf = [0u8; 512];
+            let n = s1.read(&mut buf).await.expect("read 1");
+            let req1 = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req1.starts_with("GET /api/health "),
+                "expected GET /api/health, got {req1}"
+            );
+            let body1 = r#"{"status":"ok"}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body1}",
+                body1.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.expect("write 1");
+            s1.shutdown().await.expect("shutdown 1");
+
+            // 2. SPA HTML fallback must fail loud
+            let (mut s2, _) = listener.accept().await.expect("accept 2");
+            let _ = s2.read(&mut buf).await.expect("read 2");
+            let body2 = "<!DOCTYPE html><html><body>MIZAN</body></html>";
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.expect("write 2");
+            s2.shutdown().await.expect("shutdown 2");
+        });
+
+        let mut cfg = MizanConfig::default();
+        cfg.enabled = true;
+        cfg.server_url = Some(format!("http://{addr}"));
+        let status = MizanClient::probe_health_for_config(&cfg, None)
+            .await
+            .expect("json /api/health ok");
+        assert_eq!(status.status, "ok");
+        assert_eq!(status.modes.len(), 4);
+
+        let html_err = MizanClient::probe_health_for_config(&cfg, None)
+            .await
+            .expect_err("HTML fallback must fail loud");
+        assert!(
+            matches!(html_err, MizanError::StreamProtocol { .. }),
+            "expected StreamProtocol, got {html_err:?}"
+        );
+
+        server.await.expect("mock server done");
+    }
+
+    #[test]
+    fn sse_parser_handles_real_mizan_v3_3_0_wire_events() {
+        let mut parser = SseFrameParser::default();
+        let stream = concat!(
+            "event: status\ndata: {\"type\":\"status\",\"phase\":\"context_preparation\",\"status\":\"running\"}\n\n",
+            "event: thinking\ndata: {\"type\":\"thinking\",\"phase\":\"comprehension\",\"content\":\"Reading workspace\"}\n\n",
+            "event: tool_start\ndata: {\"type\":\"tool_start\",\"tool\":\"read_file\"}\n\n",
+            "event: approval_request\ndata: {\"type\":\"approval_request\",\"approval_id\":\"apr-9\",\"tool\":\"run_shell\",\"input\":{\"cmd\":\"ls\"},\"reason\":\"Needs permission\"}\n\n",
+            "event: chat_stream\ndata: {\"type\":\"chat_stream\",\"chunk\":\"Salam\"}\n\n",
+            "event: chat_complete\ndata: {\"type\":\"chat_complete\",\"finish_reason\":\"stop\",\"response\":\"Salam\",\"cognitive\":{\"sakk_receipt\":{\"seq\":7,\"hash\":\"abc123\",\"outcome\":\"done\",\"display\":\"Verified\"},\"isnad_grade\":\"A\"}}\n\n",
+        );
+        let events = parser
+            .push_bytes(stream.as_bytes())
+            .expect("parse v3.3.0 SSE");
+        assert_eq!(events.len(), 5, "status control frame must be ignored");
+
+        match &events[0] {
+            MizanSseEvent::WorkflowStep(step) => {
+                assert_eq!(step.stage, MizanWorkflowStage::Fahm);
+                assert_eq!(step.label, "comprehension");
+                assert_eq!(step.detail.as_deref(), Some("Reading workspace"));
+            }
+            other => panic!("expected thinking workflow step, got {other:?}"),
+        }
+        match &events[1] {
+            MizanSseEvent::WorkflowStep(step) => {
+                assert_eq!(step.stage, MizanWorkflowStage::Tadbir);
+                assert_eq!(step.label, "read_file");
+                assert_eq!(step.status, "running");
+            }
+            other => panic!("expected tool_start workflow step, got {other:?}"),
+        }
+        match &events[2] {
+            MizanSseEvent::ApprovalHeld {
+                approval_id,
+                tool_name,
+                title,
+                arguments,
+                ..
+            } => {
+                assert_eq!(approval_id, "apr-9");
+                assert_eq!(tool_name, "run_shell");
+                assert_eq!(title, "Needs permission");
+                assert_eq!(
+                    arguments.as_ref().map(|v| &v["cmd"]),
+                    Some(&serde_json::json!("ls"))
+                );
+            }
+            other => panic!("expected approval_request, got {other:?}"),
+        }
+        match &events[3] {
+            MizanSseEvent::Chunk { text, .. } => assert_eq!(text, "Salam"),
+            other => panic!("expected chat_stream chunk, got {other:?}"),
+        }
+        match &events[4] {
+            MizanSseEvent::Done {
+                stop_reason,
+                final_text,
+                attestation,
+            } => {
+                assert_eq!(stop_reason.as_deref(), Some("stop"));
+                assert_eq!(final_text.as_deref(), Some("Salam"));
+                assert_eq!(attestation.isnad_grade.as_deref(), Some("A"));
+                let receipt = attestation.sakk_receipt.as_ref().expect("receipt");
+                assert_eq!(receipt.receipt_id, "7");
+                assert_eq!(receipt.sha256.as_deref(), Some("abc123"));
+                assert_eq!(receipt.status.as_deref(), Some("done"));
+            }
+            other => panic!("expected chat_complete done, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live https://mizan.jubershaikh.com/api/health"]
+    async fn live_mizan_health_probe_jubershaikh() {
+        let mut cfg = MizanConfig::default();
+        cfg.enabled = true;
+        cfg.server_url = Some("https://mizan.jubershaikh.com".to_string());
+        cfg.health_timeout_ms = 8_000;
+        let status = MizanClient::probe_health_for_config(&cfg, None)
+            .await
+            .expect("live https://mizan.jubershaikh.com/api/health reachable");
+        println!("LIVE_MIZAN_HEALTH={status:?}");
+        assert_eq!(status.status, "ok");
+        assert_eq!(status.modes.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn auth_me_and_list_approvals_send_x_api_key_for_mzn_prefix() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock auth");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            for (expected_path, body) in [
+                (
+                    "GET /api/auth/me ",
+                    r#"{"username":"admin","role":"admin","auth_type":"api_key"}"#,
+                ),
+                ("GET /api/chat/approvals ", r#"{"approvals":[]}"#),
+            ] {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.starts_with(expected_path),
+                    "expected {expected_path}, got {req}"
+                );
+                let lower = req.to_ascii_lowercase();
+                assert!(
+                    lower.contains("x-api-key: mzn_test_key_001"),
+                    "expected X-API-Key header in {req}"
+                );
+                assert!(
+                    !lower.contains("authorization: bearer"),
+                    "must not send Bearer header for mzn_ key in {req}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(resp.as_bytes()).await.expect("write");
+                socket.shutdown().await.expect("shutdown");
+            }
+        });
+
+        let mut cfg = MizanConfig::default();
+        cfg.enabled = true;
+        cfg.server_url = Some(format!("http://{addr}"));
+        let client =
+            MizanClient::from_config(&cfg, "mzn_test_key_001".to_string()).expect("client");
+
+        let me = client.auth_me().await.expect("auth/me ok");
+        assert_eq!(me["role"], "admin");
+        assert_eq!(me["auth_type"], "api_key");
+
+        let approvals = client.list_approvals().await.expect("approvals ok");
+        assert_eq!(approvals["approvals"], serde_json::json!([]));
+
+        server.await.expect("mock server done");
+    }
+
+    #[tokio::test]
+    #[ignore = "live authenticated check against https://mizan.jubershaikh.com using macOS Keychain"]
+    async fn live_mizan_authenticated_end_to_end_via_keychain() {
+        let mut cfg = MizanConfig::default();
+        cfg.health_timeout_ms = 8_000;
+        cfg.request_timeout_ms = 30_000;
+
+        let api_key = match resolve_mizan_api_key(&cfg, &AsyncOsKeychain::new(), None).await {
+            Ok(key) => key,
+            Err(MizanError::MissingApiKey {
+                service, account, ..
+            }) => {
+                panic!(
+                    "BLOCKED: no Mizan API key found in macOS Keychain for service='{service}', account='{account}'. Add it locally via Keychain before rerunning."
+                );
+            }
+            Err(err) => panic!("Keychain resolution failed: {err}"),
+        };
+
+        let client = MizanClient::from_config(&cfg, api_key).expect("construct live Mizan client");
+
+        let health = client.health_probe().await.expect("live /api/health");
+        assert_eq!(health.status, "ok");
+        println!("LIVE_AUTH_HEALTH={}", health.status);
+
+        let me = client.auth_me().await.expect("live /api/auth/me");
+        assert!(me.is_object());
+        println!(
+            "LIVE_AUTH_ME role={:?} auth_type={:?} username={:?}",
+            me.get("role"),
+            me.get("auth_type"),
+            me.get("username")
+        );
+
+        let approvals = client
+            .list_approvals()
+            .await
+            .expect("live /api/chat/approvals");
+        println!(
+            "LIVE_APPROVALS_TYPE={}",
+            if approvals.is_array() {
+                "array"
+            } else {
+                "object"
+            }
+        );
+
+        let mut stream = client
+            .open_chat_stream(&MizanChatStreamRequest {
+                session_id: "barq_live_plan_check".to_string(),
+                content: "Reply with exactly: BARQ_OK".to_string(),
+                permission_mode: Some(MizanMode::Plan),
+            })
+            .await
+            .expect("live POST /api/chat/stream (plan mode)");
+
+        let mut collected = String::new();
+        let mut steps = 0usize;
+        while let Some(event) = stream.next_event().await.expect("next SSE event") {
+            match event {
+                MizanSseEvent::Chunk { text, .. } => collected.push_str(&text),
+                MizanSseEvent::WorkflowStep(_) => steps += 1,
+                MizanSseEvent::Done { final_text, .. } => {
+                    if collected.is_empty()
+                        && let Some(text) = final_text
+                    {
+                        collected.push_str(&text);
+                    }
+                    break;
+                }
+                MizanSseEvent::Error { message, code } => {
+                    panic!("live Mizan SSE error (code={code:?}): {message}");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !collected.trim().is_empty(),
+            "expected non-empty reply from live Mizan plan-mode SSE"
+        );
+        println!("LIVE_CHAT_PLAN_STEPS={steps} LIVE_CHAT_PLAN_REPLY={collected}");
+    }
+}

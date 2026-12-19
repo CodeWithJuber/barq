@@ -41,6 +41,9 @@ pub enum BridgeError {
     #[error("sandbox error: {0}")]
     Sandbox(#[from] barq_sandbox::SandboxError),
 
+    #[error("mizan error: {0}")]
+    Mizan(#[from] crate::mizan::MizanError),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
