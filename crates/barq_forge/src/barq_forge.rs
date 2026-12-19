@@ -5,6 +5,7 @@ pub mod error;
 pub mod guards;
 pub mod onboarding;
 
+pub use barq_bridge::{DestructiveGateResult, DestructiveRiskCategory, evaluate_destructive_gate};
 pub use catalog::{ForgeCatalog, ForgeCatalogEntry, discover_forge_catalog};
 pub use client::{
     ForgeBinaryResolution, ForgeClient, ForgeDiscoveryOptions, ForgeDoctorItem, ForgeDoctorReport,

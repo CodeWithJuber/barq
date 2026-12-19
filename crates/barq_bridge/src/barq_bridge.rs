@@ -7,7 +7,8 @@ pub mod mizan;
 pub mod supervisor;
 pub mod tools;
 
-pub use acp::AcpServer;
+pub use acp::{AcpServer, CheckpointCardSnapshot};
+pub use barq_sandbox::{DestructiveGateResult, DestructiveRiskCategory, evaluate_destructive_gate};
 pub use config::{
     BridgeConfig, ConfiguredProvider, MizanConfig, MizanMode, ModelDispatchConfig, SubprocessKind,
     SubprocessSpec,

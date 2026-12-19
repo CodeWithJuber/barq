@@ -12,8 +12,9 @@ pub use airgap::{
     LocalPatchProposal,
 };
 pub use budget::{
-    HardBudgetBreaker, ModelRoute, ProviderKind, SkillCarryItem, SkillCarryReport, TurnUsage,
-    WorkloadRole, audit_skill_carry, estimate_turn_cost_usd, route_for_role,
+    HardBudgetBreaker, ModelRoute, PreRunCostEstimate, ProviderKind, SkillCarryItem,
+    SkillCarryReport, TurnUsage, WorkloadRole, audit_skill_carry, estimate_turn_cost_usd,
+    route_for_role,
 };
 pub use error::RouterError;
 pub use eval::{
@@ -138,6 +139,30 @@ mod tests {
             next_dispatch,
             Err(RouterError::BudgetExceeded { ref scope, .. }) if scope == "per_task"
         ));
+
+        let fresh = HardBudgetBreaker::new(0.02, 1.00).expect("valid fresh budget");
+        let local_est = fresh.estimate_pre_run(ProviderKind::Local, 4000, 8000, 1024);
+        assert_eq!(local_est.min_usd, 0.0);
+        assert_eq!(local_est.max_usd, 0.0);
+        assert!(!local_est.would_exceed_cap);
+        fresh
+            .check_pre_run_estimate(&local_est)
+            .expect("local estimate passes");
+
+        let large_est = fresh.estimate_pre_run(ProviderKind::OpenAi, 4000, 8000, 4096);
+        assert!(large_est.min_usd <= large_est.max_usd);
+        assert!(large_est.would_exceed_cap);
+        assert!(matches!(
+            fresh.check_pre_run_estimate(&large_est),
+            Err(RouterError::BudgetExceeded { ref scope, .. }) if scope == "per_task"
+        ));
+
+        let small_est = fresh.estimate_pre_run(ProviderKind::OpenAi, 200, 200, 256);
+        assert!(small_est.min_usd <= small_est.max_usd);
+        assert!(!small_est.would_exceed_cap);
+        fresh
+            .check_pre_run_estimate(&small_est)
+            .expect("small estimate fits within budget");
     }
 
     #[test]

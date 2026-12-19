@@ -339,7 +339,7 @@ fn main() {
         .unwrap();
 
     log::info!(
-        "========== starting zed version {}, sha {} ==========",
+        "========== starting barq version {}, sha {} ==========",
         app_version,
         app_commit_sha
             .as_ref()
@@ -2550,7 +2550,10 @@ impl project::context_server_store::registry::ContextServerDescriptor
                     .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
             });
 
-            let explicit_node = resolve_barq_managed_node(&managed_resources, cx).await;
+            let explicit_node = match barq_forge::resolve_node_binary(None, true) {
+                Some(path) => Some(path),
+                None => resolve_barq_managed_node(&managed_resources, cx).await,
+            };
             let client =
                 barq_forge::ForgeClient::discover_with_options(barq_forge::ForgeDiscoveryOptions {
                     explicit_node,
@@ -2576,19 +2579,30 @@ impl project::context_server_store::registry::ContextServerDescriptor
                 }
             };
 
-            let client_for_probe = client.clone();
-            let probe_summary = Tokio::spawn_result(cx, async move {
-                barq_forge::probe_and_pin_cortex(&client_for_probe, &probe_dir, &pin_store_path)
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-            .await?;
-
-            if let Some(root) = repo_root {
-                cx.update(|cx| barq_ui::update_cockpit_cortex_probe(cx, &root, &probe_summary));
-            }
-
             let (path, args) = client.command_and_args(&["cortex-mcp"]);
+            let client_for_probe = client;
+            cx.spawn(async move |cx| {
+                let probe_summary = Tokio::spawn_result(cx, async move {
+                    barq_forge::probe_and_pin_cortex(&client_for_probe, &probe_dir, &pin_store_path)
+                        .await
+                        .map_err(anyhow::Error::from)
+                })
+                .await;
+                match probe_summary {
+                    Ok(summary) => {
+                        if let Some(root) = repo_root {
+                            cx.update(|cx| {
+                                barq_ui::update_cockpit_cortex_probe(cx, &root, &summary);
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("forge-cortex background probe failed: {err:#}");
+                    }
+                }
+            })
+            .detach();
+
             Ok(context_server::ContextServerCommand {
                 path,
                 args,
@@ -2658,7 +2672,10 @@ fn inspect_workspace_forge_onboarding(
     }
 
     cx.spawn(async move |cx| {
-        let explicit_node = resolve_barq_managed_node(&managed_resources, cx).await;
+        let explicit_node = match barq_forge::resolve_node_binary(None, true) {
+            Some(path) => Some(path),
+            None => resolve_barq_managed_node(&managed_resources, cx).await,
+        };
         let Ok(client) =
             barq_forge::ForgeClient::discover_with_options(barq_forge::ForgeDiscoveryOptions {
                 explicit_node,

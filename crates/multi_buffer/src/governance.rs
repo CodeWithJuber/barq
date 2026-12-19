@@ -41,6 +41,30 @@ impl LeanWarning {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DiffRiskTier {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+impl DiffRiskTier {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Critical => "CRITICAL",
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+        }
+    }
+
+    pub fn requires_manual_review(self) -> bool {
+        !matches!(self, Self::Low)
+    }
+}
+
 /// Per-buffer (with optional per-hunk row overrides) governance badge metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceBadge {
@@ -74,6 +98,35 @@ impl GovernanceBadge {
             .copied()
             .unwrap_or(self.verify)
     }
+
+    pub fn risk_tier(&self, is_protected_path: bool, is_destructive: bool) -> DiffRiskTier {
+        if is_destructive || is_protected_path {
+            return DiffRiskTier::Critical;
+        }
+        let has_failing_hunk = self
+            .hunk_verdicts
+            .values()
+            .any(|verdict| matches!(verdict, VerifyVerdict::Fail | VerifyVerdict::Incomplete));
+        let has_scope_creep = self
+            .lean
+            .as_ref()
+            .is_some_and(|warning| warning.out_of_spec);
+        if matches!(self.verify, VerifyVerdict::Fail | VerifyVerdict::Incomplete)
+            || has_scope_creep
+            || has_failing_hunk
+        {
+            return DiffRiskTier::High;
+        }
+        if matches!(self.verify, VerifyVerdict::NotConfigured) {
+            return DiffRiskTier::Medium;
+        }
+        DiffRiskTier::Low
+    }
+
+    pub fn requires_manual_review(&self, is_protected_path: bool, is_destructive: bool) -> bool {
+        self.risk_tier(is_protected_path, is_destructive)
+            .requires_manual_review()
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +159,35 @@ mod tests {
         );
         assert_eq!(badge.verdict_for_row(0), VerifyVerdict::Pass);
         assert_eq!(badge.verdict_for_row(10), VerifyVerdict::Fail);
+
+        let clean_pass = GovernanceBadge::new(VerifyVerdict::Pass);
+        assert_eq!(clean_pass.risk_tier(false, false), DiffRiskTier::Low);
+        assert!(!clean_pass.requires_manual_review(false, false));
+
+        let unconfigured = GovernanceBadge::new(VerifyVerdict::NotConfigured);
+        assert_eq!(unconfigured.risk_tier(false, false), DiffRiskTier::Medium);
+        assert!(unconfigured.requires_manual_review(false, false));
+
+        assert_eq!(badge.risk_tier(false, false), DiffRiskTier::High);
+        assert_eq!(clean_pass.risk_tier(true, false), DiffRiskTier::Critical);
+        assert_eq!(clean_pass.risk_tier(false, true), DiffRiskTier::Critical);
+
+        let mut tiers = vec![
+            DiffRiskTier::Low,
+            DiffRiskTier::Medium,
+            DiffRiskTier::Critical,
+            DiffRiskTier::High,
+        ];
+        tiers.sort();
+        assert_eq!(
+            tiers,
+            vec![
+                DiffRiskTier::Critical,
+                DiffRiskTier::High,
+                DiffRiskTier::Medium,
+                DiffRiskTier::Low,
+            ]
+        );
     }
 
     #[gpui::test]

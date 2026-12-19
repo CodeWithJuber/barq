@@ -142,6 +142,33 @@ impl BarqDaemonClient {
         self.run_json_command(&["--repo", &repo_str, "steer", instruction, "--json"])
             .await
     }
+
+    pub async fn fetch_keychain_check(&self) -> Result<serde_json::Value, String> {
+        self.run_json_command(&["keychain-check", "--json"]).await
+    }
+
+    pub async fn rewind_checkpoint(
+        &self,
+        repo_root: &Path,
+        thread_id: &str,
+        checkpoint_id: &str,
+        restore_files: bool,
+    ) -> Result<serde_json::Value, String> {
+        let repo_str = repo_root.to_string_lossy();
+        let mode = if restore_files { "files" } else { "thread" };
+        self.run_json_command(&[
+            "--repo",
+            &repo_str,
+            "checkpoint-rewind",
+            checkpoint_id,
+            "--thread",
+            thread_id,
+            "--mode",
+            mode,
+            "--json",
+        ])
+        .await
+    }
 }
 
 #[cfg(all(test, unix))]

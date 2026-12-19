@@ -48,6 +48,7 @@ pub struct ZedAiOnboarding {
     pub dismiss_onboarding: Option<Arc<dyn Fn(&mut Window, &mut App)>>,
 }
 
+#[allow(dead_code)]
 impl ZedAiOnboarding {
     pub fn new(
         client: Arc<Client>,
@@ -158,35 +159,39 @@ impl ZedAiOnboarding {
         })
     }
 
-    fn render_sign_in_disclaimer(&self, _cx: &mut App) -> AnyElement {
-        let signing_in = matches!(self.sign_in_status, SignInStatus::SigningIn);
-
+    fn render_mizan_setup_card(&self) -> AnyElement {
         v_flex()
             .w_full()
             .relative()
-            .gap_1()
-            .child(Headline::new("Welcome to Barq AI (Mizan)"))
+            .gap_2()
+            .child(Headline::new("Mizan AI (Default in Barq)"))
             .child(
-                Label::new("Sign in to try GPT Luna. Your 14 days begin when you start the trial.")
-                    .color(Color::Muted)
-                    .mb_2(),
+                Label::new(
+                    "Barq uses Mizan AI with bundled ForgeKit v2.7.0 governance. No Zed account or subscription required.",
+                )
+                .color(Color::Muted),
             )
-            .child(PlanDefinitions.sign_in_upsell())
             .child(
-                Button::new("sign_in", "Sign In to Try GPT Luna")
-                    .disabled(signing_in)
+                Label::new(
+                    "Server: https://mizan.jubershaikh.com · Keychain: service \"barq\", account \"mizan_api_key\".",
+                )
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                Button::new("open_barq_ai_settings", "Open Settings")
                     .full_width()
                     .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                    .on_click({
-                        let callback = self.sign_in.clone();
-                        move |_, window, cx| {
-                            telemetry::event!("Start Trial Clicked", state = "pre-sign-in");
-                            callback(window, cx)
-                        }
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(zed_actions::OpenSettings), cx);
                     }),
             )
             .children(self.render_dismiss_button())
             .into_any_element()
+    }
+
+    fn render_sign_in_disclaimer(&self, _cx: &mut App) -> AnyElement {
+        self.render_mizan_setup_card()
     }
 
     fn render_free_plan_state(&self, cx: &mut App) -> AnyElement {
@@ -402,21 +407,8 @@ impl ZedAiOnboarding {
 }
 
 impl RenderOnce for ZedAiOnboarding {
-    fn render(self, _window: &mut ui::Window, cx: &mut App) -> impl IntoElement {
-        if matches!(self.sign_in_status, SignInStatus::SignedIn) {
-            match self.plan {
-                None => self.render_free_plan_state(cx),
-                Some(Plan::ZedFree) => self.render_free_plan_state(cx),
-                Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo) => self.render_delta_plan_state(),
-                Some(Plan::ZedProTrial) => self.render_trial_state(cx),
-                Some(Plan::ZedPro) => self.render_pro_plan_state(cx),
-                Some(Plan::ZedBusiness) => self.render_business_plan_state(cx),
-                Some(Plan::ZedVip) => self.render_vip_plan_state(cx),
-                Some(Plan::ZedStudent) => self.render_student_plan_state(cx),
-            }
-        } else {
-            self.render_sign_in_disclaimer(cx)
-        }
+    fn render(self, _window: &mut ui::Window, _cx: &mut App) -> impl IntoElement {
+        self.render_mizan_setup_card()
     }
 }
 

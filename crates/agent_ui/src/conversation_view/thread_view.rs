@@ -2704,7 +2704,7 @@ impl ThreadView {
                 ThreadError::ZedPaymentRequired => (
                     "payment_required",
                     None,
-                    "You reached your free usage limit. Upgrade to Zed Pro for more prompts."
+                    "Provider usage limit reached. Check your Mizan server or BYO-key settings."
                         .into(),
                 ),
                 ThreadError::Refusal => {
@@ -13170,7 +13170,7 @@ impl ThreadView {
 
     fn render_zed_payment_required_error(&self, cx: &mut Context<Self>) -> Callout {
         const ERROR_MESSAGE: &str =
-            "You reached your free usage limit. Upgrade to Zed Pro for more prompts.";
+            "Provider usage limit reached. Check your Mizan server or BYO-key settings.";
         const DELTA_PLAN_ERROR_MESSAGE: &str =
             "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.";
 

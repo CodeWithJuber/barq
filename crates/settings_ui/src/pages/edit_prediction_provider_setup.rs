@@ -31,9 +31,6 @@ pub(crate) fn render_edit_prediction_setup_page(
 ) -> AnyElement {
     let providers = [
         Some(render_provider_dropdown(window, cx)),
-        Some(render_zed_provider(settings_window, window, cx).into_any_element()),
-        render_github_copilot_provider(settings_window, window, cx)
-            .map(IntoElement::into_any_element),
         Some(
             render_api_key_provider(
                 IconName::Inception,
@@ -876,6 +873,7 @@ fn mercury_settings() -> Box<[SettingsPageItem]> {
     })])
 }
 
+#[allow(dead_code)]
 fn zed_settings() -> Box<[SettingsPageItem]> {
     Box::new([SettingsPageItem::SettingItem(SettingItem {
         title: "Prediction Debounce",
@@ -910,6 +908,7 @@ fn zed_settings() -> Box<[SettingsPageItem]> {
     })])
 }
 
+#[allow(dead_code)]
 fn render_zed_provider(
     settings_window: &SettingsWindow,
     window: &mut Window,
@@ -933,6 +932,7 @@ fn render_zed_provider(
         .child(div().px_neg_8().child(additional_fields))
 }
 
+#[allow(dead_code)]
 fn copilot_settings() -> Box<[SettingsPageItem]> {
     Box::new([SettingsPageItem::SettingItem(SettingItem {
         title: "Prediction Debounce",
@@ -967,6 +967,7 @@ fn copilot_settings() -> Box<[SettingsPageItem]> {
     })])
 }
 
+#[allow(dead_code)]
 fn render_github_copilot_provider(
     settings_window: &SettingsWindow,
     window: &mut Window,

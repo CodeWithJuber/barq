@@ -13,14 +13,20 @@ use barq_harness::{
     EditIntent, LspPosition, LspRange, LspTextEdit, apply_lsp_text_edits, render_hashlines,
     select_edit_route,
 };
-use barq_memory::{BarqMemory, DEFAULT_STATE_MAX_BYTES, SessionStartContext};
+use barq_memory::{
+    BarqMemory, DEFAULT_STATE_MAX_BYTES, PersistedTaskSession, PersistedWorkflowStep,
+    SessionSnapshotStore, SessionStartContext, Trace, TraceKind,
+};
 use barq_router::{
     AnthropicCompatHttpClient, AsyncOsKeychain, CacheAuditor, CalibrationOutcome,
     CalibrationScorecard, ChatCompletionResponse, EvalSummary, EvalTaskRun, HardBudgetBreaker,
     LocalVaultFallback, ModelRoute, OpenAiCompatHttpClient, ProviderKind, RouterError,
     UnifiedModelRouter, VerifiedCredentialStore, WorkloadRole, evaluate_suite, score_calibration,
 };
-use barq_sandbox::{HostFilesystemLocation, SandboxPolicy, probe_sandbox_support, run_sandboxed};
+use barq_sandbox::{
+    HostFilesystemLocation, SandboxPolicy, evaluate_destructive_gate, probe_sandbox_support,
+    run_sandboxed,
+};
 use barq_worktree::{CheckpointStore, ParallelWorktreeManager, RewindMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -89,6 +95,37 @@ struct AcpSessionState {
     pub mode: MizanMode,
     pub last_attestation: Option<MizanAttestation>,
     pub workflow_steps: Vec<MizanWorkflowStep>,
+    pub active_goal: Option<String>,
+    pub plan_summary: Option<String>,
+    pub last_checkpoint_id: Option<String>,
+    pub last_checkpoint_sha256: Option<String>,
+}
+
+impl AcpSessionState {
+    fn new(cwd: PathBuf, mode: MizanMode) -> Self {
+        Self {
+            cwd,
+            session_start: None,
+            pending_steers: Vec::new(),
+            mode,
+            last_attestation: None,
+            workflow_steps: Vec::new(),
+            active_goal: None,
+            plan_summary: None,
+            last_checkpoint_id: None,
+            last_checkpoint_sha256: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointCardSnapshot {
+    pub thread_id: String,
+    pub id: String,
+    pub branch_id: String,
+    pub label: String,
+    pub sha256_short: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -136,6 +173,14 @@ pub struct CockpitStatusSnapshot {
     pub workflow_steps: Vec<MizanWorkflowStep>,
     #[serde(default)]
     pub dhikr_memory_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<CheckpointCardSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted_session: Option<PersistedTaskSession>,
+    #[serde(default)]
+    pub pre_run_estimate_min_usd: f64,
+    #[serde(default)]
+    pub pre_run_estimate_max_usd: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -353,18 +398,20 @@ impl AcpServer {
                     let session_start = BarqMemory::for_repo(&cwd)
                         .session_start_context(None, 5, DEFAULT_STATE_MAX_BYTES)
                         .ok();
-                    let default_mode = self.config.mizan.default_mode;
-                    self.sessions.insert(
-                        session_id.clone(),
-                        AcpSessionState {
-                            cwd,
-                            session_start,
-                            pending_steers: Vec::new(),
-                            mode: default_mode,
-                            last_attestation: None,
-                            workflow_steps: Vec::new(),
-                        },
-                    );
+                    let resumed = load_persisted_session_if_enabled(&cwd);
+                    let default_mode = resumed
+                        .as_ref()
+                        .and_then(|snap| MizanMode::parse_mode_id(&snap.mode))
+                        .unwrap_or(self.config.mizan.default_mode);
+                    let mut state = AcpSessionState::new(cwd, default_mode);
+                    state.session_start = session_start;
+                    if let Some(snap) = resumed {
+                        state.active_goal = snap.active_goal;
+                        state.plan_summary = snap.plan_summary;
+                        state.last_checkpoint_id = snap.last_checkpoint_id;
+                        state.last_checkpoint_sha256 = snap.last_checkpoint_sha256;
+                    }
+                    self.sessions.insert(session_id.clone(), state);
                     let mut response =
                         acp::NewSessionResponse::new(acp::SessionId::new(session_id));
                     if self.config.mizan.enabled {
@@ -393,18 +440,24 @@ impl AcpServer {
                         request.cwd
                     };
                     let default_mode = self.config.mizan.default_mode;
-                    self.sessions
-                        .entry(session_key)
-                        .or_insert_with(|| AcpSessionState {
-                            session_start: BarqMemory::for_repo(&cwd)
-                                .session_start_context(None, 5, DEFAULT_STATE_MAX_BYTES)
-                                .ok(),
-                            cwd,
-                            pending_steers: Vec::new(),
-                            mode: default_mode,
-                            last_attestation: None,
-                            workflow_steps: Vec::new(),
-                        });
+                    self.sessions.entry(session_key).or_insert_with(|| {
+                        let resumed = load_persisted_session_if_enabled(&cwd);
+                        let mode = resumed
+                            .as_ref()
+                            .and_then(|snap| MizanMode::parse_mode_id(&snap.mode))
+                            .unwrap_or(default_mode);
+                        let mut state = AcpSessionState::new(cwd.clone(), mode);
+                        state.session_start = BarqMemory::for_repo(&cwd)
+                            .session_start_context(None, 5, DEFAULT_STATE_MAX_BYTES)
+                            .ok();
+                        if let Some(snap) = resumed {
+                            state.active_goal = snap.active_goal;
+                            state.plan_summary = snap.plan_summary;
+                            state.last_checkpoint_id = snap.last_checkpoint_id;
+                            state.last_checkpoint_sha256 = snap.last_checkpoint_sha256;
+                        }
+                        state
+                    });
                     write_result(writer, request_id, acp::LoadSessionResponse::new()).await
                 }
                 Err(error) => {
@@ -655,13 +708,11 @@ impl AcpServer {
         let session_steps = &mut self
             .sessions
             .entry(session_key.to_string())
-            .or_insert_with(|| AcpSessionState {
-                cwd: self.config.repo_root.clone(),
-                session_start: None,
-                pending_steers: Vec::new(),
-                mode: self.config.mizan.default_mode,
-                last_attestation: None,
-                workflow_steps: Vec::new(),
+            .or_insert_with(|| {
+                AcpSessionState::new(
+                    self.config.repo_root.clone(),
+                    self.config.mizan.default_mode,
+                )
             })
             .workflow_steps;
         session_steps.push(step.clone());
@@ -683,13 +734,11 @@ impl AcpServer {
         let session_att = self
             .sessions
             .entry(session_key.to_string())
-            .or_insert_with(|| AcpSessionState {
-                cwd: self.config.repo_root.clone(),
-                session_start: None,
-                pending_steers: Vec::new(),
-                mode: self.config.mizan.default_mode,
-                last_attestation: None,
-                workflow_steps: Vec::new(),
+            .or_insert_with(|| {
+                AcpSessionState::new(
+                    self.config.repo_root.clone(),
+                    self.config.mizan.default_mode,
+                )
             })
             .last_attestation
             .get_or_insert_with(MizanAttestation::default);
@@ -749,16 +798,10 @@ impl AcpServer {
         } else {
             self.sessions.insert(
                 session_key.to_string(),
-                AcpSessionState {
-                    cwd: self.config.repo_root.clone(),
-                    session_start: None,
-                    pending_steers: Vec::new(),
-                    mode,
-                    last_attestation: None,
-                    workflow_steps: Vec::new(),
-                },
+                AcpSessionState::new(self.config.repo_root.clone(), mode),
             );
         }
+        self.persist_session_snapshot(session_key, &self.config.repo_root.clone());
 
         let notification = acp::SessionNotification::new(
             acp::SessionId::new(session_key.to_string()),
@@ -798,17 +841,12 @@ impl AcpServer {
             Err(err) => return self.write_mizan_rpc_error(writer, request_id, &err).await,
         };
 
-        let (mode, steer) = {
+        let (mode, steer, context_chars) = {
             let session = self
                 .sessions
                 .entry(session_key.to_string())
-                .or_insert_with(|| AcpSessionState {
-                    cwd: repo_root.to_path_buf(),
-                    session_start: None,
-                    pending_steers: Vec::new(),
-                    mode: self.config.mizan.default_mode,
-                    last_attestation: None,
-                    workflow_steps: Vec::new(),
+                .or_insert_with(|| {
+                    AcpSessionState::new(repo_root.to_path_buf(), self.config.mizan.default_mode)
                 });
             session.workflow_steps.clear();
             let pending = std::mem::take(&mut session.pending_steers);
@@ -817,18 +855,88 @@ impl AcpServer {
             } else {
                 Some(pending.join("\n"))
             };
-            (session.mode, steer)
+            let ctx_chars = session
+                .session_start
+                .as_ref()
+                .map(|ctx| ctx.rendered_prompt_block.len())
+                .unwrap_or(0);
+            (session.mode, steer, ctx_chars)
         };
+
+        // P0-3: Pre-run cost estimate & deterministic hard cap BEFORE calling Mizan.
+        let estimate = self.budget_breaker.estimate_pre_run(
+            ProviderKind::OpenAi,
+            user_prompt.len(),
+            context_chars,
+            2048,
+        );
+        if let Err(budget_err) = self.budget_breaker.check_pre_run_estimate(&estimate) {
+            let data = serde_json::json!({
+                "kind": "budget_exceeded",
+                "min_usd": estimate.min_usd,
+                "max_usd": estimate.max_usd,
+                "remaining_task_usd": estimate.remaining_task_usd,
+                "remaining_daily_usd": estimate.remaining_daily_usd,
+                "per_task_limit_usd": self.budget_breaker.per_task_limit_usd,
+                "daily_limit_usd": self.budget_breaker.daily_limit_usd,
+            });
+            return write_error_with_data(
+                writer,
+                request_id,
+                -32002,
+                budget_err.to_string(),
+                Some(data),
+            )
+            .await;
+        }
+
+        // P0-1: Automatic pre-turn checkpoint when inside a Git workspace.
+        let mut checkpoint_note = None;
+        if repo_root.join(".git").exists() {
+            let summary = truncate_prompt_summary(user_prompt);
+            if let Ok(node) = CheckpointStore::for_repo(repo_root)
+                .record_turn(session_key, "pre-turn", Some(summary.clone()))
+                .await
+            {
+                checkpoint_note = Some(node.id.clone());
+                if let Some(session) = self.sessions.get_mut(session_key) {
+                    session.active_goal = Some(summary);
+                    session.last_checkpoint_id = Some(node.id.clone());
+                    session.last_checkpoint_sha256 = Some(node.sha256);
+                }
+            }
+        }
+        if checkpoint_note.is_none()
+            && let Some(session) = self.sessions.get_mut(session_key)
+        {
+            session.active_goal = Some(truncate_prompt_summary(user_prompt));
+        }
+
         self.last_workflow_steps.clear();
+        let detail = match &checkpoint_note {
+            Some(cp_id) => format!(
+                "mode={} | checkpoint={cp_id} | est=${:.4}..${:.4}",
+                mode.as_str(),
+                estimate.min_usd,
+                estimate.max_usd
+            ),
+            None => format!(
+                "mode={} | est=${:.4}..${:.4}",
+                mode.as_str(),
+                estimate.min_usd,
+                estimate.max_usd
+            ),
+        };
         self.record_workflow_step(
             session_key,
             MizanWorkflowStep {
                 stage: MizanWorkflowStage::Task,
                 label: "Prompt dispatched".to_string(),
-                detail: Some(format!("mode={}", mode.as_str())),
+                detail: Some(detail),
                 status: "running".to_string(),
             },
         );
+        self.persist_session_snapshot(session_key, repo_root);
 
         let content = match steer {
             Some(steer_text) => format!("[Operator steer]\n{steer_text}\n\n{user_prompt}"),
@@ -893,6 +1001,7 @@ impl AcpServer {
                     return self.write_mizan_rpc_error(writer, request_id, &err).await;
                 }
                 EitherStreamOrInbound::Stream(Ok(None)) => {
+                    self.record_turn_provenance_and_persist(session_key, repo_root, mode);
                     return write_result(
                         writer,
                         request_id,
@@ -972,11 +1081,35 @@ impl AcpServer {
                                 status: "pending".to_string(),
                             },
                         );
+                        // P0-4: Deterministic destructive-command / outside-workspace gate.
+                        let destructive = evaluate_destructive_gate(
+                            repo_root,
+                            &tool_name,
+                            arguments.as_ref().unwrap_or(&serde_json::Value::Null),
+                        );
+                        let effective_title = if destructive.blocked {
+                            let reason = destructive
+                                .reason
+                                .as_deref()
+                                .unwrap_or("destructive operation");
+                            self.record_workflow_step(
+                                session_key,
+                                MizanWorkflowStep {
+                                    stage: MizanWorkflowStage::Guards,
+                                    label: format!("Destructive gate escalated: {tool_name}"),
+                                    detail: Some(reason.to_string()),
+                                    status: "escalated".to_string(),
+                                },
+                            );
+                            format!("[DESTRUCTIVE APPROVAL REQUIRED] {title} — {reason}")
+                        } else {
+                            title
+                        };
                         let call_id = acp::ToolCallId::new(tool_call_id);
                         let pending_update = acp::ToolCallUpdate::new(
                             call_id.clone(),
                             acp::ToolCallUpdateFields::new()
-                                .title(title)
+                                .title(effective_title)
                                 .name(tool_name.clone())
                                 .status(acp::ToolCallStatus::Pending)
                                 .raw_input(arguments),
@@ -997,31 +1130,32 @@ impl AcpServer {
                         ));
                         self.next_outbound_request_seq += 1;
 
+                        let mut perm_options = vec![acp::PermissionOption::new(
+                            "allow_once",
+                            "Allow once",
+                            acp::PermissionOptionKind::AllowOnce,
+                        )];
+                        if !destructive.blocked {
+                            perm_options.push(acp::PermissionOption::new(
+                                "allow_always",
+                                "Always allow",
+                                acp::PermissionOptionKind::AllowAlways,
+                            ));
+                        }
+                        perm_options.push(acp::PermissionOption::new(
+                            "reject_once",
+                            "Deny once",
+                            acp::PermissionOptionKind::RejectOnce,
+                        ));
+                        perm_options.push(acp::PermissionOption::new(
+                            "reject_always",
+                            "Always deny",
+                            acp::PermissionOptionKind::RejectAlways,
+                        ));
                         let perm_req = acp::RequestPermissionRequest::new(
                             acp_session_id.clone(),
                             pending_update,
-                            vec![
-                                acp::PermissionOption::new(
-                                    "allow_once",
-                                    "Allow once",
-                                    acp::PermissionOptionKind::AllowOnce,
-                                ),
-                                acp::PermissionOption::new(
-                                    "allow_always",
-                                    "Always allow",
-                                    acp::PermissionOptionKind::AllowAlways,
-                                ),
-                                acp::PermissionOption::new(
-                                    "reject_once",
-                                    "Deny once",
-                                    acp::PermissionOptionKind::RejectOnce,
-                                ),
-                                acp::PermissionOption::new(
-                                    "reject_always",
-                                    "Always deny",
-                                    acp::PermissionOptionKind::RejectAlways,
-                                ),
-                            ],
+                            perm_options,
                         );
                         write_request(
                             writer,
@@ -1148,6 +1282,9 @@ impl AcpServer {
                             Some("cancelled") => acp::StopReason::Cancelled,
                             _ => acp::StopReason::EndTurn,
                         };
+                        if matches!(reason, acp::StopReason::EndTurn) {
+                            self.record_turn_provenance_and_persist(session_key, repo_root, mode);
+                        }
                         return write_result(writer, request_id, acp::PromptResponse::new(reason))
                             .await;
                     }
@@ -1973,6 +2110,16 @@ pub async fn build_cockpit_snapshot(
     let dhikr_memory_enabled = BarqMemory::for_repo(repo_root)
         .is_memory_enabled()
         .unwrap_or(true);
+    let checkpoints = list_repo_checkpoints(repo_root, None);
+    let persisted_session = if dhikr_memory_enabled {
+        SessionSnapshotStore::for_repo(repo_root)
+            .load()
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let sample_est = budget_breaker.estimate_pre_run(ProviderKind::OpenAi, 1200, 4000, 2048);
     let control_state = if budget_breaker.check_before_dispatch(0.0).is_err() {
         "stopped_by_budget"
     } else {
@@ -1996,7 +2143,143 @@ pub async fn build_cockpit_snapshot(
         mizan_attestation: None,
         workflow_steps: Vec::new(),
         dhikr_memory_enabled,
+        checkpoints,
+        persisted_session,
+        pre_run_estimate_min_usd: sample_est.min_usd,
+        pre_run_estimate_max_usd: sample_est.max_usd,
     })
+}
+
+pub fn list_repo_checkpoints(
+    repo_root: &Path,
+    thread_filter: Option<&str>,
+) -> Vec<CheckpointCardSnapshot> {
+    let store = CheckpointStore::for_repo(repo_root);
+    let dir = store.checkpoints_dir();
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut cards = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(filter) = thread_filter
+                && stem != filter
+            {
+                continue;
+            }
+            if let Ok(Some(thread)) = store.load_thread(stem) {
+                for node in thread.checkpoints.values() {
+                    let sha_short = if node.sha256.len() > 12 {
+                        node.sha256[..12].to_string()
+                    } else {
+                        node.sha256.clone()
+                    };
+                    cards.push(CheckpointCardSnapshot {
+                        thread_id: thread.thread_id.clone(),
+                        id: node.id.clone(),
+                        branch_id: node.branch_id.clone(),
+                        label: node.label.clone(),
+                        sha256_short: sha_short,
+                        created_at: node.created_at.clone(),
+                    });
+                }
+            }
+        }
+    }
+    cards.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    cards.truncate(5);
+    cards
+}
+
+fn load_persisted_session_if_enabled(repo_root: &Path) -> Option<PersistedTaskSession> {
+    let memory = BarqMemory::for_repo(repo_root);
+    if !memory.is_memory_enabled().unwrap_or(true) {
+        return None;
+    }
+    SessionSnapshotStore::for_repo(repo_root)
+        .load()
+        .ok()
+        .flatten()
+}
+
+fn truncate_prompt_summary(prompt: &str) -> String {
+    let compact: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.len() <= 120 {
+        compact
+    } else {
+        format!("{}...", &compact[..120])
+    }
+}
+
+impl AcpServer {
+    fn persist_session_snapshot(&self, session_key: &str, repo_root: &Path) {
+        let memory = BarqMemory::for_repo(repo_root);
+        if !memory.is_memory_enabled().unwrap_or(true) {
+            return;
+        }
+        let Some(session) = self.sessions.get(session_key) else {
+            return;
+        };
+        let mut snapshot = PersistedTaskSession::new(session_key, session.mode.as_str());
+        snapshot.active_goal = session.active_goal.clone();
+        snapshot.plan_summary = session.plan_summary.clone();
+        snapshot.last_checkpoint_id = session.last_checkpoint_id.clone();
+        snapshot.last_checkpoint_sha256 = session.last_checkpoint_sha256.clone();
+        snapshot.workflow_steps = session
+            .workflow_steps
+            .iter()
+            .map(|step| PersistedWorkflowStep {
+                stage: step.stage.display_name().to_string(),
+                label: step.label.clone(),
+                status: step.status.clone(),
+                detail: step.detail.clone(),
+            })
+            .collect();
+        if let Err(err) = SessionSnapshotStore::for_repo(repo_root).save(&snapshot) {
+            tracing::warn!(%err, "failed persisting session snapshot");
+        }
+    }
+
+    fn record_turn_provenance_and_persist(
+        &self,
+        session_key: &str,
+        repo_root: &Path,
+        mode: MizanMode,
+    ) {
+        let memory = BarqMemory::for_repo(repo_root);
+        if memory.is_memory_enabled().unwrap_or(true)
+            && let Ok(mut ledger) = memory.open_ledger()
+        {
+            let checkpoint_id = self
+                .sessions
+                .get(session_key)
+                .and_then(|s| s.last_checkpoint_id.as_deref())
+                .unwrap_or("none");
+            let receipt_id = self
+                .sessions
+                .get(session_key)
+                .and_then(|s| s.last_attestation.as_ref())
+                .and_then(|a| a.sakk_receipt.as_ref())
+                .map(|r| r.receipt_id.as_str())
+                .unwrap_or("none");
+            let summary = format!(
+                "Mizan turn completed: session={session_key} mode={} checkpoint={checkpoint_id} sakk={receipt_id}",
+                mode.as_str()
+            );
+            let trace = Trace::new(TraceKind::Observation, summary, "barq-daemon/mizan");
+            if let Err(err) = ledger.remember(trace) {
+                tracing::warn!(%err, "failed recording turn provenance trace");
+            }
+        }
+        self.persist_session_snapshot(session_key, repo_root);
+    }
 }
 
 pub fn collect_memory_conflicts(
@@ -4161,5 +4444,233 @@ mod tests {
             .expect("disabled slash succeeds");
         guard_task.await.expect("guard done");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn mizan_p0_checkpoint_provenance_budget_cap_destructive_gate_and_session_resume() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1. P0-3: Hard budget cap blocks dispatch BEFORE any HTTP request.
+        let temp_budget = TempDir::new().expect("temp budget repo");
+        let listener_budget = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind budget listener");
+        let budget_addr = listener_budget.local_addr().expect("budget addr");
+        let budget_hits = Arc::new(AtomicUsize::new(0));
+        let budget_hits_bg = budget_hits.clone();
+        let budget_task = tokio::spawn(async move {
+            if let Ok(Ok((_sock, _))) = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                listener_budget.accept(),
+            )
+            .await
+            {
+                budget_hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut cfg_budget = BridgeConfig::default_for_repo(temp_budget.path());
+        for spec in &mut cfg_budget.subprocesses {
+            spec.enabled = false;
+        }
+        cfg_budget.mizan.enabled = true;
+        cfg_budget.mizan.server_url = Some(format!("http://{budget_addr}"));
+        let vault = LocalVaultFallback::open(temp_budget.path().join("vault.json"), "pw-test");
+        VerifiedCredentialStore::new(vault.clone())
+            .store_and_verify(
+                &cfg_budget.mizan.keychain_service,
+                &cfg_budget.mizan.keychain_account,
+                "mzn_test_key",
+            )
+            .expect("store mock key");
+        let mut srv_budget = AcpServer::new(cfg_budget).expect("budget server");
+        srv_budget.local_vault = Some(vault);
+        srv_budget.budget_breaker = HardBudgetBreaker::new(0.001, 0.001).expect("tiny cap");
+        let req_prompt = format!(
+            "{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "session/prompt",
+                "params": acp::PromptRequest::new("s-budget", vec!["hello world".into()]),
+            })
+        );
+        let mut out_budget = Vec::new();
+        srv_budget
+            .serve(BufReader::new(req_prompt.as_bytes()), &mut out_budget)
+            .await
+            .expect("budget check returns rpc error");
+        budget_task.await.expect("budget listener done");
+        assert_eq!(budget_hits.load(Ordering::SeqCst), 0);
+        let budget_resp: serde_json::Value = serde_json::from_slice(
+            std::str::from_utf8(&out_budget)
+                .expect("utf8")
+                .trim()
+                .as_bytes(),
+        )
+        .expect("json resp");
+        assert_eq!(
+            budget_resp
+                .pointer("/error/data/kind")
+                .and_then(|v| v.as_str()),
+            Some("budget_exceeded")
+        );
+
+        // 2. P0-1, P0-4, P0-5: Mock Mizan SSE with destructive ApprovalHeld + EndTurn.
+        let temp_repo = TempDir::new().expect("temp git repo");
+        Command::new("git")
+            .args(["init"])
+            .current_dir(temp_repo.path())
+            .output()
+            .await
+            .expect("git init");
+        Command::new("git")
+            .args(["config", "user.email", "barq@test.local"])
+            .current_dir(temp_repo.path())
+            .output()
+            .await
+            .expect("git config email");
+        Command::new("git")
+            .args(["config", "user.name", "Barq Test"])
+            .current_dir(temp_repo.path())
+            .output()
+            .await
+            .expect("git config name");
+        std::fs::write(temp_repo.path().join("README.md"), "hello\n").expect("write readme");
+        Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(temp_repo.path())
+            .output()
+            .await
+            .expect("git add");
+        Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(temp_repo.path())
+            .output()
+            .await
+            .expect("git commit");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mizan");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /api/chat/stream") {
+                    let body = concat!(
+                        "event: approval_request\n",
+                        "data: {\"approval_id\":\"apr-destr\",\"tool_call_id\":\"tc-1\",\"tool_name\":\"bash\",\"title\":\"Run cleanup\",\"arguments\":{\"command\":\"rm -rf build/\"}}\n\n",
+                        "event: chat_stream\n",
+                        "data: {\"text\":\"Blocked safely.\"}\n\n",
+                        "event: chat_complete\n",
+                        "data: {\"stop_reason\":\"end_turn\"}\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = "{\"ok\":true}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let mut cfg = BridgeConfig::default_for_repo(temp_repo.path());
+        for spec in &mut cfg.subprocesses {
+            spec.enabled = false;
+        }
+        cfg.mizan.enabled = true;
+        cfg.mizan.server_url = Some(format!("http://{addr}"));
+        let vault2 = LocalVaultFallback::open(temp_repo.path().join("vault.json"), "pw-test");
+        VerifiedCredentialStore::new(vault2.clone())
+            .store_and_verify(
+                &cfg.mizan.keychain_service,
+                &cfg.mizan.keychain_account,
+                "mzn_test_key",
+            )
+            .expect("store mock key2");
+        let mut srv = AcpServer::new(cfg.clone()).expect("srv");
+        srv.local_vault = Some(vault2);
+
+        let lines = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/prompt",
+                "params": acp::PromptRequest::new("s-p0", vec!["clean up build".into()]),
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "barq-perm-1",
+                "result": { "outcome": { "outcome": "selected", "optionId": "reject_once" } }
+            })
+        );
+        let mut out = Vec::new();
+        srv.serve(BufReader::new(lines.as_bytes()), &mut out)
+            .await
+            .expect("p0 prompt turn completes");
+        server_task.await.expect("mock mizan done");
+
+        let out_str = String::from_utf8(out).expect("utf8 output");
+        assert!(
+            out_str.contains("[DESTRUCTIVE APPROVAL REQUIRED]"),
+            "expected destructive prefix, got: {out_str}"
+        );
+        assert!(
+            !out_str.contains("\"allow_always\""),
+            "destructive approval must strip allow_always, got: {out_str}"
+        );
+
+        // P0-1: Checkpoint created + hash-chained provenance ledger record exists & verifies.
+        let cps = list_repo_checkpoints(temp_repo.path(), Some("s-p0"));
+        assert!(!cps.is_empty(), "expected automatic pre-turn checkpoint");
+        let ledger_report = run_verify_ledger(temp_repo.path(), None).expect("verify ledger");
+        assert!(ledger_report.ok);
+        assert!(ledger_report.records >= 1);
+
+        // P0-5: Session snapshot persisted and resumed by a brand-new AcpServer instance.
+        let saved = SessionSnapshotStore::for_repo(temp_repo.path())
+            .load()
+            .expect("load snapshot")
+            .expect("snapshot saved");
+        assert_eq!(
+            saved.last_checkpoint_id.as_deref(),
+            Some(cps[0].id.as_str())
+        );
+        let mut srv2 = AcpServer::new(cfg).expect("fresh server");
+        let new_req = format!(
+            "{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "session/new",
+                "params": acp::NewSessionRequest::new(temp_repo.path()),
+            })
+        );
+        let mut out2 = Vec::new();
+        srv2.serve(BufReader::new(new_req.as_bytes()), &mut out2)
+            .await
+            .expect("fresh session/new resumes");
+        let resumed_state = srv2.sessions.values().next().expect("session inserted");
+        assert_eq!(
+            resumed_state.last_checkpoint_id.as_deref(),
+            Some(cps[0].id.as_str())
+        );
     }
 }

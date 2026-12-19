@@ -1,6 +1,7 @@
 use crate::badges::{BadgeVerifyVerdict, GovernanceBadgeView};
 use crate::daemon_client::BarqDaemonClient;
 use crate::{PauseActiveAgent, StopActiveAgent};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled, Window, div, px, rgb,
@@ -220,6 +221,93 @@ impl Default for BarqStripSummary {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeRiskTier {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+impl WorktreeRiskTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Critical => "CRITICAL",
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+        }
+    }
+
+    pub fn requires_manual_review(self) -> bool {
+        !matches!(self, Self::Low)
+    }
+
+    pub fn badge_colors(self) -> (u32, u32) {
+        match self {
+            Self::Critical => (0x3d1c1e, 0xf85149),
+            Self::High => (0x3a2c14, 0xf59e0b),
+            Self::Medium => (0x1b2b3a, 0x58a6ff),
+            Self::Low => (0x0f3d39, 0x14b8a6),
+        }
+    }
+}
+
+pub fn classify_worktree_risk(card: &WorktreeCard) -> WorktreeRiskTier {
+    let touches_protected = card.changed_files.iter().any(|path| {
+        let lower = path.to_ascii_lowercase();
+        lower.ends_with(".env")
+            || lower.contains(".env.")
+            || lower.contains("migrations/")
+            || lower.contains(".github/workflows/")
+            || lower.contains(".git/hooks/")
+            || lower.contains("secrets")
+            || lower.contains("credentials")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+    });
+    if touches_protected {
+        return WorktreeRiskTier::Critical;
+    }
+    let verdict = BadgeVerifyVerdict::from_str_lossy(&card.verify_verdict);
+    if matches!(
+        verdict,
+        BadgeVerifyVerdict::Fail | BadgeVerifyVerdict::Incomplete
+    ) || card.lean_warning
+    {
+        return WorktreeRiskTier::High;
+    }
+    if matches!(verdict, BadgeVerifyVerdict::NotConfigured) {
+        return WorktreeRiskTier::Medium;
+    }
+    WorktreeRiskTier::Low
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointCard {
+    pub thread_id: String,
+    pub id: String,
+    pub branch_id: String,
+    pub label: String,
+    pub sha256_short: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedSessionSummary {
+    pub session_id: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CockpitDaemonSnapshot {
     pub task_spent_usd: f64,
@@ -242,6 +330,14 @@ pub struct CockpitDaemonSnapshot {
     pub workflow_steps: Vec<WorkflowStepBadge>,
     #[serde(default = "default_true")]
     pub dhikr_memory_enabled: bool,
+    #[serde(default)]
+    pub checkpoints: Vec<CheckpointCard>,
+    #[serde(default)]
+    pub persisted_session: Option<PersistedSessionSummary>,
+    #[serde(default)]
+    pub pre_run_estimate_min_usd: f64,
+    #[serde(default)]
+    pub pre_run_estimate_max_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +366,30 @@ pub struct CockpitState {
     pub guard_results: Vec<GuardStatusBadge>,
     #[serde(default)]
     pub forge_catalog: Option<ForgeCatalogSummary>,
+    #[serde(default = "default_mizan_server_url")]
+    pub mizan_server_url: String,
+    #[serde(default = "default_mizan_mode")]
+    pub mizan_mode: String,
+    #[serde(default)]
+    pub keychain_status: Option<String>,
+    #[serde(default)]
+    pub mizan_health_status: Option<String>,
+    #[serde(default)]
+    pub checkpoints: Vec<CheckpointCard>,
+    #[serde(default)]
+    pub persisted_session: Option<PersistedSessionSummary>,
+    #[serde(default)]
+    pub pre_run_estimate_min_usd: f64,
+    #[serde(default)]
+    pub pre_run_estimate_max_usd: f64,
+}
+
+fn default_mizan_server_url() -> String {
+    "https://mizan.jubershaikh.com".to_string()
+}
+
+fn default_mizan_mode() -> String {
+    "plan".to_string()
 }
 
 impl Default for CockpitState {
@@ -290,6 +410,14 @@ impl Default for CockpitState {
             dhikr_memory_enabled: true,
             guard_results: Vec::new(),
             forge_catalog: None,
+            mizan_server_url: default_mizan_server_url(),
+            mizan_mode: default_mizan_mode(),
+            keychain_status: None,
+            mizan_health_status: None,
+            checkpoints: Vec::new(),
+            persisted_session: None,
+            pre_run_estimate_min_usd: 0.0,
+            pre_run_estimate_max_usd: 0.0,
         }
     }
 }
@@ -325,10 +453,24 @@ impl CockpitState {
         self.mizan_attestation = snapshot.mizan_attestation.filter(|att| !att.is_empty());
         self.workflow_steps = snapshot.workflow_steps;
         self.dhikr_memory_enabled = snapshot.dhikr_memory_enabled;
+        self.checkpoints = snapshot.checkpoints;
+        self.persisted_session = snapshot.persisted_session;
+        self.pre_run_estimate_min_usd = snapshot.pre_run_estimate_min_usd;
+        self.pre_run_estimate_max_usd = snapshot.pre_run_estimate_max_usd;
         if let Some(control_state) = snapshot.control_state {
             self.control.state = control_state;
             self.last_control_error = None;
         }
+    }
+
+    pub fn sorted_worktrees_by_risk(&self) -> Vec<(WorktreeRiskTier, &WorktreeCard)> {
+        let mut items: Vec<(WorktreeRiskTier, &WorktreeCard)> = self
+            .worktrees
+            .iter()
+            .map(|card| (classify_worktree_risk(card), card))
+            .collect();
+        items.sort_by_key(|(tier, card)| (*tier, card.task_id.as_str()));
+        items
     }
 
     pub fn status_strip_summary(&self) -> BarqStripSummary {
@@ -584,6 +726,163 @@ impl BarqCockpitView {
         });
     }
 
+    fn run_forge_doctor(&mut self, cx: &mut Context<Self>) {
+        let repo_root = self
+            .state
+            .forge_onboarding
+            .as_ref()
+            .map(|card| card.repo_root.clone())
+            .or_else(|| self.state.repo_root.clone())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        self.state.last_refresh_status = Some("running ForgeKit doctor...".to_string());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let work = async {
+                        let client =
+                            barq_forge::ForgeClient::discover().map_err(|err| err.to_string())?;
+                        client
+                            .doctor(&repo_root)
+                            .await
+                            .map_err(|err| err.to_string())
+                    };
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        work.await
+                    } else {
+                        match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(runtime) => runtime.block_on(work),
+                            Err(error) => Err(format!("failed to build tokio runtime: {error}")),
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(report) => {
+                        let ver = report
+                            .forgekit_version
+                            .clone()
+                            .unwrap_or_else(|| "2.7.0".to_string());
+                        let ok_count = report
+                            .results
+                            .iter()
+                            .filter(|item| {
+                                item.status.eq_ignore_ascii_case("ok")
+                                    || item.status.eq_ignore_ascii_case("pass")
+                            })
+                            .count();
+                        let total = report.results.len();
+                        let summary = format!("{ok_count}/{total} checks passed");
+                        let card = view
+                            .state
+                            .forge_onboarding
+                            .get_or_insert_with(ForgeOnboardingCardState::default);
+                        card.forgekit_version = Some(ver);
+                        card.node_version = report.node_version;
+                        card.overall_ok = Some(report.overall_ok);
+                        card.doctor_summary = Some(summary.clone());
+                        view.state.last_refresh_status = Some(format!("doctor: {summary}"));
+                    }
+                    Err(err) => {
+                        view.state.last_refresh_status = Some(format!("refresh error: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_forge_verify(&mut self, cx: &mut Context<Self>) {
+        let repo_root = self
+            .state
+            .forge_onboarding
+            .as_ref()
+            .map(|card| card.repo_root.clone())
+            .or_else(|| self.state.repo_root.clone())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        self.state.last_refresh_status = Some("running ForgeKit verify...".to_string());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let work = async {
+                        let client =
+                            barq_forge::ForgeClient::discover().map_err(|err| err.to_string())?;
+                        client
+                            .verify(&repo_root, None)
+                            .await
+                            .map_err(|err| err.to_string())
+                    };
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        work.await
+                    } else {
+                        match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(runtime) => runtime.block_on(work),
+                            Err(error) => Err(format!("failed to build tokio runtime: {error}")),
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(value) => {
+                        let verdict = value
+                            .get("verdict")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("completed");
+                        view.state.last_refresh_status = Some(format!("verify: {verdict}"));
+                    }
+                    Err(err) => {
+                        view.state.last_refresh_status = Some(format!("refresh error: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_guard_sweep(&mut self, cx: &mut Context<Self>) {
+        let repo_root = self
+            .state
+            .forge_onboarding
+            .as_ref()
+            .map(|card| card.repo_root.clone())
+            .or_else(|| self.state.repo_root.clone())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let results = barq_forge::run_local_guard_sweep(&repo_root, &[]);
+        let badges: Vec<GuardStatusBadge> = results
+            .into_iter()
+            .map(|result| GuardStatusBadge {
+                guard: result.guard.as_str().to_string(),
+                verdict: format!("{:?}", result.verdict).to_ascii_uppercase(),
+                detail: result.detail,
+            })
+            .collect();
+        let count = badges.len();
+        self.state.guard_results = badges;
+        self.state.last_refresh_status = Some(format!("guard sweep: {count} checks completed"));
+        cx.notify();
+    }
+
     fn initialize_forgekit(&mut self, cx: &mut Context<Self>) {
         let Some(repo_root) = self
             .state
@@ -739,6 +1038,9 @@ impl Render for BarqCockpitView {
         };
 
         let mut root = div()
+            .id("cockpit-scroll")
+            .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -761,7 +1063,7 @@ impl Render for BarqCockpitView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .child("Barq Cockpit (forge dash)")
+                    .child("⚡ Barq Cockpit (Mizan + ForgeKit)")
                     .child(
                         div()
                             .flex()
@@ -861,6 +1163,15 @@ impl Render for BarqCockpitView {
             ))
             .child(
                 div()
+                    .text_color(rgb(0x8b949e))
+                    .child(format!(
+                        "Pre-Run Est: ${:.4}–${:.4} | Hard Cap Enforcement: STOP before dispatch (no surprise overage)",
+                        self.state.pre_run_estimate_min_usd,
+                        self.state.pre_run_estimate_max_usd
+                    )),
+            )
+            .child(
+                div()
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -876,7 +1187,168 @@ impl Render for BarqCockpitView {
                         self.state.meter.daily_limit_usd,
                     )),
             )
-            .child(format!("Disclosure: {}", self.state.control.ai_disclosure));
+            .child(format!("Disclosure: {}", self.state.control.ai_disclosure))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x1b1f27))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0x14b8a6))
+                                            .child(format!(
+                                                "Mizan AI: {} (mode: {})",
+                                                self.state.mizan_server_url, self.state.mizan_mode
+                                            )),
+                                    )
+                                    .child(div().text_color(rgb(0x8b949e)).child(format!(
+                                        "Keychain (barq / mizan_api_key): {}",
+                                        self.state
+                                            .keychain_status
+                                            .as_deref()
+                                            .unwrap_or("not checked yet")
+                                    )))
+                                    .when_some(
+                                        self.state.mizan_health_status.clone(),
+                                        |el, status| {
+                                            el.child(
+                                                div()
+                                                    .text_color(rgb(0xc9d1d9))
+                                                    .child(format!("Probe: {status}")),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("cockpit-check-mizan-keychain")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x0f3d39))
+                                    .text_color(rgb(0x14b8a6))
+                                    .cursor_pointer()
+                                    .child("Test Daemon & Keychain")
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.state.mizan_health_status =
+                                            Some("probing barq-daemon...".to_string());
+                                        cx.notify();
+                                        Self::spawn_daemon_task(
+                                            cx,
+                                            |client| async move {
+                                                client.fetch_keychain_check().await
+                                            },
+                                            |view, result| match result {
+                                                Ok(payload) => {
+                                                    let available = payload
+                                                        .get("available")
+                                                        .and_then(|v| v.as_bool())
+                                                        .unwrap_or(false);
+                                                    let detail = payload
+                                                        .get("detail")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("read-only probe complete");
+                                                    view.state.keychain_status = Some(if available {
+                                                        "Available (read-only verified)".to_string()
+                                                    } else {
+                                                        format!("Unavailable ({detail})")
+                                                    });
+                                                    view.state.mizan_health_status = Some(if available {
+                                                        "Daemon & Keychain ready".to_string()
+                                                    } else {
+                                                        format!("Check needed: {detail}")
+                                                    });
+                                                }
+                                                Err(err) => {
+                                                    view.state.keychain_status =
+                                                        Some("Probe error".to_string());
+                                                    view.state.mizan_health_status =
+                                                        Some(format!("Error: {err}"));
+                                                }
+                                            },
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("cockpit-quick-doctor")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x21262d))
+                                    .text_color(rgb(0xe6edf3))
+                                    .cursor_pointer()
+                                    .child("Run Doctor")
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.run_forge_doctor(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("cockpit-quick-verify")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x21262d))
+                                    .text_color(rgb(0xe6edf3))
+                                    .cursor_pointer()
+                                    .child("Run Verify")
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.run_forge_verify(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("cockpit-quick-guards")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x21262d))
+                                    .text_color(rgb(0xe6edf3))
+                                    .cursor_pointer()
+                                    .child("Guard Sweep")
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.run_guard_sweep(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("cockpit-quick-sdd")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x1f6feb))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .child("SDD Spec Pane")
+                                    .on_click(|_event, _window, cx| {
+                                        crate::open_sdd_window(cx);
+                                    }),
+                            ),
+                    ),
+            );
 
         if let Some(error) = &self.state.last_control_error {
             root = root.child(
@@ -1233,7 +1705,160 @@ impl Render for BarqCockpitView {
             root = root.child(standalone);
         }
 
-        for (idx, card) in self.state.worktrees.iter().enumerate() {
+        if let Some(session) = &self.state.persisted_session {
+            let goal = session.active_goal.as_deref().unwrap_or("(no active goal)");
+            let cp = session.last_checkpoint_id.as_deref().unwrap_or("none");
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x182524))
+                    .text_color(rgb(0x14b8a6))
+                    .child(format!(
+                        "Session Resume Ready: {} (mode: {}, last checkpoint: {})",
+                        session.session_id, session.mode, cp
+                    ))
+                    .child(
+                        div()
+                            .text_color(rgb(0xc9d1d9))
+                            .child(format!("Goal: {goal}")),
+                    ),
+            );
+        }
+
+        if !self.state.checkpoints.is_empty() {
+            let mut cp_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(rgb(0x1f242c))
+                .child("Checkpoints & One-Click Rollback")
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x3a2c14))
+                        .text_color(rgb(0xd29922))
+                        .child("Rollback restores workspace files & Git tree only — does not undo external shell, database, or network side-effects."),
+                );
+            for (idx, cp) in self.state.checkpoints.iter().enumerate() {
+                let thread_for_files = cp.thread_id.clone();
+                let id_for_files = cp.id.clone();
+                let thread_for_thread = cp.thread_id.clone();
+                let id_for_thread = cp.id.clone();
+                let repo_files = self.state.repo_root.clone();
+                let repo_thread = self.state.repo_root.clone();
+                cp_box = cp_box.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(format!(
+                            "{} [{}] {} ({})",
+                            cp.id, cp.branch_id, cp.label, cp.sha256_short
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(("cockpit-cp-rollback-files", idx))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0x1f6feb))
+                                        .text_color(rgb(0xffffff))
+                                        .cursor_pointer()
+                                        .child("Rollback Files")
+                                        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                            let root_path = repo_files
+                                                .clone()
+                                                .or_else(|| std::env::current_dir().ok())
+                                                .unwrap_or_else(|| PathBuf::from("."));
+                                            let tid = thread_for_files.clone();
+                                            let cid = id_for_files.clone();
+                                            Self::spawn_daemon_sync(
+                                                cx,
+                                                format!("rolled back files to {cid}"),
+                                                move |client| async move {
+                                                    client
+                                                        .rewind_checkpoint(
+                                                            &root_path, &tid, &cid, true,
+                                                        )
+                                                        .await
+                                                },
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(("cockpit-cp-rollback-thread", idx))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0x30363d))
+                                        .text_color(rgb(0xe6edf3))
+                                        .cursor_pointer()
+                                        .child("Thread Only")
+                                        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                            let root_path = repo_thread
+                                                .clone()
+                                                .or_else(|| std::env::current_dir().ok())
+                                                .unwrap_or_else(|| PathBuf::from("."));
+                                            let tid = thread_for_thread.clone();
+                                            let cid = id_for_thread.clone();
+                                            Self::spawn_daemon_sync(
+                                                cx,
+                                                format!("branched thread at {cid}"),
+                                                move |client| async move {
+                                                    client
+                                                        .rewind_checkpoint(
+                                                            &root_path, &tid, &cid, false,
+                                                        )
+                                                        .await
+                                                },
+                                            );
+                                        })),
+                                ),
+                        ),
+                );
+            }
+            root = root.child(cp_box);
+        }
+
+        let sorted_worktrees = self.state.sorted_worktrees_by_risk();
+        let manual_review_count = sorted_worktrees
+            .iter()
+            .filter(|(tier, _)| tier.requires_manual_review())
+            .count();
+        let low_risk_count = sorted_worktrees.len().saturating_sub(manual_review_count);
+        if !sorted_worktrees.is_empty() {
+            root = root.child(div().text_color(rgb(0xc9d1d9)).child(format!(
+                "Diff Review Queue (Risk-Sorted): Needs Manual Review ({manual_review_count}) | Verified Low-Risk ({low_risk_count})"
+            )));
+        }
+
+        let mut shown_low_header = false;
+        for (idx, (risk_tier, card)) in sorted_worktrees.into_iter().enumerate() {
+            if !risk_tier.requires_manual_review() && !shown_low_header {
+                shown_low_header = true;
+                root = root.child(
+                    div()
+                        .text_color(rgb(0x14b8a6))
+                        .child(format!("Verified Low-Risk ({low_risk_count})")),
+                );
+            }
+            let (risk_bg, risk_fg) = risk_tier.badge_colors();
             let verdict = BadgeVerifyVerdict::from_str_lossy(&card.verify_verdict);
             let badge = GovernanceBadgeView::new(verdict, card.lean_warning, None);
             let task_id_for_merge = card.task_id.clone();
@@ -1252,14 +1877,29 @@ impl Render for BarqCockpitView {
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
-                        .child(format!(
-                            "Worktree {} [{}] port={} state={:?} ({} files)",
-                            card.task_id,
-                            card.branch_name,
-                            card.port,
-                            card.action_state,
-                            card.changed_files.len()
-                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(risk_bg))
+                                        .text_color(rgb(risk_fg))
+                                        .child(risk_tier.label()),
+                                )
+                                .child(format!(
+                                    "Worktree {} [{}] port={} state={:?} ({} files)",
+                                    card.task_id,
+                                    card.branch_name,
+                                    card.port,
+                                    card.action_state,
+                                    card.changed_files.len()
+                                )),
+                        )
                         .child(badge),
                 );
 

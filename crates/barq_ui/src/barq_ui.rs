@@ -7,11 +7,11 @@ pub mod sdd;
 
 pub use badges::{BadgeVerifyVerdict, GovernanceBadgeView};
 pub use cockpit::{
-    AgentRunState, BarqCockpitView, BarqStripSummary, CockpitDaemonSnapshot, CockpitState,
-    ConflictQueueItem, ConflictResolution, ExternalControlGate, ForgeCatalogSummary,
-    ForgeOnboardingCardState, GuardStatusBadge, MizanAttestationBadge, SakkReceiptBadge,
-    SpendCacheMeter, WorkflowStepBadge, WorktreeActionState, WorktreeCard,
-    budget_utilization_ratio,
+    AgentRunState, BarqCockpitView, BarqStripSummary, CheckpointCard, CockpitDaemonSnapshot,
+    CockpitState, ConflictQueueItem, ConflictResolution, ExternalControlGate, ForgeCatalogSummary,
+    ForgeOnboardingCardState, GuardStatusBadge, MizanAttestationBadge, PersistedSessionSummary,
+    SakkReceiptBadge, SpendCacheMeter, WorkflowStepBadge, WorktreeActionState, WorktreeCard,
+    WorktreeRiskTier, budget_utilization_ratio, classify_worktree_risk,
 };
 pub use daemon_client::BarqDaemonClient;
 pub use sdd::{
@@ -1212,5 +1212,107 @@ mod tests {
             "doctor result must hydrate verify label"
         );
         assert_eq!(state.guard_results.len(), 1);
+    }
+
+    #[test]
+    fn cockpit_risk_sorts_worktrees_and_hydrates_checkpoints_session_and_estimate() {
+        let mut state = CockpitState::default();
+        let json = r#"{
+            "task_spent_usd": 0.25,
+            "per_task_limit_usd": 5.0,
+            "daily_spent_usd": 0.50,
+            "daily_limit_usd": 25.0,
+            "cache_hit_ratio": 0.82,
+            "thinking_tokens": 1200,
+            "pre_run_estimate_min_usd": 0.01,
+            "pre_run_estimate_max_usd": 0.04,
+            "persisted_session": {
+                "session_id": "s-42",
+                "mode": "plan",
+                "active_goal": "Harden checkpoints",
+                "last_checkpoint_id": "cp-2"
+            },
+            "checkpoints": [
+                {
+                    "thread_id": "s-42",
+                    "id": "cp-2",
+                    "branch_id": "main",
+                    "label": "pre-turn",
+                    "sha256_short": "abc123def456",
+                    "created_at": "2026-12-19T15:00:00Z"
+                }
+            ],
+            "worktrees": [
+                {
+                    "task_id": "wt-low",
+                    "branch_name": "agent/low",
+                    "port": 4001,
+                    "verify_verdict": "PASS",
+                    "lean_warning": false,
+                    "changed_files": ["src/lib.rs"],
+                    "action_state": "pending"
+                },
+                {
+                    "task_id": "wt-med",
+                    "branch_name": "agent/med",
+                    "port": 4002,
+                    "verify_verdict": "NOT_CONFIGURED",
+                    "lean_warning": false,
+                    "changed_files": ["src/a.rs"],
+                    "action_state": "pending"
+                },
+                {
+                    "task_id": "wt-high",
+                    "branch_name": "agent/high",
+                    "port": 4003,
+                    "verify_verdict": "FAIL",
+                    "lean_warning": false,
+                    "changed_files": ["src/b.rs"],
+                    "action_state": "pending"
+                },
+                {
+                    "task_id": "wt-crit",
+                    "branch_name": "agent/crit",
+                    "port": 4004,
+                    "verify_verdict": "PASS",
+                    "lean_warning": false,
+                    "changed_files": [".env.production"],
+                    "action_state": "pending"
+                }
+            ]
+        }"#;
+
+        state
+            .apply_daemon_json(json)
+            .expect("snapshot json hydrates cleanly");
+        assert_eq!(state.pre_run_estimate_min_usd, 0.01);
+        assert_eq!(state.pre_run_estimate_max_usd, 0.04);
+        assert_eq!(state.checkpoints.len(), 1);
+        assert_eq!(
+            state
+                .persisted_session
+                .as_ref()
+                .map(|s| s.session_id.as_str()),
+            Some("s-42")
+        );
+
+        let ordered: Vec<(WorktreeRiskTier, &str)> = state
+            .sorted_worktrees_by_risk()
+            .into_iter()
+            .map(|(tier, card)| (tier, card.task_id.as_str()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                (WorktreeRiskTier::Critical, "wt-crit"),
+                (WorktreeRiskTier::High, "wt-high"),
+                (WorktreeRiskTier::Medium, "wt-med"),
+                (WorktreeRiskTier::Low, "wt-low"),
+            ]
+        );
+        assert!(WorktreeRiskTier::Critical.requires_manual_review());
+        assert!(WorktreeRiskTier::High.requires_manual_review());
+        assert!(WorktreeRiskTier::Medium.requires_manual_review());
+        assert!(!WorktreeRiskTier::Low.requires_manual_review());
     }
 }

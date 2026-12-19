@@ -1,4 +1,3 @@
-use collab_ui::collab_panel;
 use gpui::{App, Menu, MenuItem, OsAction};
 use project::DisableAiSettings;
 use release_channel::ReleaseChannel;
@@ -42,17 +41,35 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         MenuItem::separator(),
         MenuItem::action("Project Panel", project_panel::ToggleFocus),
         MenuItem::action("Outline Panel", outline_panel::ToggleFocus),
-        MenuItem::action("Collab Panel", collab_panel::ToggleFocus),
         MenuItem::action("Terminal Panel", terminal_panel::Toggle),
         MenuItem::action("Debugger Panel", debug_panel::ToggleFocus),
     ];
 
     if !DisableAiSettings::get_global(cx).disable_ai {
-        view_items.push(MenuItem::action("Agent Panel", assistant::ToggleFocus));
+        view_items.push(MenuItem::separator());
+        view_items.push(MenuItem::action(
+            "Mizan Agent Panel",
+            assistant::ToggleFocus,
+        ));
         view_items.push(MenuItem::action("Barq Cockpit", barq_ui::ToggleBarqCockpit));
         view_items.push(MenuItem::action(
             "Barq SDD Spec Pane",
             barq_ui::ToggleSddPane,
+        ));
+        view_items.push(MenuItem::separator());
+        view_items.push(MenuItem::action("ForgeKit: Doctor", barq_ui::ForgeDoctor));
+        view_items.push(MenuItem::action("ForgeKit: Verify", barq_ui::ForgeVerify));
+        view_items.push(MenuItem::action(
+            "ForgeKit: Run Native Guard Sweep",
+            barq_ui::ForgeGuardSweep,
+        ));
+        view_items.push(MenuItem::action(
+            "ForgeKit: Skills & Crew Catalog",
+            barq_ui::ForgeSkillsCatalog,
+        ));
+        view_items.push(MenuItem::action(
+            "Verify Diffs (Barq)",
+            barq_ui::VerifyOpenDiffs,
         ));
         view_items.push(MenuItem::action(
             "Pause Barq Agent",
@@ -61,30 +78,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         view_items.push(MenuItem::action(
             "Stop Barq Agent",
             barq_ui::StopActiveAgent,
-        ));
-        view_items.push(MenuItem::action(
-            "Verify Diffs (Barq)",
-            barq_ui::VerifyOpenDiffs,
-        ));
-        view_items.push(MenuItem::action("ForgeKit: Doctor", barq_ui::ForgeDoctor));
-        view_items.push(MenuItem::action("ForgeKit: Verify", barq_ui::ForgeVerify));
-        view_items.push(MenuItem::action(
-            "ForgeKit: Run Native Guard Sweep",
-            barq_ui::ForgeGuardSweep,
-        ));
-        view_items.push(MenuItem::action(
-            "ForgeKit: Skills & Crew Catalog",
-            barq_ui::ForgeSkillsCatalog,
-        ));
-        view_items.push(MenuItem::action("ForgeKit: Doctor", barq_ui::ForgeDoctor));
-        view_items.push(MenuItem::action("ForgeKit: Verify", barq_ui::ForgeVerify));
-        view_items.push(MenuItem::action(
-            "ForgeKit: Run Native Guard Sweep",
-            barq_ui::ForgeGuardSweep,
-        ));
-        view_items.push(MenuItem::action(
-            "ForgeKit: Skills & Crew Catalog",
-            barq_ui::ForgeSkillsCatalog,
         ));
     }
 
@@ -109,7 +102,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action("About Barq", zed_actions::About),
-                MenuItem::action("Check for Updates", auto_update::Check),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu::new("Settings").items([
                     MenuItem::action("Open Settings", zed_actions::OpenSettings),
@@ -345,13 +337,11 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     "View Release Notes Locally",
                     auto_update_ui::ViewReleaseNotesLocally,
                 ),
-                MenuItem::action("View Telemetry", zed_actions::OpenTelemetryLog),
                 MenuItem::action("View Dependency Licenses", zed_actions::OpenLicenses),
                 MenuItem::action("Show Welcome", onboarding::ShowWelcome),
                 MenuItem::separator(),
                 MenuItem::action("File Bug Report...", zed_actions::feedback::FileBugReport),
                 MenuItem::action("Request Feature...", zed_actions::feedback::RequestFeature),
-                MenuItem::action("Email Us...", zed_actions::feedback::EmailZed),
                 MenuItem::separator(),
                 MenuItem::action(
                     "Documentation",

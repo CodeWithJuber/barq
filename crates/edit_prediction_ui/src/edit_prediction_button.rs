@@ -1,5 +1,5 @@
 use anyhow::Result;
-use client::{Client, UserStore, zed_urls};
+use client::{UserStore, zed_urls};
 use cloud_llm_client::UsageLimit;
 use copilot::Status;
 use edit_prediction::EditPredictionStore;
@@ -51,7 +51,7 @@ actions!(
 
 const COPILOT_SETTINGS_PATH: &str = "/settings/copilot";
 const COPILOT_SETTINGS_URL: &str = concat!("https://github.com", "/settings/copilot");
-const PRIVACY_DOCS: &str = "https://zed.dev/docs/ai/privacy-and-security";
+const PRIVACY_DOCS: &str = "https://github.com/CodeWithJuber/barq";
 
 struct CopilotErrorToast;
 
@@ -1164,17 +1164,15 @@ impl EditPredictionButton {
 
             if needs_sign_in {
                 menu = menu
-                    .custom_row(move |_window, cx| {
-                        let description = indoc! {
-                            "Suggestions at every keystroke, powered by Zeta, our open-source, \
-                            open-data model. Included with Zed Pro and the Pro trial."
-                        };
+                    .custom_row(move |_window, _cx| {
+                        let description =
+                            "Configure a local or BYO-key edit prediction provider in Settings (Ollama, OpenAI-Compatible API, Codestral, or Mercury).";
 
                         v_flex()
                             .max_w_64()
-                            .h(rems_from_px(148_f32))
-                            .child(render_zeta_tab_animation(cx))
-                            .child(Label::new("Edit Prediction"))
+                            .gap_1()
+                            .p_2()
+                            .child(Label::new("Barq Edit Predictions"))
                             .child(
                                 Label::new(description)
                                     .color(Color::Muted)
@@ -1183,35 +1181,16 @@ impl EditPredictionButton {
                             .into_any_element()
                     })
                     .separator()
-                    .entry("Sign In", None, |window, cx| {
-                        telemetry::event!(
-                            "Edit Prediction Menu Action",
-                            action = "sign_in",
-                            provider = "zed",
-                        );
-                        let client = Client::global(cx);
-                        window
-                            .spawn(cx, async move |cx| {
-                                client
-                                    .sign_in_with_optional_connect(true, &cx)
-                                    .await
-                                    .log_err();
-                            })
-                            .detach();
+                    .entry("Open Settings", None, |window, cx| {
+                        window.dispatch_action(Box::new(zed_actions::OpenSettings), cx);
                     })
                     .link_with_handler(
                         "Learn More",
                         OpenBrowser {
-                            url: zed_urls::edit_prediction_docs(cx).into(),
+                            url: "https://github.com/CodeWithJuber/barq".into(),
                         }
                         .boxed_clone(),
-                        |_window, _cx| {
-                            telemetry::event!(
-                                "Edit Prediction Menu Action",
-                                action = "view_docs",
-                                source = "upsell",
-                            );
-                        },
+                        |_window, _cx| {},
                     )
                     .separator();
             } else {
@@ -1242,16 +1221,10 @@ impl EditPredictionButton {
 
                 if zed_cloud_has_no_active_subscription {
                     menu = menu
-                        .header("Zed AI")
+                        .header("Barq Predictions")
                         .item(
                             ContextMenuEntry::new(
-                                "This organization has no active subscription",
-                            )
-                            .disabled(true),
-                        )
-                        .item(
-                            ContextMenuEntry::new(
-                                "Switch organizations or configure another provider to use edit predictions",
+                                "Configure a local or BYO-key provider in Settings for edit predictions.",
                             )
                             .disabled(true),
                         )
@@ -1263,21 +1236,17 @@ impl EditPredictionButton {
                     menu = menu
                         .custom_entry(
                             |_window, _cx| {
-                                Label::new("Zed's edit predictions not included in the Free plan.")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .into_any_element()
+                                Label::new(
+                                    "Configure a local or BYO-key provider for edit predictions.",
+                                )
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .into_any_element()
                             },
-                            |_window, cx| cx.open_url(&zed_urls::upgrade_to_zed_pro_url(cx)),
+                            |window, cx| {
+                                window.dispatch_action(Box::new(zed_actions::OpenSettings), cx);
+                            },
                         )
-                        .entry("Upgrade to Pro", None, |_window, cx| {
-                            telemetry::event!(
-                                "Edit Prediction Menu Action",
-                                action = "upsell_clicked",
-                                reason = "excluded_from_plan",
-                            );
-                            cx.open_url(&zed_urls::upgrade_to_zed_pro_url(cx))
-                        })
                         .separator();
                 } else if let Some(usage) = self
                     .edit_prediction_provider
@@ -1339,13 +1308,8 @@ impl EditPredictionButton {
                             },
                             |_window, cx| cx.open_url(&zed_urls::account_url(cx)),
                         )
-                        .entry("Upgrade to Zed Pro or contact us.", None, |_window, cx| {
-                            telemetry::event!(
-                                "Edit Prediction Menu Action",
-                                action = "upsell_clicked",
-                                reason = "account_age",
-                            );
-                            cx.open_url(&zed_urls::account_url(cx))
+                        .entry("Configure provider in Settings.", None, |window, cx| {
+                            window.dispatch_action(Box::new(zed_actions::OpenSettings), cx);
                         })
                         .separator();
                 } else if self.user_store.read(cx).has_overdue_invoices() {
@@ -1357,15 +1321,13 @@ impl EditPredictionButton {
                                     .color(Color::Warning)
                                     .into_any_element()
                             },
-                            |_window, cx| {
-                                cx.open_url(&zed_urls::account_url(cx))
-                            },
+                            |_window, cx| cx.open_url(&zed_urls::account_url(cx)),
                         )
                         .entry(
-                            "Check your payment status or contact us at billing-support@zed.dev to continue using this feature.",
+                            "Configure a local or BYO-key provider in Settings.",
                             None,
-                            |_window, cx| {
-                                cx.open_url(&zed_urls::account_url(cx))
+                            |window, cx| {
+                                window.dispatch_action(Box::new(zed_actions::OpenSettings), cx);
                             },
                         )
                         .separator();
@@ -1583,15 +1545,6 @@ pub fn set_completion_provider(fs: Arc<dyn Fs>, cx: &mut App, provider: EditPred
 pub fn get_available_providers(cx: &mut App) -> Vec<EditPredictionProvider> {
     let mut providers = Vec::new();
 
-    providers.push(EditPredictionProvider::Zed);
-
-    let app_state = workspace::AppState::global(cx);
-    if copilot::GlobalCopilotAuth::try_get_or_init(app_state, cx)
-        .is_some_and(|copilot| copilot.0.read(cx).is_authenticated())
-    {
-        providers.push(EditPredictionProvider::Copilot);
-    };
-
     if codestral::codestral_api_key(cx).is_some() {
         providers.push(EditPredictionProvider::Codestral);
     }
@@ -1672,6 +1625,7 @@ fn toggle_edit_prediction_mode(fs: Arc<dyn Fs>, mode: EditPredictionsMode, cx: &
     }
 }
 
+#[allow(dead_code)]
 fn render_zeta_tab_animation(cx: &App) -> impl IntoElement {
     let tab = |n: u64, inverted: bool| {
         let text_color = cx.theme().colors().text;

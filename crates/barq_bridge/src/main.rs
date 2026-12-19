@@ -189,6 +189,23 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List recent workspace checkpoints captured before agent turns.
+    CheckpointList {
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rewind a workspace thread to a prior checkpoint (files or thread-only).
+    CheckpointRewind {
+        checkpoint_id: String,
+        #[arg(long)]
+        thread: String,
+        #[arg(long, default_value = "files")]
+        mode: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn apply_mizan_env_overrides(
@@ -470,6 +487,51 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&snapshot)?);
             } else {
                 println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            }
+        }
+        Command::CheckpointList { thread, json } => {
+            let cards = barq_bridge::acp::list_repo_checkpoints(&repo_root, thread.as_deref());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cards)?);
+            } else if cards.is_empty() {
+                println!("no checkpoints found");
+            } else {
+                for card in &cards {
+                    println!(
+                        "{} [thread={} branch={}] sha256={} label={}",
+                        card.id, card.thread_id, card.branch_id, card.sha256_short, card.label
+                    );
+                }
+            }
+        }
+        Command::CheckpointRewind {
+            checkpoint_id,
+            thread,
+            mode,
+            json,
+        } => {
+            let rewind_mode = match mode.trim().to_ascii_lowercase().as_str() {
+                "thread" | "thread_only" | "thread-only" => {
+                    barq_worktree::RewindMode::RestoreThreadOnly
+                }
+                _ => barq_worktree::RewindMode::RestoreThreadAndFiles,
+            };
+            let store = barq_worktree::CheckpointStore::for_repo(&repo_root);
+            let outcome = store
+                .rewind(
+                    &thread,
+                    &checkpoint_id,
+                    rewind_mode,
+                    format!("rewind-{checkpoint_id}"),
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                println!(
+                    "rewound checkpoint={} new_branch={} files_restored={}",
+                    outcome.restored_checkpoint_id, outcome.new_branch_id, outcome.files_restored
+                );
             }
         }
         Command::Eval { suite, k, json } => {

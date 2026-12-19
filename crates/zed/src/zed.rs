@@ -697,7 +697,20 @@ fn run_barq_forge_action(kind: BarqForgeActionKind, cx: &mut App) {
     });
 }
 
-struct BarqStatusStrip;
+struct BarqStatusStrip {
+    _subscription: gpui::Subscription,
+}
+
+impl BarqStatusStrip {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe_global::<barq_ui::BarqUiGlobalState>(|_, cx| {
+            cx.notify();
+        });
+        Self {
+            _subscription: subscription,
+        }
+    }
+}
 
 impl gpui::Render for BarqStatusStrip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -709,11 +722,11 @@ impl gpui::Render for BarqStatusStrip {
         };
         let forge_segment = if summary.skills_count > 0 {
             format!(
-                "Forge: {} ({} skills)",
+                "ForgeKit: {} ({} skills)",
                 summary.verify_label, summary.skills_count
             )
         } else {
-            format!("Forge: {}", summary.verify_label)
+            format!("ForgeKit: {}", summary.verify_label)
         };
 
         div()
@@ -721,32 +734,75 @@ impl gpui::Render for BarqStatusStrip {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .px(px(6.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
+            .gap(px(4.0))
             .text_xs()
-            .on_click(|_event, _window, cx| {
-                barq_ui::open_cockpit_window(cx);
-            })
-            .child(div().text_color(gpui::rgb(0xf59e0b)).child("⚡ Barq"))
             .child(
                 div()
+                    .id("barq-strip-cockpit")
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_color(gpui::rgb(0xf59e0b))
+                    .on_click(|_event, _window, cx| {
+                        barq_ui::open_cockpit_window(cx);
+                    })
+                    .child("⚡ Barq"),
+            )
+            .child(
+                div()
+                    .id("barq-strip-mizan")
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
                     .text_color(gpui::rgb(0x14b8a6))
+                    .on_click(|_event, window, cx| {
+                        window.dispatch_action(Box::new(zed_actions::assistant::ToggleFocus), cx);
+                    })
                     .child(format!("Mizan: {}", summary.active_stage)),
             )
             .child(
                 div()
+                    .id("barq-strip-forge")
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
                     .text_color(if summary.guards_blocked > 0 {
                         gpui::rgb(0xf85149)
                     } else {
                         gpui::rgb(0x8b949e)
                     })
+                    .on_click(|_event, _window, cx| {
+                        barq_ui::open_cockpit_window(cx);
+                    })
                     .child(format!("{forge_segment}{guard_segment}")),
             )
             .child(
                 div()
+                    .id("barq-strip-sdd")
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_color(gpui::rgb(0x58a6ff))
+                    .on_click(|_event, _window, cx| {
+                        barq_ui::open_sdd_window(cx);
+                    })
+                    .child("SDD"),
+            )
+            .child(
+                div()
+                    .id("barq-strip-spend")
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
                     .text_color(gpui::rgb(0x8b949e))
+                    .on_click(|_event, _window, cx| {
+                        barq_ui::open_cockpit_window(cx);
+                    })
                     .child(format!("${:.2}", summary.task_spent_usd)),
             )
     }
@@ -1066,7 +1122,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
         let merge_conflict_indicator =
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
-        let barq_status_strip = cx.new(|_| BarqStatusStrip);
+        let barq_status_strip = cx.new(BarqStatusStrip::new);
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_left_item(barq_status_strip, window, cx);
             status_bar.add_left_item(search_button, window, cx);

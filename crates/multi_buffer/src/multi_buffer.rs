@@ -8,7 +8,7 @@ mod transaction;
 use self::transaction::History;
 
 pub use anchor::{Anchor, AnchorRangeExt};
-pub use governance::{GovernanceBadge, LeanWarning, VerifyVerdict};
+pub use governance::{DiffRiskTier, GovernanceBadge, LeanWarning, VerifyVerdict};
 
 use anchor::{AnchorSeekTarget, ExcerptAnchor};
 use anyhow::{Result, anyhow};
