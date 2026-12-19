@@ -538,46 +538,57 @@ impl Render for WelcomePage {
                     .p_8()
                     .max_w_128()
                     .size_full()
-                    .gap_6()
-                    .justify_center()
                     .overflow_y_scroll()
+                    // `my_auto` centers short content but lets tall content start at the top;
+                    // `justify_center` on the scroller clipped the header off-screen.
                     .child(
-                        h_flex()
-                            .w_full()
-                            .justify_center()
-                            .mb_4()
-                            .gap_4()
-                            .child(Vector::square(VectorName::ZedLogo, rems_from_px(45_f32)))
+                        v_flex()
+                            .my_auto()
+                            .gap_6()
                             .child(
-                                v_flex().child(Headline::new(welcome_label)).child(
-                                    Label::new("Mizan AI + ForgeKit Governed Coding IDE")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .italic(),
-                                ),
-                            ),
-                    )
-                    .child(self.render_barq_status(cx))
-                    .child(first_section.render(Default::default(), &self.focus_handle))
-                    .child(second_section)
-                    .when(ai_enabled, |this| {
-                        let agent_tab_index = next_tab_index;
-                        next_tab_index += 1;
-                        this.child(self.render_agent_card(agent_tab_index, cx))
-                    })
-                    .when(!self.fallback_to_recent_projects, |this| {
-                        this.child(
-                            v_flex().gap_4().child(Divider::horizontal()).child(
-                                Button::new("welcome-exit", "Return to Onboarding")
-                                    .tab_index(next_tab_index as isize)
-                                    .full_width()
-                                    .label_size(LabelSize::XSmall)
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(OpenOnboarding.boxed_clone(), cx);
-                                    }),
-                            ),
-                        )
-                    }),
+                                h_flex()
+                                    .w_full()
+                                    .justify_center()
+                                    .mb_4()
+                                    .gap_4()
+                                    .child(Vector::square(
+                                        VectorName::ZedLogo,
+                                        rems_from_px(45_f32),
+                                    ))
+                                    .child(
+                                        v_flex().child(Headline::new(welcome_label)).child(
+                                            Label::new("Mizan AI + ForgeKit Governed Coding IDE")
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted)
+                                                .italic(),
+                                        ),
+                                    ),
+                            )
+                            .child(self.render_barq_status(cx))
+                            .child(first_section.render(Default::default(), &self.focus_handle))
+                            .child(second_section)
+                            .when(ai_enabled, |this| {
+                                let agent_tab_index = next_tab_index;
+                                next_tab_index += 1;
+                                this.child(self.render_agent_card(agent_tab_index, cx))
+                            })
+                            .when(!self.fallback_to_recent_projects, |this| {
+                                this.child(
+                                    v_flex().gap_4().child(Divider::horizontal()).child(
+                                        Button::new("welcome-exit", "Return to Onboarding")
+                                            .tab_index(next_tab_index as isize)
+                                            .full_width()
+                                            .label_size(LabelSize::XSmall)
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(
+                                                    OpenOnboarding.boxed_clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                                )
+                            }),
+                    ),
             )
     }
 }

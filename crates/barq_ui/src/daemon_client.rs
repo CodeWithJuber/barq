@@ -1,7 +1,6 @@
 use crate::cockpit::CockpitDaemonSnapshot;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct BarqDaemonClient {
@@ -39,29 +38,29 @@ impl BarqDaemonClient {
         self.run_command_bytes_with_env(args, &[]).await
     }
 
+    /// Runs the daemon via smol: its child reaper survives the app's own signal handling, where a
+    /// short-lived tokio runtime's SIGCHLD driver left probes hanging until the timeout.
     async fn run_command_bytes_with_env(
         &self,
         args: &[&str],
         envs: &[(&str, String)],
     ) -> Result<Vec<u8>, String> {
-        let mut command = Command::new(&self.binary_path);
-        command.args(args);
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-        command.kill_on_drop(true);
+        use smol::process::{Command, Stdio};
 
-        let timeout_duration = Duration::from_millis(self.timeout_ms);
-        let output = tokio::time::timeout(timeout_duration, command.output())
+        let binary = self.binary_path.display();
+        let mut command = Command::new(&self.binary_path);
+        command
+            .args(args)
+            .envs(envs.iter().map(|(key, value)| (*key, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = tokio::time::timeout(Duration::from_millis(self.timeout_ms), command.output())
             .await
-            .map_err(|_| {
-                format!(
-                    "{} timed out after {}ms",
-                    self.binary_path.display(),
-                    self.timeout_ms
-                )
-            })?
-            .map_err(|error| format!("failed to run {}: {error}", self.binary_path.display()))?;
+            .map_err(|_| format!("{binary} timed out after {}ms", self.timeout_ms))?
+            .map_err(|error| format!("failed to run {binary}: {error}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -70,12 +69,8 @@ impl BarqDaemonClient {
             } else {
                 format!("exit status {}: {stderr}", output.status)
             };
-            return Err(format!(
-                "{} failed with {detail}",
-                self.binary_path.display()
-            ));
+            return Err(format!("{binary} failed with {detail}"));
         }
-
         Ok(output.stdout)
     }
 
@@ -222,6 +217,39 @@ mod tests {
     use crate::cockpit::{AgentRunState, CockpitState};
     use std::os::unix::fs::PermissionsExt as _;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn slow_daemon_times_out_and_is_killed() {
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let script_path = temp_dir.path().join("slow-daemon.sh");
+        std::fs::write(&script_path, "#!/bin/sh\nsleep 5\n").expect("write script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        let mut client = BarqDaemonClient::with_binary(&script_path);
+        client.timeout_ms = 200;
+
+        let started = std::time::Instant::now();
+        let error = client
+            .fetch_mizan_status(true, "https://example.com", "ask")
+            .await
+            .expect_err("slow daemon must time out");
+        assert!(error.contains("timed out after 200ms"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn failing_daemon_reports_stderr() {
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let script_path = temp_dir.path().join("failing-daemon.sh");
+        std::fs::write(&script_path, "#!/bin/sh\necho boom >&2\nexit 3\n").expect("write script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        let error = BarqDaemonClient::with_binary(&script_path)
+            .fetch_mizan_status(true, "https://example.com", "ask")
+            .await
+            .expect_err("non-zero exit must fail");
+        assert!(error.contains("boom"), "{error}");
+    }
 
     #[tokio::test]
     async fn fetch_cockpit_snapshot_parses_daemon_json_and_hydrates_state() {

@@ -32,6 +32,7 @@ pub enum HomeAction {
     OpenCockpit,
     RunForgeDoctor,
     OpenProject,
+    RetryMizanProbe,
 }
 
 impl HomeAction {
@@ -44,6 +45,7 @@ impl HomeAction {
             Self::OpenCockpit => Box::new(barq_ui::ToggleBarqCockpit),
             Self::RunForgeDoctor => Box::new(barq_ui::ForgeDoctor),
             Self::OpenProject => Box::new(zed_actions::OpenRecent::default()),
+            Self::RetryMizanProbe => unreachable!("handled by dispatch, not an action"),
         }
     }
 }
@@ -91,6 +93,19 @@ pub fn mizan_row(state: &CockpitState) -> StatusRow {
             format!("Server reachable, key set · mode {}", state.mizan_mode),
             Health::Ok,
             Some(("Open", HomeAction::OpenAgentPanel)),
+        )
+    } else if state.mizan_key_present.is_none()
+        && state.mizan_reachable.is_none()
+        && state
+            .mizan_health_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("Error"))
+    {
+        // A failed probe (for example a Keychain prompt that timed out) must not look like "still loading".
+        (
+            "Couldn't check connection".to_string(),
+            Health::Warn,
+            Some(("Retry", HomeAction::RetryMizanProbe)),
         )
     } else {
         ("Checking connection…".to_string(), Health::Unknown, None)
@@ -244,7 +259,10 @@ pub const SUGGESTED_TASKS: [&str; 4] = [
 ];
 
 fn dispatch(action: HomeAction) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-    move |_, window, cx| window.dispatch_action(action.boxed(), cx)
+    move |_, window, cx| match action {
+        HomeAction::RetryMizanProbe => barq_ui::refresh_mizan_status(cx),
+        other => window.dispatch_action(other.boxed(), cx),
+    }
 }
 
 fn status_dot(health: Health) -> impl IntoElement {
@@ -525,6 +543,23 @@ mod tests {
             mizan_reachable: Some(true),
             ..CockpitState::default()
         }
+    }
+
+    #[test]
+    fn failed_probe_offers_retry_instead_of_checking_forever() {
+        let mut state = CockpitState::default();
+        state.apply_mizan_status(Err("barq-daemon timed out after 5000ms".to_string()));
+        let row = mizan_row(&state);
+        assert_eq!(row.headline, "Couldn't check connection");
+        assert_eq!(
+            row.action.map(|(_, action)| action),
+            Some(HomeAction::RetryMizanProbe)
+        );
+
+        assert_eq!(
+            mizan_row(&CockpitState::default()).headline,
+            "Checking connection…"
+        );
     }
 
     #[test]
