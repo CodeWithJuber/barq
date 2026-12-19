@@ -768,6 +768,8 @@ fn main() {
         git_ui::init(cx);
         barq_ui::init(cx);
         zed::sync_barq_settings(cx);
+        // Defaults match the initial state, so the sync above reports no change; probe once at startup.
+        barq_ui::refresh_mizan_status(cx);
         cx.observe_global::<SettingsStore>(zed::sync_barq_settings)
             .detach();
         init_barq_forge(app_state.managed_resources.clone(), cx);
