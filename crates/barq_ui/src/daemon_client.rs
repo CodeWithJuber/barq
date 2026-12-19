@@ -36,8 +36,19 @@ impl BarqDaemonClient {
     }
 
     async fn run_command_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        self.run_command_bytes_with_env(args, &[]).await
+    }
+
+    async fn run_command_bytes_with_env(
+        &self,
+        args: &[&str],
+        envs: &[(&str, String)],
+    ) -> Result<Vec<u8>, String> {
         let mut command = Command::new(&self.binary_path);
         command.args(args);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
         command.kill_on_drop(true);
 
         let timeout_duration = Duration::from_millis(self.timeout_ms);
@@ -143,6 +154,26 @@ impl BarqDaemonClient {
             .await
     }
 
+    /// Reports Mizan key presence and server health for the given settings. The daemon never
+    /// prints the key; it only answers whether one exists.
+    pub async fn fetch_mizan_status(
+        &self,
+        enabled: bool,
+        server_url: &str,
+        mode: &str,
+    ) -> Result<serde_json::Value, String> {
+        let envs = [
+            ("BARQ_MIZAN_ENABLED", enabled.to_string()),
+            ("BARQ_MIZAN_SERVER_URL", server_url.to_string()),
+            ("BARQ_MIZAN_DEFAULT_MODE", mode.to_string()),
+        ];
+        let stdout = self
+            .run_command_bytes_with_env(&["mizan-status", "--json"], &envs)
+            .await?;
+        serde_json::from_slice(&stdout)
+            .map_err(|error| format!("failed to parse daemon JSON response: {error}"))
+    }
+
     pub async fn fetch_keychain_check(&self) -> Result<serde_json::Value, String> {
         self.run_json_command(&["keychain-check", "--json"]).await
     }
@@ -169,6 +200,20 @@ impl BarqDaemonClient {
         ])
         .await
     }
+}
+
+/// Runs a daemon future from a GPUI background thread, which has no ambient tokio runtime.
+pub fn block_on_daemon<T>(
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err("block_on_daemon must not be called inside a tokio runtime".to_string());
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to build tokio runtime: {error}"))?
+        .block_on(work)
 }
 
 #[cfg(all(test, unix))]

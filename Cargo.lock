@@ -472,6 +472,8 @@ dependencies = [
  "anyhow",
  "async-channel 2.5.0",
  "audio",
+ "barq_home",
+ "barq_ui",
  "base64 0.22.1",
  "buffer_diff",
  "chrono",
@@ -2195,6 +2197,17 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "barq_home"
+version = "0.1.0"
+dependencies = [
+ "barq_ui",
+ "chrono",
+ "gpui",
+ "ui",
+ "zed_actions",
 ]
 
 [[package]]
@@ -17263,6 +17276,7 @@ dependencies = [
  "agent_skills",
  "anyhow",
  "audio",
+ "barq_ui",
  "client",
  "cloud_api_types",
  "codestral",
@@ -22720,6 +22734,8 @@ dependencies = [
  "any_vec",
  "anyhow",
  "async-recursion",
+ "barq_home",
+ "barq_ui",
  "chrono",
  "client",
  "clock",
@@ -23310,6 +23326,7 @@ dependencies = [
  "auto_update",
  "auto_update_ui",
  "barq_forge",
+ "barq_home",
  "barq_ui",
  "breadcrumbs",
  "call",

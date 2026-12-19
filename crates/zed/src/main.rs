@@ -767,6 +767,9 @@ fn main() {
         collab_ui::init(&app_state, cx);
         git_ui::init(cx);
         barq_ui::init(cx);
+        zed::sync_barq_settings(cx);
+        cx.observe_global::<SettingsStore>(zed::sync_barq_settings)
+            .detach();
         init_barq_forge(app_state.managed_resources.clone(), cx);
         feedback::init(cx);
         markdown_preview::init(cx);

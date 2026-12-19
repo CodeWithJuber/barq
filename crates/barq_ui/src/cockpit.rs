@@ -366,6 +366,14 @@ pub struct CockpitState {
     pub guard_results: Vec<GuardStatusBadge>,
     #[serde(default)]
     pub forge_catalog: Option<ForgeCatalogSummary>,
+    #[serde(default = "default_true")]
+    pub mizan_enabled: bool,
+    #[serde(default)]
+    pub mizan_key_present: Option<bool>,
+    #[serde(default)]
+    pub mizan_reachable: Option<bool>,
+    #[serde(default)]
+    pub mizan_version: Option<String>,
     #[serde(default = "default_mizan_server_url")]
     pub mizan_server_url: String,
     #[serde(default = "default_mizan_mode")]
@@ -389,7 +397,7 @@ fn default_mizan_server_url() -> String {
 }
 
 fn default_mizan_mode() -> String {
-    "plan".to_string()
+    "ask".to_string()
 }
 
 impl Default for CockpitState {
@@ -410,6 +418,10 @@ impl Default for CockpitState {
             dhikr_memory_enabled: true,
             guard_results: Vec::new(),
             forge_catalog: None,
+            mizan_enabled: true,
+            mizan_key_present: None,
+            mizan_reachable: None,
+            mizan_version: None,
             mizan_server_url: default_mizan_server_url(),
             mizan_mode: default_mizan_mode(),
             keychain_status: None,
@@ -503,6 +515,47 @@ impl CockpitState {
             task_spent_usd: self.meter.task_spent_usd,
             skills_count,
             crew_count,
+        }
+    }
+
+    /// Folds a `barq-daemon mizan-status --json` result into the status strings the UI shows.
+    pub fn apply_mizan_status(&mut self, result: Result<serde_json::Value, String>) {
+        match result {
+            Ok(payload) => {
+                let key_present = payload.get("key_present").and_then(|v| v.as_bool());
+                let reachable = payload.get("reachable").and_then(|v| v.as_bool());
+                let detail = payload
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("no detail");
+                self.mizan_key_present = key_present;
+                self.mizan_reachable = reachable;
+                self.mizan_version = payload
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                self.keychain_status = Some(
+                    match key_present {
+                        Some(true) => "API key found in Keychain",
+                        Some(false) => "No API key in Keychain",
+                        None => "Keychain status unknown",
+                    }
+                    .to_string(),
+                );
+                self.mizan_health_status = Some(if !self.mizan_enabled {
+                    "Mizan disabled in settings".to_string()
+                } else if reachable == Some(true) {
+                    "Server reachable".to_string()
+                } else {
+                    format!("Server unreachable: {detail}")
+                });
+            }
+            Err(error) => {
+                self.mizan_key_present = None;
+                self.mizan_reachable = None;
+                self.keychain_status = Some("Probe error".to_string());
+                self.mizan_health_status = Some(format!("Error: {error}"));
+            }
         }
     }
 

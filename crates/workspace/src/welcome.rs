@@ -258,6 +258,11 @@ impl WelcomePage {
         cx.on_focus(&focus_handle, window, |_, _, cx| cx.notify())
             .detach();
 
+        if cx.has_global::<barq_ui::BarqUiGlobalState>() {
+            cx.observe_global::<barq_ui::BarqUiGlobalState>(|_, cx| cx.notify())
+                .detach();
+        }
+
         if fallback_to_recent_projects {
             let fs = workspace
                 .upgrade()
@@ -389,6 +394,57 @@ impl WelcomePage {
             )
     }
 
+    fn has_project(&self, cx: &App) -> bool {
+        self.workspace.upgrade().is_some_and(|workspace| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .is_some()
+        })
+    }
+
+    fn render_barq_status(&self, cx: &App) -> impl IntoElement {
+        let state = barq_ui::cockpit_state(cx);
+        let has_project = self.has_project(cx);
+        let all_steps_done = barq_home::first_steps(&state, has_project)
+            .iter()
+            .take(3)
+            .all(|step| step.done);
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .child(SectionHeader::new("Your Barq"))
+                    .child(barq_home::render_status_card(
+                        "welcome",
+                        &state,
+                        has_project,
+                    ))
+                    .child(
+                        Label::new(barq_home::FORGE_PALETTE_HINT)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+            )
+            .when(!all_steps_done, |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .child(SectionHeader::new("First Steps"))
+                        .child(barq_home::render_first_steps(
+                            "welcome",
+                            &state,
+                            has_project,
+                        )),
+                )
+            })
+    }
+
     fn render_recent_project_section(
         &self,
         recent_projects: Vec<impl IntoElement>,
@@ -501,6 +557,7 @@ impl Render for WelcomePage {
                                 ),
                             ),
                     )
+                    .child(self.render_barq_status(cx))
                     .child(first_section.render(Default::default(), &self.focus_handle))
                     .child(second_section)
                     .when(ai_enabled, |this| {

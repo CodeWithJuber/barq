@@ -64,6 +64,8 @@ macro_rules! concat_sections {
 
 pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
     vec![
+        barq_mizan_page(),
+        barq_forgekit_page(),
         general_page(cx),
         appearance_page(),
         keymap_page(),
@@ -80,6 +82,232 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
         network_page(),
         developer_page(cx),
     ]
+}
+
+fn barq_mizan_page() -> SettingsPage {
+    SettingsPage {
+        title: "Mizan AI",
+        items: vec![
+            SettingsPageItem::SectionHeader("Connection"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Mizan Enabled",
+                description: "Enable Mizan AI as Barq's default agent backend. API keys are read strictly from OS Keychain (service=\"barq\", account=\"mizan_api_key\") and never stored in settings.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.mizan_enabled"),
+                    pick: |settings_content| settings_content.barq.as_ref()?.mizan_enabled.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.barq.get_or_insert_default().mizan_enabled = value;
+                    },
+                }),
+                metadata: None,
+                files: USER | PROJECT,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Mizan Server URL",
+                description: "HTTPS URL of your Mizan server (plain HTTP allowed only for localhost). Missing keys, invalid URLs, or unreachable servers report typed errors without crashing.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.mizan_server_url"),
+                    pick: |settings_content| {
+                        settings_content.barq.as_ref()?.mizan_server_url.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .barq
+                            .get_or_insert_default()
+                            .mizan_server_url = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    placeholder: Some("https://mizan.jubershaikh.com"),
+                    ..Default::default()
+                })),
+                files: USER | PROJECT,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Mizan Default Mode",
+                description: "Default permission mode sent on Mizan chat stream turns (auto, auto_edits, ask, or plan).",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.mizan_default_mode"),
+                    pick: |settings_content| {
+                        settings_content.barq.as_ref()?.mizan_default_mode.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .barq
+                            .get_or_insert_default()
+                            .mizan_default_mode = value;
+                    },
+                }),
+                metadata: None,
+                files: USER | PROJECT,
+            }),
+            SettingsPageItem::SectionHeader("Open Mizan"),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Mizan Agent Panel".into(),
+                description: Some(
+                    "Chat with Mizan, pick a mode (auto, auto_edits, ask, plan) and watch spend."
+                        .into(),
+                ),
+                button_text: "Open Panel".into(),
+                on_click: barq_action_link(|| zed_actions::assistant::ToggleFocus.boxed_clone()),
+                files: USER,
+            }),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Cockpit".into(),
+                description: Some(
+                    "Spend and budget meter, risk-sorted worktrees, guards, checkpoints and Sakk receipts."
+                        .into(),
+                ),
+                button_text: "Open Cockpit".into(),
+                on_click: barq_action_link(|| barq_ui::ToggleBarqCockpit.boxed_clone()),
+                files: USER,
+            }),
+            SettingsPageItem::SectionHeader("Advanced: Bring Your Own Key and External Agents"),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "LLM Providers".into(),
+                r#type: Default::default(),
+                json_path: Some("llm_providers"),
+                description: Some("Configure natively-included model providers.".into()),
+                search_aliases: &[
+                    "ai",
+                    "amazon",
+                    "anthropic",
+                    "api key",
+                    "azure",
+                    "bedrock",
+                    "chat",
+                    "claude",
+                    "copilot",
+                    "gemini",
+                    "github",
+                    "google",
+                    "gpt",
+                    "grok",
+                    "llama",
+                    "llm",
+                    "lm studio",
+                    "mistral",
+                    "ollama",
+                    "openai",
+                    "opencode",
+                    "provider",
+                    "vercel",
+                    "xai",
+                ],
+                in_json: false,
+                files: USER,
+                render: render_llm_providers_page,
+            }),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "External Agents".into(),
+                r#type: Default::default(),
+                json_path: Some("agent_servers"),
+                description: Some(
+                    "View, add, and remove agents connected through the Agent Client Protocol."
+                        .into(),
+                ),
+                search_aliases: &[
+                    "acp",
+                    "agent client protocol",
+                    "amp",
+                    "claude agent",
+                    "claude code",
+                    "codex",
+                    "copilot cli",
+                    "cursor",
+                    "external agent",
+                    "factory droid",
+                    "github copilot",
+                    "grok build",
+                    "junie",
+                    "opencode",
+                ],
+                in_json: false,
+                files: USER,
+                render: render_external_agents_page,
+            }),
+        ]
+        .into(),
+    }
+}
+
+fn barq_forgekit_page() -> SettingsPage {
+    SettingsPage {
+        title: "ForgeKit",
+        items: vec![
+            SettingsPageItem::SectionHeader("ForgeKit (bundled v2.7.0)"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "ForgeKit Auto Doctor",
+                description: "Run bundled ForgeKit v2.7.0 `forge doctor --json` in the background when a workspace already has `.forge/`. Barq never writes `.forge/` until you consent in Cockpit.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.forgekit_auto_doctor"),
+                    pick: |settings_content| {
+                        settings_content
+                            .barq
+                            .as_ref()?
+                            .forgekit_auto_doctor
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .barq
+                            .get_or_insert_default()
+                            .forgekit_auto_doctor = value;
+                    },
+                }),
+                metadata: None,
+                files: USER | PROJECT,
+            }),
+            SettingsPageItem::SectionHeader("Run ForgeKit"),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Doctor".into(),
+                description: Some("Check the bundled ForgeKit install and workspace health.".into()),
+                button_text: "Run Doctor".into(),
+                on_click: barq_action_link(|| barq_ui::ForgeDoctor.boxed_clone()),
+                files: USER,
+            }),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Verify".into(),
+                description: Some(
+                    "Verify the working tree: tests, lint and scope checks before you trust agent edits."
+                        .into(),
+                ),
+                button_text: "Run Verify".into(),
+                on_click: barq_action_link(|| barq_ui::ForgeVerify.boxed_clone()),
+                files: USER,
+            }),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Skills and Crew Catalog".into(),
+                description: Some("Browse bundled ForgeKit skills, crew and guards.".into()),
+                button_text: "Open Catalog".into(),
+                on_click: barq_action_link(|| barq_ui::ForgeSkillsCatalog.boxed_clone()),
+                files: USER,
+            }),
+        ]
+        .into(),
+    }
+}
+
+/// Dispatches a Barq action in the workspace window that opened Settings.
+fn barq_action_link(
+    make_action: fn() -> Box<dyn gpui::Action>,
+) -> Arc<dyn Fn(&mut crate::SettingsWindow, &mut gpui::Window, &mut App) + Send + Sync> {
+    Arc::new(move |settings_window, window, cx| {
+        let Some(original_window) = settings_window.original_window else {
+            return;
+        };
+        original_window
+            .update(cx, |_workspace, original_window, cx| {
+                original_window.dispatch_action(make_action(), cx);
+                original_window.activate_window();
+            })
+            .ok();
+        window.remove_window();
+    })
 }
 
 fn developer_page(cx: &App) -> SettingsPage {
@@ -9102,91 +9330,7 @@ fn collaboration_page() -> SettingsPage {
 }
 
 fn ai_page(cx: &App) -> SettingsPage {
-    fn barq_mizan_forgekit_section() -> [SettingsPageItem; 5] {
-        [
-            SettingsPageItem::SectionHeader("Mizan & ForgeKit (Barq)"),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Mizan Enabled",
-                description: "Enable Mizan AI as Barq's default agent backend. API keys are read strictly from OS Keychain (service=\"barq\", account=\"mizan_api_key\") and never stored in settings.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("barq.mizan_enabled"),
-                    pick: |settings_content| settings_content.barq.as_ref()?.mizan_enabled.as_ref(),
-                    write: |settings_content, value, _| {
-                        settings_content.barq.get_or_insert_default().mizan_enabled = value;
-                    },
-                }),
-                metadata: None,
-                files: USER | PROJECT,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Mizan Server URL",
-                description: "HTTPS URL of your Mizan server (plain HTTP allowed only for localhost). Missing keys, invalid URLs, or unreachable servers report typed errors without crashing.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("barq.mizan_server_url"),
-                    pick: |settings_content| {
-                        settings_content.barq.as_ref()?.mizan_server_url.as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .barq
-                            .get_or_insert_default()
-                            .mizan_server_url = value;
-                    },
-                }),
-                metadata: Some(Box::new(SettingsFieldMetadata {
-                    placeholder: Some("https://mizan.jubershaikh.com"),
-                    ..Default::default()
-                })),
-                files: USER | PROJECT,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Mizan Default Mode",
-                description: "Default permission mode sent on Mizan chat stream turns (auto, auto_edits, ask, or plan).",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("barq.mizan_default_mode"),
-                    pick: |settings_content| {
-                        settings_content.barq.as_ref()?.mizan_default_mode.as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .barq
-                            .get_or_insert_default()
-                            .mizan_default_mode = value;
-                    },
-                }),
-                metadata: None,
-                files: USER | PROJECT,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "ForgeKit Auto Doctor",
-                description: "Run bundled ForgeKit v2.7.0 `forge doctor --json` in the background when a workspace already has `.forge/`. Barq never writes `.forge/` until you consent in Cockpit.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("barq.forgekit_auto_doctor"),
-                    pick: |settings_content| {
-                        settings_content
-                            .barq
-                            .as_ref()?
-                            .forgekit_auto_doctor
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .barq
-                            .get_or_insert_default()
-                            .forgekit_auto_doctor = value;
-                    },
-                }),
-                metadata: None,
-                files: USER | PROJECT,
-            }),
-        ]
-    }
-
-    fn general_section() -> [SettingsPageItem; 8] {
+    fn general_section() -> [SettingsPageItem; 6] {
         [
             SettingsPageItem::SectionHeader("General"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -9277,69 +9421,6 @@ fn ai_page(cx: &App) -> SettingsPage {
                 }),
                 metadata: None,
                 files: USER,
-            }),
-            SettingsPageItem::SubPageLink(SubPageLink {
-                title: "LLM Providers".into(),
-                r#type: Default::default(),
-                json_path: Some("llm_providers"),
-                description: Some("Configure natively-included model providers.".into()),
-                search_aliases: &[
-                    "ai",
-                    "amazon",
-                    "anthropic",
-                    "api key",
-                    "azure",
-                    "bedrock",
-                    "chat",
-                    "claude",
-                    "copilot",
-                    "gemini",
-                    "github",
-                    "google",
-                    "gpt",
-                    "grok",
-                    "llama",
-                    "llm",
-                    "lm studio",
-                    "mistral",
-                    "ollama",
-                    "openai",
-                    "opencode",
-                    "provider",
-                    "vercel",
-                    "xai",
-                ],
-                in_json: false,
-                files: USER,
-                render: render_llm_providers_page,
-            }),
-            SettingsPageItem::SubPageLink(SubPageLink {
-                title: "External Agents".into(),
-                r#type: Default::default(),
-                json_path: Some("agent_servers"),
-                description: Some(
-                    "View, add, and remove agents connected through the Agent Client Protocol."
-                        .into(),
-                ),
-                search_aliases: &[
-                    "acp",
-                    "agent client protocol",
-                    "amp",
-                    "claude agent",
-                    "claude code",
-                    "codex",
-                    "copilot cli",
-                    "cursor",
-                    "external agent",
-                    "factory droid",
-                    "github copilot",
-                    "grok build",
-                    "junie",
-                    "opencode",
-                ],
-                in_json: false,
-                files: USER,
-                render: render_external_agents_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "MCP Servers".into(),
@@ -9881,7 +9962,6 @@ fn ai_page(cx: &App) -> SettingsPage {
         title: "AI",
         items: concat_sections!(
             @vec,
-            barq_mizan_forgekit_section(),
             general_section(),
             agent_configuration_section(cx),
             edit_prediction_language_settings_section(),

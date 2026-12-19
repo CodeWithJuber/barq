@@ -1,0 +1,22 @@
+[package]
+name = "barq_home"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/barq_home.rs"
+
+[dependencies]
+barq_ui.workspace = true
+gpui.workspace = true
+ui.workspace = true
+zed_actions.workspace = true
+
+# `ui` needs chrono's `clock` feature but does not enable it; request it here so this crate
+# builds and tests on its own, outside the full workspace graph.
+chrono = { workspace = true, features = ["clock"] }

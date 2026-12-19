@@ -14270,6 +14270,29 @@ impl ThreadView {
     }
 }
 
+impl ThreadView {
+    /// Replaces the blank thread with live Mizan/ForgeKit status and one-click starter tasks.
+    fn render_barq_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = barq_ui::cockpit_state(cx);
+        let has_project = self.workspace.upgrade().is_some_and(|workspace| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .is_some()
+        });
+        let message_editor = self.message_editor.clone();
+        barq_home::render_agent_empty_state(&state, has_project, move |task, window, cx| {
+            message_editor.update(cx, |editor, cx| {
+                editor.clear(window, cx);
+                editor.insert_text(task, window, cx);
+            });
+        })
+    }
+}
+
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Keep the message editor's local slash commands in sync with the
@@ -14292,7 +14315,9 @@ impl Render for ThreadView {
                         .vertical_scrollbar_for(&list_state, window, cx)
                         .into_any()
                 } else {
-                    this.into_any()
+                    this.flex_1()
+                        .child(self.render_barq_empty_state(cx))
+                        .into_any()
                 }
             });
 

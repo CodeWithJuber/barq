@@ -697,6 +697,35 @@ fn run_barq_forge_action(kind: BarqForgeActionKind, cx: &mut App) {
     });
 }
 
+/// Mirrors `barq.*` user settings into the cockpit state so the welcome page, status strip and
+/// panels show what is configured, then re-probes Mizan only when something changed.
+pub fn sync_barq_settings(cx: &mut App) {
+    let store = SettingsStore::global(cx);
+    let user = store
+        .raw_user_settings()
+        .and_then(|user| user.content.barq.as_ref());
+    let defaults = store.raw_default_settings().barq.as_ref();
+    fn pick<T>(
+        user: Option<&settings::BarqSettingsContent>,
+        defaults: Option<&settings::BarqSettingsContent>,
+        read: fn(&settings::BarqSettingsContent) -> Option<T>,
+    ) -> Option<T> {
+        user.and_then(read).or_else(|| defaults.and_then(read))
+    }
+    let snapshot = barq_ui::MizanSettingsSnapshot {
+        enabled: pick(user, defaults, |barq| barq.mizan_enabled).unwrap_or(true),
+        server_url: pick(user, defaults, |barq| barq.mizan_server_url.clone())
+            .unwrap_or_else(|| "https://mizan.jubershaikh.com".to_string()),
+        mode: pick(user, defaults, |barq| barq.mizan_default_mode)
+            .unwrap_or(settings::BarqMizanMode::Ask)
+            .as_str()
+            .to_string(),
+    };
+    if barq_ui::sync_mizan_settings(cx, snapshot) {
+        barq_ui::refresh_mizan_status(cx);
+    }
+}
+
 struct BarqStatusStrip {
     _subscription: gpui::Subscription,
 }
@@ -715,6 +744,7 @@ impl BarqStatusStrip {
 impl gpui::Render for BarqStatusStrip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let summary = barq_ui::cockpit_status_strip_summary(cx);
+        let mizan = barq_home::mizan_row(&barq_ui::cockpit_state(cx));
         let guard_segment = if summary.guards_blocked > 0 {
             format!(" | Guards: {} BLOCKED", summary.guards_blocked)
         } else {
@@ -756,11 +786,16 @@ impl gpui::Render for BarqStatusStrip {
                     .py(px(1.0))
                     .rounded(px(4.0))
                     .cursor_pointer()
-                    .text_color(gpui::rgb(0x14b8a6))
+                    .text_color(match mizan.health {
+                        barq_home::Health::Ok => gpui::rgb(0x14b8a6),
+                        barq_home::Health::Warn => gpui::rgb(0xf59e0b),
+                        barq_home::Health::Bad => gpui::rgb(0xf85149),
+                        barq_home::Health::Unknown => gpui::rgb(0x8b949e),
+                    })
                     .on_click(|_event, window, cx| {
                         window.dispatch_action(Box::new(zed_actions::assistant::ToggleFocus), cx);
                     })
-                    .child(format!("Mizan: {}", summary.active_stage)),
+                    .child(format!("Mizan: {}", mizan.headline)),
             )
             .child(
                 div()

@@ -13,7 +13,7 @@ pub use cockpit::{
     SakkReceiptBadge, SpendCacheMeter, WorkflowStepBadge, WorktreeActionState, WorktreeCard,
     WorktreeRiskTier, budget_utilization_ratio, classify_worktree_risk,
 };
-pub use daemon_client::BarqDaemonClient;
+pub use daemon_client::{BarqDaemonClient, block_on_daemon};
 pub use sdd::{
     EarsRequirement, SddSpecDocument, SddSpecPaneView, SddTaskNode, SprintContractRole,
     TaskComplexity, WorkflowMode, select_workflow_mode,
@@ -309,6 +309,70 @@ pub fn update_cockpit_guards(cx: &mut gpui::App, guards: Vec<GuardStatusBadge>) 
 
 /// Returns a compact summary of the active Mizan workflow stage, ForgeKit status, guards, and spend
 /// for the workspace bottom status bar strip.
+/// Mizan connection settings mirrored from the user's `barq.*` settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MizanSettingsSnapshot {
+    pub enabled: bool,
+    pub server_url: String,
+    pub mode: String,
+}
+
+/// Records the user's Mizan settings so read-only surfaces (welcome, panel, status bar) show
+/// what is actually configured. Returns `true` when something changed and a re-probe is due.
+pub fn sync_mizan_settings(cx: &mut gpui::App, settings: MizanSettingsSnapshot) -> bool {
+    ensure_global_state(cx);
+    let current = &cx.global::<BarqUiGlobalState>().cockpit;
+    let unchanged = current.mizan_enabled == settings.enabled
+        && current.mizan_server_url == settings.server_url
+        && current.mizan_mode == settings.mode;
+    if unchanged {
+        return false;
+    }
+    update_global_state(cx, |state| {
+        state.cockpit.mizan_enabled = settings.enabled;
+        state.cockpit.mizan_server_url = settings.server_url;
+        state.cockpit.mizan_mode = settings.mode;
+        state.cockpit.mizan_key_present = None;
+        state.cockpit.mizan_reachable = None;
+    });
+    true
+}
+
+/// Asks `barq-daemon mizan-status` whether a key exists and the server answers, then stores the
+/// outcome in the shared cockpit state.
+pub fn refresh_mizan_status(cx: &mut gpui::App) {
+    ensure_global_state(cx);
+    let cockpit = &cx.global::<BarqUiGlobalState>().cockpit;
+    let (enabled, url, mode) = (
+        cockpit.mizan_enabled,
+        cockpit.mizan_server_url.clone(),
+        cockpit.mizan_mode.clone(),
+    );
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_spawn(async move {
+                block_on_daemon(async move {
+                    BarqDaemonClient::discover()
+                        .fetch_mizan_status(enabled, &url, &mode)
+                        .await
+                })
+            })
+            .await;
+        cx.update(|cx| {
+            update_global_state(cx, |state| state.cockpit.apply_mizan_status(result));
+        });
+    })
+    .detach();
+}
+
+/// Clone of the shared cockpit state for read-only rendering outside this crate.
+pub fn cockpit_state(cx: &gpui::App) -> CockpitState {
+    if !cx.has_global::<BarqUiGlobalState>() {
+        return CockpitState::default();
+    }
+    cx.global::<BarqUiGlobalState>().cockpit.clone()
+}
+
 pub fn cockpit_status_strip_summary(cx: &gpui::App) -> BarqStripSummary {
     if !cx.has_global::<BarqUiGlobalState>() {
         return BarqStripSummary::default();
@@ -455,6 +519,45 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use tempfile::TempDir;
+
+    #[test]
+    fn mizan_status_probe_result_maps_to_visible_state() {
+        let mut state = CockpitState::default();
+        state.apply_mizan_status(Ok(serde_json::json!({
+            "key_present": true, "reachable": true, "version": "1.2.3", "detail": "ok"
+        })));
+        assert_eq!(state.mizan_key_present, Some(true));
+        assert_eq!(state.mizan_reachable, Some(true));
+        assert_eq!(state.mizan_version.as_deref(), Some("1.2.3"));
+        assert_eq!(
+            state.mizan_health_status.as_deref(),
+            Some("Server reachable")
+        );
+
+        state.apply_mizan_status(Ok(serde_json::json!({
+            "key_present": false, "reachable": false, "detail": "timeout"
+        })));
+        assert_eq!(
+            state.keychain_status.as_deref(),
+            Some("No API key in Keychain")
+        );
+        assert_eq!(
+            state.mizan_health_status.as_deref(),
+            Some("Server unreachable: timeout")
+        );
+
+        state.apply_mizan_status(Err("daemon missing".to_string()));
+        assert_eq!(state.mizan_key_present, None);
+        assert_eq!(state.mizan_reachable, None);
+        assert_eq!(state.keychain_status.as_deref(), Some("Probe error"));
+
+        state.mizan_enabled = false;
+        state.apply_mizan_status(Ok(serde_json::json!({"reachable": true})));
+        assert_eq!(
+            state.mizan_health_status.as_deref(),
+            Some("Mizan disabled in settings")
+        );
+    }
 
     #[test]
     fn external_control_gate_enforces_stop_pause_and_steer_outside_model() {
