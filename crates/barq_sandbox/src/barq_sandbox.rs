@@ -1,9 +1,11 @@
+pub mod destructive;
 pub mod egress_proxy;
 pub mod error;
 pub mod path_guard;
 pub mod policy;
 pub mod runner;
 
+pub use destructive::{DestructiveGateResult, DestructiveRiskCategory, evaluate_destructive_gate};
 pub use egress_proxy::{EgressProxyServer, SecretBroker};
 pub use error::SandboxError;
 pub use path_guard::HostFilesystemLocation;

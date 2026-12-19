@@ -18,6 +18,7 @@ barq_memory.workspace = true
 barq_router.workspace = true
 barq_worktree.workspace = true
 gpui.workspace = true
+smol.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true

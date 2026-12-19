@@ -6216,13 +6216,29 @@ impl AgentPanel {
                                         display_name,
                                     }
                                 })
-                                .sorted_unstable_by_key(|e| e.display_name.to_lowercase())
+                                .sorted_unstable_by_key(|e| {
+                                    (
+                                        e.id.as_ref() != agent_servers::BARQ_DAEMON_ID,
+                                        e.display_name.to_lowercase(),
+                                    )
+                                })
                                 .collect::<Vec<_>>();
 
-                            if !agent_items.is_empty() {
-                                menu = menu.separator().header("External Agents");
+                            let (default_items, external_items): (Vec<_>, Vec<_>) =
+                                agent_items.into_iter().partition(|item| {
+                                    item.id.as_ref() == agent_servers::BARQ_DAEMON_ID
+                                });
+
+                            if !default_items.is_empty() {
+                                menu = menu.separator().header("Barq Default Agent");
                             }
-                            for item in &agent_items {
+                            for item in default_items.iter().chain(external_items.iter()) {
+                                if item.id.as_ref() != agent_servers::BARQ_DAEMON_ID
+                                    && Some(item.id.as_ref())
+                                        == external_items.first().map(|e| e.id.as_ref())
+                                {
+                                    menu = menu.separator().header("External Agents");
+                                }
                                 let mut entry = ContextMenuEntry::new(item.display_name.clone());
 
                                 let icon_path =

@@ -162,6 +162,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Report Mizan readiness: key presence in the OS keychain and server health. Never prints the key.
+    MizanStatus {
+        #[arg(long)]
+        json: bool,
+    },
     /// Preview an edit's syntax validity and symbol additions/removals using CodeGraph.
     PreviewEdit {
         file: PathBuf,
@@ -186,6 +191,23 @@ enum Command {
     /// Queue an operator steer instruction persisted under .barq/steers.jsonl.
     Steer {
         instruction: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent workspace checkpoints captured before agent turns.
+    CheckpointList {
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rewind a workspace thread to a prior checkpoint (files or thread-only).
+    CheckpointRewind {
+        checkpoint_id: String,
+        #[arg(long)]
+        thread: String,
+        #[arg(long, default_value = "files")]
+        mode: String,
         #[arg(long)]
         json: bool,
     },
@@ -232,6 +254,29 @@ fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
         std::env::var("BARQ_MIZAN_DEFAULT_MODE").ok().as_deref(),
     );
     Ok(config)
+}
+
+/// Key presence is derived from the resolve result only; the secret itself is dropped unread.
+async fn mizan_status_payload(config: &barq_bridge::MizanConfig) -> serde_json::Value {
+    let key_present =
+        barq_bridge::mizan::resolve_mizan_api_key(config, &AsyncOsKeychain::new(), None)
+            .await
+            .is_ok();
+    let health = barq_bridge::mizan::MizanClient::probe_health_for_config(config, None).await;
+    let (reachable, version, modes, detail) = match health {
+        Ok(status) => (true, status.version, status.modes, status.status),
+        Err(err) => (false, None, Vec::new(), err.to_string()),
+    };
+    serde_json::json!({
+        "enabled": config.enabled,
+        "server_url": config.server_url,
+        "default_mode": config.default_mode.as_str(),
+        "key_present": key_present,
+        "reachable": reachable,
+        "version": version,
+        "modes": modes,
+        "detail": detail,
+    })
 }
 
 #[tokio::main]
@@ -472,6 +517,51 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&snapshot)?);
             }
         }
+        Command::CheckpointList { thread, json } => {
+            let cards = barq_bridge::acp::list_repo_checkpoints(&repo_root, thread.as_deref());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cards)?);
+            } else if cards.is_empty() {
+                println!("no checkpoints found");
+            } else {
+                for card in &cards {
+                    println!(
+                        "{} [thread={} branch={}] sha256={} label={}",
+                        card.id, card.thread_id, card.branch_id, card.sha256_short, card.label
+                    );
+                }
+            }
+        }
+        Command::CheckpointRewind {
+            checkpoint_id,
+            thread,
+            mode,
+            json,
+        } => {
+            let rewind_mode = match mode.trim().to_ascii_lowercase().as_str() {
+                "thread" | "thread_only" | "thread-only" => {
+                    barq_worktree::RewindMode::RestoreThreadOnly
+                }
+                _ => barq_worktree::RewindMode::RestoreThreadAndFiles,
+            };
+            let store = barq_worktree::CheckpointStore::for_repo(&repo_root);
+            let outcome = store
+                .rewind(
+                    &thread,
+                    &checkpoint_id,
+                    rewind_mode,
+                    format!("rewind-{checkpoint_id}"),
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                println!(
+                    "rewound checkpoint={} new_branch={} files_restored={}",
+                    outcome.restored_checkpoint_id, outcome.new_branch_id, outcome.files_restored
+                );
+            }
+        }
         Command::Eval { suite, k, json } => {
             let raw_json = std::fs::read_to_string(&suite)?;
             let scorecard = evaluate_scorecard_json(&raw_json, k)?;
@@ -633,6 +723,15 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Command::MizanStatus { json } => {
+            let config = load_bridge_config(&repo_root)?;
+            let payload = mizan_status_payload(&config.mizan).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("{payload}");
+            }
+        }
         Command::PreviewEdit {
             file,
             content_file,
@@ -749,5 +848,21 @@ mod tests {
             Some("https://mizan.example.org")
         );
         assert_eq!(cfg.mizan.default_mode, barq_bridge::MizanMode::Plan);
+    }
+
+    #[tokio::test]
+    async fn mizan_status_payload_reports_disabled_without_leaking_secrets() {
+        let mut cfg = BridgeConfig::default_for_repo(Path::new("."));
+        cfg.mizan.enabled = false;
+        cfg.mizan.server_url = Some("https://mizan.example.org".to_string());
+        let payload = mizan_status_payload(&cfg.mizan).await;
+        assert_eq!(payload["enabled"], false);
+        assert_eq!(payload["reachable"], false);
+        assert_eq!(payload["default_mode"], cfg.mizan.default_mode.as_str());
+        assert!(payload["key_present"].is_boolean());
+        assert!(
+            payload.get("api_key").is_none() && payload.get("secret").is_none(),
+            "status payload must never carry key material"
+        );
     }
 }

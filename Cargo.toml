@@ -27,6 +27,7 @@ members = [
     "crates/barq_memory",
     "crates/barq_router",
     "crates/barq_sandbox",
+    "crates/barq_home",
     "crates/barq_ui",
     "crates/barq_worktree",
     "crates/bedrock",
@@ -303,6 +304,7 @@ barq_harness = { path = "crates/barq_harness" }
 barq_memory = { path = "crates/barq_memory" }
 barq_router = { path = "crates/barq_router" }
 barq_sandbox = { path = "crates/barq_sandbox" }
+barq_home = { path = "crates/barq_home" }
 barq_ui = { path = "crates/barq_ui" }
 barq_worktree = { path = "crates/barq_worktree" }
 bedrock = { path = "crates/bedrock" }

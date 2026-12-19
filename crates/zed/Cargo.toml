@@ -80,6 +80,7 @@ audio.workspace = true
 auto_update.workspace = true
 auto_update_ui.workspace = true
 barq_forge.workspace = true
+barq_home.workspace = true
 barq_ui.workspace = true
 breadcrumbs.workspace = true
 call.workspace = true

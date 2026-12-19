@@ -9,37 +9,33 @@ use zed_actions::feedback::{EmailZed, FileBugReport, RequestFeature};
 actions!(
     zed,
     [
-        /// Opens the Zed repository on GitHub.
+        /// Opens the Barq repository on GitHub.
         OpenZedRepo,
         /// Copies installed extensions to the clipboard for bug reports.
         CopyInstalledExtensionsIntoClipboard
     ]
 );
 
-const ZED_REPO_URL: &str = "https://github.com/zed-industries/zed";
+const ZED_REPO_URL: &str = "https://github.com/CodeWithJuber/barq";
 
-const REQUEST_FEATURE_URL: &str = "https://github.com/zed-industries/zed/discussions/new/choose";
+const REQUEST_FEATURE_URL: &str = "https://github.com/CodeWithJuber/barq/discussions";
 
 fn file_bug_report_url(specs: &SystemSpecs) -> String {
     format!(
         concat!(
-            "https://github.com/zed-industries/zed/issues/new",
+            "https://github.com/CodeWithJuber/barq/issues/new",
             "?",
-            "template=10_bug_report.yml",
-            "&",
-            "environment={}"
+            "body={}"
         ),
-        urlencoding::encode(&specs.to_string())
+        urlencoding::encode(&format!("System Information:\n\n{}", specs))
     )
 }
 
 fn email_zed_url(specs: &SystemSpecs) -> String {
-    format!(
-        concat!("mailto:hi@zed.dev", "?", "body={}"),
-        email_body(specs)
-    )
+    file_bug_report_url(specs)
 }
 
+#[allow(dead_code)]
 fn email_body(specs: &SystemSpecs) -> String {
     let body = format!("\n\nSystem Information:\n\n{}", specs);
     urlencoding::encode(&body).to_string()

@@ -715,7 +715,7 @@ impl PickerDelegate for ThemeSelectorDelegate {
                                 .color(Color::Muted),
                         )
                         .on_click(cx.listener(|_, _, _, cx| {
-                            cx.open_url("https://zed.dev/docs/themes");
+                            cx.open_url("https://github.com/CodeWithJuber/barq");
                         })),
                 )
                 .child(h_flex().gap_2().children(compare_button).child(

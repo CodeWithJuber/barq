@@ -1,61 +1,42 @@
 use gpui::{IntoElement, ParentElement};
-use ui::{List, ListBulletItem, prelude::*};
+use ui::{List, ListBulletItem};
 
-/// Centralized definitions for Zed AI plans
+/// Centralized definitions for Barq AI capabilities
 pub struct PlanDefinitions;
 
 impl PlanDefinitions {
     pub fn free_plan(&self) -> impl IntoElement {
         List::new()
             .child(ListBulletItem::new(
-                "Unlimited prompts with your AI API keys",
+                "Mizan AI agent (auto, auto_edits, ask, plan)",
             ))
-            .child(ListBulletItem::new("Unlimited use of external agents"))
+            .child(ListBulletItem::new(
+                "Bundled ForgeKit v2.7.0 guards & cortex MCP",
+            ))
+            .child(ListBulletItem::new("BYO-key providers & local models"))
     }
 
     pub fn sign_in_upsell(&self) -> impl IntoElement {
-        List::new()
-            .child(ListBulletItem::new("Unlimited edit predictions"))
-            .child(ListBulletItem::new("$5 of GPT Luna"))
-            .child(ListBulletItem::new("No credit card required"))
+        self.free_plan()
     }
 
-    pub fn pro_trial(&self, period: bool) -> impl IntoElement {
-        List::new()
-            .child(ListBulletItem::new("$5 of GPT Luna"))
-            .child(ListBulletItem::new("Unlimited edit predictions"))
-            .when(period, |this| {
-                this.child(ListBulletItem::new(
-                    "14 days from trial start, no credit card required",
-                ))
-            })
+    pub fn pro_trial(&self, _period: bool) -> impl IntoElement {
+        self.free_plan()
     }
 
     pub fn pro_plan(&self) -> impl IntoElement {
-        List::new()
-            .child(ListBulletItem::new("$5 of tokens in Barq agent"))
-            .child(ListBulletItem::new("Usage-based billing beyond $5"))
-            .child(ListBulletItem::new("Unlimited edit predictions"))
+        self.free_plan()
     }
 
     pub fn business_plan(&self) -> impl IntoElement {
-        List::new()
-            .child(ListBulletItem::new("Unlimited edit predictions"))
-            .child(ListBulletItem::new("Usage-based billing"))
+        self.free_plan()
     }
 
     pub fn vip_plan(&self) -> impl IntoElement {
-        List::new()
-            .child(ListBulletItem::new("Unlimited edit predictions"))
-            .child(ListBulletItem::new("Tokens in the Barq agent"))
+        self.free_plan()
     }
 
     pub fn student_plan(&self) -> impl IntoElement {
-        List::new()
-            .child(ListBulletItem::new("Unlimited edit predictions"))
-            .child(ListBulletItem::new("$10/month in GPT Luna credits"))
-            .child(ListBulletItem::new(
-                "Optional credit packs for additional usage",
-            ))
+        self.free_plan()
     }
 }

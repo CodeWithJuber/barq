@@ -449,7 +449,7 @@ impl PickerDelegate for IconThemeSelectorDelegate {
                                 .color(Color::Muted),
                         )
                         .on_click(|_event, _window, cx| {
-                            cx.open_url("https://zed.dev/docs/icon-themes");
+                            cx.open_url("https://github.com/CodeWithJuber/barq");
                         }),
                 )
                 .child(h_flex().gap_2().children(compare_button).child(

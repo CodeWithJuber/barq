@@ -215,6 +215,8 @@ fn set_window_layout(layout: WindowLayout, cx: &App) {
     drop(AgentSettings::set_layout(layout, fs, cx));
 }
 
+const ENABLE_ZED_CLOUD_SIGN_IN: bool = false;
+
 pub struct TitleBar {
     platform_titlebar: Entity<PlatformTitleBar>,
     project: Entity<Project>,
@@ -403,12 +405,34 @@ impl Render for TitleBar {
                 .children(self.render_connection_status(status, cx))
                 .child(self.update_version.clone())
                 .when(
-                    user.is_none()
+                    !project::DisableAiSettings::get_global(cx).disable_ai,
+                    |this| {
+                        this.child(
+                            Button::new("titlebar-open-mizan", "Mizan")
+                                .label_size(LabelSize::Small)
+                                .start_icon(
+                                    Icon::new(IconName::Sparkle)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Accent),
+                                )
+                                .tooltip(Tooltip::text("Toggle Mizan Agent Panel"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(zed_actions::assistant::ToggleFocus),
+                                        cx,
+                                    );
+                                }),
+                        )
+                    },
+                )
+                .when(
+                    ENABLE_ZED_CLOUD_SIGN_IN
+                        && user.is_none()
                         && is_signed_out_or_auth_error
                         && TitleBarSettings::get_global(cx).show_sign_in,
                     |this| this.child(self.render_sign_in_button(cx)),
                 )
-                .when(is_signing_in, |this| {
+                .when(ENABLE_ZED_CLOUD_SIGN_IN && is_signing_in, |this| {
                     this.child(
                         Label::new("Signing in…")
                             .size(LabelSize::Small)
@@ -1309,7 +1333,7 @@ impl TitleBar {
                 let is_custom = matches!(current_layout, WindowLayout::Custom(_));
 
                 ContextMenu::build(window, cx, |menu, _, _cx| {
-                    menu.when(is_signed_in, |this| {
+                    menu.when(ENABLE_ZED_CLOUD_SIGN_IN && is_signed_in, |this| {
                         let username = username.clone();
                         this.custom_entry(
                             move |_window, _cx| {
@@ -1350,7 +1374,7 @@ impl TitleBar {
                         )
                         .separator()
                     })
-                    .when(is_signed_in, |this| {
+                    .when(ENABLE_ZED_CLOUD_SIGN_IN && is_signed_in, |this| {
                         let mut this = this.header("Organization");
 
                         for (organization, plan) in &organizations {
@@ -1447,7 +1471,7 @@ impl TitleBar {
                                 })
                             })
                     })
-                    .when(is_signed_in, |this| {
+                    .when(ENABLE_ZED_CLOUD_SIGN_IN && is_signed_in, |this| {
                         this.separator()
                             .action("Sign Out", client::SignOut.boxed_clone())
                     })

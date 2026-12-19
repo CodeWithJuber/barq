@@ -7,13 +7,13 @@ pub mod sdd;
 
 pub use badges::{BadgeVerifyVerdict, GovernanceBadgeView};
 pub use cockpit::{
-    AgentRunState, BarqCockpitView, BarqStripSummary, CockpitDaemonSnapshot, CockpitState,
-    ConflictQueueItem, ConflictResolution, ExternalControlGate, ForgeCatalogSummary,
-    ForgeOnboardingCardState, GuardStatusBadge, MizanAttestationBadge, SakkReceiptBadge,
-    SpendCacheMeter, WorkflowStepBadge, WorktreeActionState, WorktreeCard,
-    budget_utilization_ratio,
+    AgentRunState, BarqCockpitView, BarqStripSummary, CheckpointCard, CockpitDaemonSnapshot,
+    CockpitState, ConflictQueueItem, ConflictResolution, ExternalControlGate, ForgeCatalogSummary,
+    ForgeOnboardingCardState, GuardStatusBadge, MizanAttestationBadge, PersistedSessionSummary,
+    SakkReceiptBadge, SpendCacheMeter, WorkflowStepBadge, WorktreeActionState, WorktreeCard,
+    WorktreeRiskTier, budget_utilization_ratio, classify_worktree_risk,
 };
-pub use daemon_client::BarqDaemonClient;
+pub use daemon_client::{BarqDaemonClient, block_on_daemon};
 pub use sdd::{
     EarsRequirement, SddSpecDocument, SddSpecPaneView, SddTaskNode, SprintContractRole,
     TaskComplexity, WorkflowMode, select_workflow_mode,
@@ -307,6 +307,93 @@ pub fn update_cockpit_guards(cx: &mut gpui::App, guards: Vec<GuardStatusBadge>) 
     }
 }
 
+/// Mizan connection settings mirrored from the user's `barq.*` settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MizanSettingsSnapshot {
+    pub enabled: bool,
+    pub server_url: String,
+    pub mode: String,
+}
+
+/// Records the user's Mizan settings so read-only surfaces (welcome, panel, status bar) show
+/// what is actually configured. Returns `true` when something changed and a re-probe is due.
+pub fn sync_mizan_settings(cx: &mut gpui::App, settings: MizanSettingsSnapshot) -> bool {
+    ensure_global_state(cx);
+    let current = &cx.global::<BarqUiGlobalState>().cockpit;
+    let unchanged = current.mizan_enabled == settings.enabled
+        && current.mizan_server_url == settings.server_url
+        && current.mizan_mode == settings.mode;
+    if unchanged {
+        return false;
+    }
+    update_global_state(cx, |state| {
+        state.cockpit.mizan_enabled = settings.enabled;
+        state.cockpit.mizan_server_url = settings.server_url;
+        state.cockpit.mizan_mode = settings.mode;
+        state.cockpit.mizan_key_present = None;
+        state.cockpit.mizan_reachable = None;
+        state.cockpit.mizan_version = None;
+        state.cockpit.keychain_status = None;
+        state.cockpit.mizan_health_status = None;
+    });
+    true
+}
+
+/// Newest probe wins: a slow probe for an old URL must not overwrite a newer result.
+static MIZAN_PROBE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MIZAN_PROBE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Asks `barq-daemon mizan-status` whether a key exists and the server answers, then stores the
+/// outcome in the shared cockpit state. Debounced, and skipped entirely while Mizan is disabled.
+pub fn refresh_mizan_status(cx: &mut gpui::App) {
+    use std::sync::atomic::Ordering;
+    ensure_global_state(cx);
+    let generation = MIZAN_PROBE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let cockpit = &cx.global::<BarqUiGlobalState>().cockpit;
+    let (enabled, url, mode) = (
+        cockpit.mizan_enabled,
+        cockpit.mizan_server_url.clone(),
+        cockpit.mizan_mode.clone(),
+    );
+    if !enabled {
+        update_global_state(cx, |state| {
+            state
+                .cockpit
+                .apply_mizan_status(Ok(serde_json::json!({ "enabled": false })));
+        });
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(MIZAN_PROBE_DEBOUNCE).await;
+        if MIZAN_PROBE_GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let result = cx
+            .background_spawn(async move {
+                block_on_daemon(async move {
+                    BarqDaemonClient::discover()
+                        .fetch_mizan_status(enabled, &url, &mode)
+                        .await
+                })
+            })
+            .await;
+        cx.update(|cx| {
+            if MIZAN_PROBE_GENERATION.load(Ordering::SeqCst) == generation {
+                update_global_state(cx, |state| state.cockpit.apply_mizan_status(result));
+            }
+        });
+    })
+    .detach();
+}
+
+/// Clone of the shared cockpit state for read-only rendering outside this crate.
+pub fn cockpit_state(cx: &gpui::App) -> CockpitState {
+    if !cx.has_global::<BarqUiGlobalState>() {
+        return CockpitState::default();
+    }
+    cx.global::<BarqUiGlobalState>().cockpit.clone()
+}
+
 /// Returns a compact summary of the active Mizan workflow stage, ForgeKit status, guards, and spend
 /// for the workspace bottom status bar strip.
 pub fn cockpit_status_strip_summary(cx: &gpui::App) -> BarqStripSummary {
@@ -455,6 +542,45 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use tempfile::TempDir;
+
+    #[test]
+    fn mizan_status_probe_result_maps_to_visible_state() {
+        let mut state = CockpitState::default();
+        state.apply_mizan_status(Ok(serde_json::json!({
+            "key_present": true, "reachable": true, "version": "1.2.3", "detail": "ok"
+        })));
+        assert_eq!(state.mizan_key_present, Some(true));
+        assert_eq!(state.mizan_reachable, Some(true));
+        assert_eq!(state.mizan_version.as_deref(), Some("1.2.3"));
+        assert_eq!(
+            state.mizan_health_status.as_deref(),
+            Some("Server reachable")
+        );
+
+        state.apply_mizan_status(Ok(serde_json::json!({
+            "key_present": false, "reachable": false, "detail": "timeout"
+        })));
+        assert_eq!(
+            state.keychain_status.as_deref(),
+            Some("No API key in Keychain")
+        );
+        assert_eq!(
+            state.mizan_health_status.as_deref(),
+            Some("Server unreachable: timeout")
+        );
+
+        state.apply_mizan_status(Err("daemon missing".to_string()));
+        assert_eq!(state.mizan_key_present, None);
+        assert_eq!(state.mizan_reachable, None);
+        assert_eq!(state.keychain_status.as_deref(), Some("Probe error"));
+
+        state.mizan_enabled = false;
+        state.apply_mizan_status(Ok(serde_json::json!({"reachable": true})));
+        assert_eq!(
+            state.mizan_health_status.as_deref(),
+            Some("Mizan disabled in settings")
+        );
+    }
 
     #[test]
     fn external_control_gate_enforces_stop_pause_and_steer_outside_model() {
@@ -1212,5 +1338,107 @@ mod tests {
             "doctor result must hydrate verify label"
         );
         assert_eq!(state.guard_results.len(), 1);
+    }
+
+    #[test]
+    fn cockpit_risk_sorts_worktrees_and_hydrates_checkpoints_session_and_estimate() {
+        let mut state = CockpitState::default();
+        let json = r#"{
+            "task_spent_usd": 0.25,
+            "per_task_limit_usd": 5.0,
+            "daily_spent_usd": 0.50,
+            "daily_limit_usd": 25.0,
+            "cache_hit_ratio": 0.82,
+            "thinking_tokens": 1200,
+            "pre_run_estimate_min_usd": 0.01,
+            "pre_run_estimate_max_usd": 0.04,
+            "persisted_session": {
+                "session_id": "s-42",
+                "mode": "plan",
+                "active_goal": "Harden checkpoints",
+                "last_checkpoint_id": "cp-2"
+            },
+            "checkpoints": [
+                {
+                    "thread_id": "s-42",
+                    "id": "cp-2",
+                    "branch_id": "main",
+                    "label": "pre-turn",
+                    "sha256_short": "abc123def456",
+                    "created_at": "2026-12-19T15:00:00Z"
+                }
+            ],
+            "worktrees": [
+                {
+                    "task_id": "wt-low",
+                    "branch_name": "agent/low",
+                    "port": 4001,
+                    "verify_verdict": "PASS",
+                    "lean_warning": false,
+                    "changed_files": ["src/lib.rs"],
+                    "action_state": "pending"
+                },
+                {
+                    "task_id": "wt-med",
+                    "branch_name": "agent/med",
+                    "port": 4002,
+                    "verify_verdict": "NOT_CONFIGURED",
+                    "lean_warning": false,
+                    "changed_files": ["src/a.rs"],
+                    "action_state": "pending"
+                },
+                {
+                    "task_id": "wt-high",
+                    "branch_name": "agent/high",
+                    "port": 4003,
+                    "verify_verdict": "FAIL",
+                    "lean_warning": false,
+                    "changed_files": ["src/b.rs"],
+                    "action_state": "pending"
+                },
+                {
+                    "task_id": "wt-crit",
+                    "branch_name": "agent/crit",
+                    "port": 4004,
+                    "verify_verdict": "PASS",
+                    "lean_warning": false,
+                    "changed_files": [".env.production"],
+                    "action_state": "pending"
+                }
+            ]
+        }"#;
+
+        state
+            .apply_daemon_json(json)
+            .expect("snapshot json hydrates cleanly");
+        assert_eq!(state.pre_run_estimate_min_usd, 0.01);
+        assert_eq!(state.pre_run_estimate_max_usd, 0.04);
+        assert_eq!(state.checkpoints.len(), 1);
+        assert_eq!(
+            state
+                .persisted_session
+                .as_ref()
+                .map(|s| s.session_id.as_str()),
+            Some("s-42")
+        );
+
+        let ordered: Vec<(WorktreeRiskTier, &str)> = state
+            .sorted_worktrees_by_risk()
+            .into_iter()
+            .map(|(tier, card)| (tier, card.task_id.as_str()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                (WorktreeRiskTier::Critical, "wt-crit"),
+                (WorktreeRiskTier::High, "wt-high"),
+                (WorktreeRiskTier::Medium, "wt-med"),
+                (WorktreeRiskTier::Low, "wt-low"),
+            ]
+        );
+        assert!(WorktreeRiskTier::Critical.requires_manual_review());
+        assert!(WorktreeRiskTier::High.requires_manual_review());
+        assert!(WorktreeRiskTier::Medium.requires_manual_review());
+        assert!(!WorktreeRiskTier::Low.requires_manual_review());
     }
 }

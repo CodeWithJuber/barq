@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
 use ai_onboarding::{AgentPanelOnboardingCard, PlanDefinitions};
-use client::zed_urls;
 use gpui::{AnyElement, App, IntoElement, RenderOnce, Window};
-use ui::{Divider, Tooltip, prelude::*};
+use ui::{Tooltip, prelude::*};
 
 #[derive(IntoElement, RegisterComponent)]
 pub struct EndTrialUpsell {
@@ -17,62 +16,25 @@ impl EndTrialUpsell {
 }
 
 impl RenderOnce for EndTrialUpsell {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let pro_section = v_flex()
-            .gap_1()
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        AgentPanelOnboardingCard::new()
+            .child(Headline::new("Mizan AI (Local-First)"))
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Label::new("Pro")
-                            .size(LabelSize::Small)
-                            .color(Color::Accent)
-                            .buffer_font(cx),
-                    )
-                    .child(Divider::horizontal()),
+                Label::new(
+                    "Barq runs on Mizan AI and BYO-key providers with no subscription required.",
+                )
+                .color(Color::Muted)
+                .mb_2(),
             )
-            .child(PlanDefinitions.pro_plan())
+            .child(PlanDefinitions.free_plan())
             .child(
-                Button::new("cta-button", "Upgrade to Zed Pro")
+                Button::new("cta-button", "Open Settings")
                     .full_width()
                     .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                    .on_click(move |_, _window, cx| {
-                        telemetry::event!("Upgrade To Pro Clicked", state = "end-of-trial");
-                        cx.open_url(&zed_urls::upgrade_to_zed_pro_url(cx))
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(zed_actions::OpenSettings), cx);
                     }),
-            );
-
-        let free_section = v_flex()
-            .mt_1p5()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Label::new("Free")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .buffer_font(cx),
-                    )
-                    .child(
-                        Label::new("(Current Plan)")
-                            .size(LabelSize::Small)
-                            .color(Color::Custom(cx.theme().colors().text_muted.opacity(0.6)))
-                            .buffer_font(cx),
-                    )
-                    .child(Divider::horizontal()),
             )
-            .child(PlanDefinitions.free_plan());
-
-        AgentPanelOnboardingCard::new()
-            .child(Headline::new("Your Zed Pro Trial has expired"))
-            .child(
-                Label::new("You've been automatically reset to the Free plan.")
-                    .color(Color::Muted)
-                    .mb_2(),
-            )
-            .child(pro_section)
-            .child(free_section)
             .child(
                 h_flex().absolute().top_4().right_4().child(
                     IconButton::new("dismiss_onboarding", IconName::Close)
@@ -80,10 +42,7 @@ impl RenderOnce for EndTrialUpsell {
                         .tooltip(Tooltip::text("Dismiss"))
                         .on_click({
                             let callback = self.dismiss_upsell.clone();
-                            move |_, window, cx| {
-                                telemetry::event!("Banner Dismissed", source = "AI Onboarding");
-                                callback(window, cx)
-                            }
+                            move |_, window, cx| callback(window, cx)
                         }),
                 ),
             )

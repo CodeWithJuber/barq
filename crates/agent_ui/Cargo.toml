@@ -32,6 +32,8 @@ agent_servers.workspace = true
 agent_settings.workspace = true
 agent_skills.workspace = true
 ai_onboarding.workspace = true
+barq_home.workspace = true
+barq_ui.workspace = true
 anyhow.workspace = true
 heapless.workspace = true
 audio = { workspace = true, optional = true }

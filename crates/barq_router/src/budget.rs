@@ -151,6 +151,19 @@ pub fn audit_skill_carry(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PreRunCostEstimate {
+    pub provider: ProviderKind,
+    pub estimated_input_tokens: u64,
+    pub min_output_tokens: u64,
+    pub max_output_tokens: u64,
+    pub min_usd: f64,
+    pub max_usd: f64,
+    pub remaining_task_usd: f64,
+    pub remaining_daily_usd: f64,
+    pub would_exceed_cap: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardBudgetBreaker {
     pub per_task_limit_usd: f64,
@@ -176,6 +189,60 @@ impl HardBudgetBreaker {
             total_thinking_tokens: 0,
             turns_recorded: 0,
         })
+    }
+
+    pub fn estimate_pre_run(
+        &self,
+        provider: ProviderKind,
+        prompt_chars: usize,
+        context_chars: usize,
+        max_output_tokens: u64,
+    ) -> PreRunCostEstimate {
+        let estimated_input_tokens = prompt_chars.saturating_add(context_chars).div_ceil(4) as u64;
+        let max_output_tokens = max_output_tokens.max(64);
+        let min_output_tokens = (max_output_tokens / 4).max(16);
+        let min_usd = estimate_turn_cost_usd(
+            provider,
+            &TurnUsage {
+                stage: "pre_run_min".to_string(),
+                input_tokens: estimated_input_tokens,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                output_tokens: min_output_tokens,
+                thinking_tokens: 0,
+            },
+        );
+        let max_usd = estimate_turn_cost_usd(
+            provider,
+            &TurnUsage {
+                stage: "pre_run_max".to_string(),
+                input_tokens: estimated_input_tokens,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                output_tokens: max_output_tokens,
+                thinking_tokens: 0,
+            },
+        );
+        let remaining_task_usd = (self.per_task_limit_usd - self.task_spent_usd).max(0.0);
+        let remaining_daily_usd = (self.daily_limit_usd - self.daily_spent_usd).max(0.0);
+        let would_exceed_cap = self.task_spent_usd + max_usd > self.per_task_limit_usd
+            || self.daily_spent_usd + max_usd > self.daily_limit_usd;
+
+        PreRunCostEstimate {
+            provider,
+            estimated_input_tokens,
+            min_output_tokens,
+            max_output_tokens,
+            min_usd,
+            max_usd,
+            remaining_task_usd,
+            remaining_daily_usd,
+            would_exceed_cap,
+        }
+    }
+
+    pub fn check_pre_run_estimate(&self, estimate: &PreRunCostEstimate) -> Result<(), RouterError> {
+        self.check_before_dispatch(estimate.max_usd)
     }
 
     /// Deterministic pre-dispatch gate executed before every LLM call (`forge budget --hard`).

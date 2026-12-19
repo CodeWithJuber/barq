@@ -32,7 +32,7 @@ pub struct OpenRecentProject {
 actions!(
     zed,
     [
-        /// Show the Zed welcome screen
+        /// Show the Barq welcome screen
         ShowWelcome
     ]
 );
@@ -258,6 +258,11 @@ impl WelcomePage {
         cx.on_focus(&focus_handle, window, |_, _, cx| cx.notify())
             .detach();
 
+        if cx.has_global::<barq_ui::BarqUiGlobalState>() {
+            cx.observe_global::<barq_ui::BarqUiGlobalState>(|_, cx| cx.notify())
+                .detach();
+        }
+
         if fallback_to_recent_projects {
             let fs = workspace
                 .upgrade()
@@ -331,13 +336,14 @@ impl WelcomePage {
 
     fn render_agent_card(&self, tab_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus_handle.clone();
+        let focus_settings = self.focus_handle.clone();
         let color = cx.theme().colors();
 
-        let description = "Run multiple threads at once, mix and match any ACP-compatible agent, and keep work conflict-free with worktrees.";
+        let description = "Code with Mizan AI (auto, auto_edits, ask, plan) backed by bundled ForgeKit v2.7.0 guards, worktrees, and OS sandboxing.";
 
         v_flex()
             .w_full()
-            .p_2()
+            .p_3()
             .rounded_md()
             .border_1()
             .border_color(color.border_variant)
@@ -346,36 +352,97 @@ impl WelcomePage {
                 linear_color_stop(color.panel_background, 1.0),
                 linear_color_stop(color.editor_background, 0.45),
             ))
+            .gap_2()
             .child(
                 h_flex()
                     .gap_1p5()
                     .child(
-                        Icon::new(IconName::ZedAssistant)
-                            .color(Color::Muted)
+                        Icon::new(IconName::Sparkle)
+                            .color(Color::Accent)
                             .size(IconSize::Small),
                     )
-                    .child(Label::new("Collaborate with Agents")),
+                    .child(Label::new("Mizan AI + ForgeKit Governance")),
             )
             .child(
                 Label::new(description)
                     .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .mb_2(),
+                    .color(Color::Muted),
             )
             .child(
-                Button::new("open-agent", "Open Agent Panel")
-                    .full_width()
-                    .tab_index(tab_index as isize)
-                    .style(ButtonStyle::Outlined)
-                    .key_binding(
-                        KeyBinding::for_action_in(&ToggleFocus, &self.focus_handle, cx)
-                            .size(rems_from_px(12_f32)),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("open-agent", "Open Mizan Agent")
+                            .tab_index(tab_index as isize)
+                            .style(ButtonStyle::Filled)
+                            .key_binding(
+                                KeyBinding::for_action_in(&ToggleFocus, &self.focus_handle, cx)
+                                    .size(rems_from_px(12_f32)),
+                            )
+                            .on_click(move |_, window, cx| {
+                                focus.dispatch_action(&ToggleWorkspaceSidebar, window, cx);
+                                focus.dispatch_action(&ToggleFocus, window, cx);
+                            }),
                     )
-                    .on_click(move |_, window, cx| {
-                        focus.dispatch_action(&ToggleWorkspaceSidebar, window, cx);
-                        focus.dispatch_action(&ToggleFocus, window, cx);
-                    }),
+                    .child(
+                        Button::new("open-mizan-settings", "Setup & Settings")
+                            .style(ButtonStyle::Outlined)
+                            .on_click(move |_, window, cx| {
+                                focus_settings.dispatch_action(&OpenSettings, window, cx);
+                            }),
+                    ),
             )
+    }
+
+    fn has_project(&self, cx: &App) -> bool {
+        self.workspace.upgrade().is_some_and(|workspace| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .is_some()
+        })
+    }
+
+    fn render_barq_status(&self, cx: &App) -> impl IntoElement {
+        let state = barq_ui::cockpit_state(cx);
+        let has_project = self.has_project(cx);
+        let all_steps_done = barq_home::first_steps(&state, has_project)
+            .iter()
+            .take(3)
+            .all(|step| step.done);
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .child(SectionHeader::new("Your Barq"))
+                    .child(barq_home::render_status_card(
+                        "welcome",
+                        &state,
+                        has_project,
+                    ))
+                    .child(
+                        Label::new(barq_home::FORGE_PALETTE_HINT)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+            )
+            .when(!all_steps_done, |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .child(SectionHeader::new("First Steps"))
+                        .child(barq_home::render_first_steps(
+                            "welcome",
+                            &state,
+                            has_project,
+                        )),
+                )
+            })
     }
 
     fn render_recent_project_section(
@@ -471,45 +538,57 @@ impl Render for WelcomePage {
                     .p_8()
                     .max_w_128()
                     .size_full()
-                    .gap_6()
-                    .justify_center()
                     .overflow_y_scroll()
+                    // `my_auto` centers short content but lets tall content start at the top;
+                    // `justify_center` on the scroller clipped the header off-screen.
                     .child(
-                        h_flex()
-                            .w_full()
-                            .justify_center()
-                            .mb_4()
-                            .gap_4()
-                            .child(Vector::square(VectorName::ZedLogo, rems_from_px(45_f32)))
+                        v_flex()
+                            .my_auto()
+                            .gap_6()
                             .child(
-                                v_flex().child(Headline::new(welcome_label)).child(
-                                    Label::new("The editor for what's next")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .italic(),
-                                ),
-                            ),
-                    )
-                    .child(first_section.render(Default::default(), &self.focus_handle))
-                    .child(second_section)
-                    .when(ai_enabled && !showing_recent_projects, |this| {
-                        let agent_tab_index = next_tab_index;
-                        next_tab_index += 1;
-                        this.child(self.render_agent_card(agent_tab_index, cx))
-                    })
-                    .when(!self.fallback_to_recent_projects, |this| {
-                        this.child(
-                            v_flex().gap_4().child(Divider::horizontal()).child(
-                                Button::new("welcome-exit", "Return to Onboarding")
-                                    .tab_index(next_tab_index as isize)
-                                    .full_width()
-                                    .label_size(LabelSize::XSmall)
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(OpenOnboarding.boxed_clone(), cx);
-                                    }),
-                            ),
-                        )
-                    }),
+                                h_flex()
+                                    .w_full()
+                                    .justify_center()
+                                    .mb_4()
+                                    .gap_4()
+                                    .child(Vector::square(
+                                        VectorName::ZedLogo,
+                                        rems_from_px(45_f32),
+                                    ))
+                                    .child(
+                                        v_flex().child(Headline::new(welcome_label)).child(
+                                            Label::new("Mizan AI + ForgeKit Governed Coding IDE")
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted)
+                                                .italic(),
+                                        ),
+                                    ),
+                            )
+                            .child(self.render_barq_status(cx))
+                            .child(first_section.render(Default::default(), &self.focus_handle))
+                            .child(second_section)
+                            .when(ai_enabled, |this| {
+                                let agent_tab_index = next_tab_index;
+                                next_tab_index += 1;
+                                this.child(self.render_agent_card(agent_tab_index, cx))
+                            })
+                            .when(!self.fallback_to_recent_projects, |this| {
+                                this.child(
+                                    v_flex().gap_4().child(Divider::horizontal()).child(
+                                        Button::new("welcome-exit", "Return to Onboarding")
+                                            .tab_index(next_tab_index as isize)
+                                            .full_width()
+                                            .label_size(LabelSize::XSmall)
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(
+                                                    OpenOnboarding.boxed_clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                                )
+                            }),
+                    ),
             )
     }
 }

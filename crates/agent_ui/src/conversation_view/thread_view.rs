@@ -1050,6 +1050,7 @@ impl ThreadView {
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
 
         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe_global::<barq_ui::BarqUiGlobalState>(|_, cx| cx.notify()));
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
             if matches!(
@@ -2704,7 +2705,7 @@ impl ThreadView {
                 ThreadError::ZedPaymentRequired => (
                     "payment_required",
                     None,
-                    "You reached your free usage limit. Upgrade to Zed Pro for more prompts."
+                    "Provider usage limit reached. Check your Mizan server or BYO-key settings."
                         .into(),
                 ),
                 ThreadError::Refusal => {
@@ -13170,7 +13171,7 @@ impl ThreadView {
 
     fn render_zed_payment_required_error(&self, cx: &mut Context<Self>) -> Callout {
         const ERROR_MESSAGE: &str =
-            "You reached your free usage limit. Upgrade to Zed Pro for more prompts.";
+            "Provider usage limit reached. Check your Mizan server or BYO-key settings.";
         const DELTA_PLAN_ERROR_MESSAGE: &str =
             "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.";
 
@@ -14270,6 +14271,27 @@ impl ThreadView {
     }
 }
 
+impl ThreadView {
+    /// Replaces the blank thread with live Mizan/ForgeKit status and one-click starter tasks.
+    fn render_barq_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = barq_ui::cockpit_state(cx);
+        let has_project = self.workspace.upgrade().is_some_and(|workspace| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .is_some()
+        });
+        let message_editor = self.message_editor.clone();
+        barq_home::render_agent_empty_state(&state, has_project, move |task, window, cx| {
+            // Insert at the cursor so a draft the user already typed is never discarded.
+            message_editor.update(cx, |editor, cx| editor.insert_text(task, window, cx));
+        })
+    }
+}
+
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Keep the message editor's local slash commands in sync with the
@@ -14292,7 +14314,12 @@ impl Render for ThreadView {
                         .vertical_scrollbar_for(&list_state, window, cx)
                         .into_any()
                 } else {
-                    this.into_any()
+                    this.flex_1()
+                        .when(
+                            self.agent_id.as_ref() == agent_servers::BARQ_DAEMON_ID,
+                            |this| this.child(self.render_barq_empty_state(cx)),
+                        )
+                        .into_any()
                 }
             });
 

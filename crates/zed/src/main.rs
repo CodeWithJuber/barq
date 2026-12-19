@@ -339,7 +339,7 @@ fn main() {
         .unwrap();
 
     log::info!(
-        "========== starting zed version {}, sha {} ==========",
+        "========== starting barq version {}, sha {} ==========",
         app_version,
         app_commit_sha
             .as_ref()
@@ -767,6 +767,11 @@ fn main() {
         collab_ui::init(&app_state, cx);
         git_ui::init(cx);
         barq_ui::init(cx);
+        zed::sync_barq_settings(cx);
+        // Defaults match the initial state, so the sync above reports no change; probe once at startup.
+        barq_ui::refresh_mizan_status(cx);
+        cx.observe_global::<SettingsStore>(zed::sync_barq_settings)
+            .detach();
         init_barq_forge(app_state.managed_resources.clone(), cx);
         feedback::init(cx);
         markdown_preview::init(cx);
@@ -2550,7 +2555,10 @@ impl project::context_server_store::registry::ContextServerDescriptor
                     .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
             });
 
-            let explicit_node = resolve_barq_managed_node(&managed_resources, cx).await;
+            let explicit_node = match barq_forge::resolve_node_binary(None, true) {
+                Some(path) => Some(path),
+                None => resolve_barq_managed_node(&managed_resources, cx).await,
+            };
             let client =
                 barq_forge::ForgeClient::discover_with_options(barq_forge::ForgeDiscoveryOptions {
                     explicit_node,
@@ -2658,7 +2666,10 @@ fn inspect_workspace_forge_onboarding(
     }
 
     cx.spawn(async move |cx| {
-        let explicit_node = resolve_barq_managed_node(&managed_resources, cx).await;
+        let explicit_node = match barq_forge::resolve_node_binary(None, true) {
+            Some(path) => Some(path),
+            None => resolve_barq_managed_node(&managed_resources, cx).await,
+        };
         let Ok(client) =
             barq_forge::ForgeClient::discover_with_options(barq_forge::ForgeDiscoveryOptions {
                 explicit_node,

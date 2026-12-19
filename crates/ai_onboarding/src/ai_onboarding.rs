@@ -15,9 +15,9 @@ pub use young_account_banner::YoungAccountBanner;
 
 use std::sync::Arc;
 
-use client::{Client, UserStore, zed_urls};
+use client::{Client, UserStore};
 use gpui::{AnyElement, Entity, IntoElement, ParentElement, TaskExt};
-use ui::{Divider, RegisterComponent, Tooltip, Vector, VectorName, prelude::*};
+use ui::{RegisterComponent, Tooltip, prelude::*};
 
 #[derive(PartialEq)]
 pub enum SignInStatus {
@@ -82,61 +82,6 @@ impl ZedAiOnboarding {
         self
     }
 
-    fn certified_user_stamp(cx: &App) -> impl IntoElement {
-        div().absolute().bottom_1().right_1().child(
-            Vector::new(
-                VectorName::ProUserStamp,
-                rems_from_px(156_f32),
-                rems_from_px(60_f32),
-            )
-            .color(Color::Custom(cx.theme().colors().text_accent.alpha(0.8))),
-        )
-    }
-
-    fn pro_trial_stamp(cx: &App) -> impl IntoElement {
-        div().absolute().bottom_1().right_1().child(
-            Vector::new(
-                VectorName::ProTrialStamp,
-                rems_from_px(156_f32),
-                rems_from_px(60_f32),
-            )
-            .color(Color::Custom(cx.theme().colors().text.alpha(0.8))),
-        )
-    }
-
-    fn business_stamp(cx: &App) -> impl IntoElement {
-        div().absolute().bottom_1().right_1().child(
-            Vector::new(
-                VectorName::BusinessStamp,
-                rems_from_px(156_f32),
-                rems_from_px(60_f32),
-            )
-            .color(Color::Custom(cx.theme().colors().text_accent.alpha(0.8))),
-        )
-    }
-
-    fn vip_stamp(cx: &App) -> impl IntoElement {
-        div().absolute().bottom_1().right_1().child(
-            Vector::new(
-                VectorName::VipStamp,
-                rems_from_px(156_f32),
-                rems_from_px(60_f32),
-            )
-            .color(Color::Custom(cx.theme().colors().text.alpha(0.8))),
-        )
-    }
-
-    fn student_stamp(cx: &App) -> impl IntoElement {
-        div().absolute().bottom_1().right_1().child(
-            Vector::new(
-                VectorName::StudentStamp,
-                rems_from_px(156_f32),
-                rems_from_px(60_f32),
-            )
-            .color(Color::Custom(cx.theme().colors().text.alpha(0.8))),
-        )
-    }
-
     fn render_dismiss_button(&self) -> Option<AnyElement> {
         self.dismiss_onboarding.as_ref().map(|dismiss_callback| {
             let callback = dismiss_callback.clone();
@@ -158,244 +103,34 @@ impl ZedAiOnboarding {
         })
     }
 
-    fn render_sign_in_disclaimer(&self, _cx: &mut App) -> AnyElement {
-        let signing_in = matches!(self.sign_in_status, SignInStatus::SigningIn);
-
+    fn render_mizan_setup_card(&self, cx: &App) -> AnyElement {
+        let server_url = barq_ui::cockpit_state(cx).mizan_server_url;
         v_flex()
             .w_full()
             .relative()
-            .gap_1()
-            .child(Headline::new("Welcome to Barq AI (Mizan)"))
-            .child(
-                Label::new("Sign in to try GPT Luna. Your 14 days begin when you start the trial.")
-                    .color(Color::Muted)
-                    .mb_2(),
-            )
-            .child(PlanDefinitions.sign_in_upsell())
-            .child(
-                Button::new("sign_in", "Sign In to Try GPT Luna")
-                    .disabled(signing_in)
-                    .full_width()
-                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                    .on_click({
-                        let callback = self.sign_in.clone();
-                        move |_, window, cx| {
-                            telemetry::event!("Start Trial Clicked", state = "pre-sign-in");
-                            callback(window, cx)
-                        }
-                    }),
-            )
-            .children(self.render_dismiss_button())
-            .into_any_element()
-    }
-
-    fn render_free_plan_state(&self, cx: &mut App) -> AnyElement {
-        if self.account_too_young {
-            v_flex()
-                .relative()
-                .min_w_0()
-                .gap_1()
-                .child(Headline::new("Welcome to Barq AI (Mizan)"))
-                .child(YoungAccountBanner)
-                .child(
-                    v_flex()
-                        .mt_2()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Label::new("Pro")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Accent)
-                                        .buffer_font(cx),
-                                )
-                                .child(Divider::horizontal()),
-                        )
-                        .child(PlanDefinitions.pro_plan())
-                        .child(
-                            Button::new("pro", "Get Started")
-                                .full_width()
-                                .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                                .on_click(move |_, _window, cx| {
-                                    telemetry::event!(
-                                        "Upgrade To Pro Clicked",
-                                        state = "young-account"
-                                    );
-                                    cx.open_url(&zed_urls::upgrade_to_zed_pro_url(cx))
-                                }),
-                        ),
-                )
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .relative()
-                .gap_1()
-                .child(Headline::new("Welcome to Barq AI (Mizan)"))
-                .child(
-                    v_flex()
-                        .mt_2()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Label::new("Free")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .buffer_font(cx),
-                                )
-                                .child(
-                                    Label::new("(Current Plan)")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Custom(
-                                            cx.theme().colors().text_muted.opacity(0.6),
-                                        ))
-                                        .buffer_font(cx),
-                                )
-                                .child(Divider::horizontal()),
-                        )
-                        .child(PlanDefinitions.free_plan()),
-                )
-                .children(self.render_dismiss_button())
-                .child(
-                    v_flex()
-                        .mt_2()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Label::new("Pro Trial")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Accent)
-                                        .buffer_font(cx),
-                                )
-                                .child(Divider::horizontal()),
-                        )
-                        .child(PlanDefinitions.pro_trial(true))
-                        .child(
-                            Button::new("pro", "Start Free Trial")
-                                .full_width()
-                                .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                                .on_click(move |_, _window, cx| {
-                                    telemetry::event!(
-                                        "Start Trial Clicked",
-                                        state = "post-sign-in"
-                                    );
-                                    cx.open_url(&zed_urls::start_trial_url(cx))
-                                }),
-                        ),
-                )
-                .into_any_element()
-        }
-    }
-
-    fn render_delta_plan_state(&self) -> AnyElement {
-        v_flex()
-            .w_full()
-            .relative()
-            .gap_1()
-            .child(Headline::new("Welcome to Barq AI (Mizan)"))
+            .gap_2()
+            .child(Headline::new("Mizan AI (Default in Barq)"))
             .child(
                 Label::new(
-                    "Your organization is on a Delta plan. Create a new organization to subscribe to Barq.",
+                    "Barq uses Mizan AI with bundled ForgeKit v2.7.0 governance. No Zed account or subscription required.",
                 )
-                .color(Color::Muted)
-                .mb_2(),
+                .color(Color::Muted),
             )
             .child(
-                Button::new("manage_subscription", "Manage Subscription")
+                Label::new(format!(
+                    "Server: {server_url} · Keychain: service \"barq\", account \"mizan_api_key\".",
+                ))
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                Button::new("open_barq_ai_settings", "Open Settings")
                     .full_width()
                     .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                    .on_click(|_, _window, cx| cx.open_url(&zed_urls::account_url(cx))),
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(zed_actions::OpenSettings), cx);
+                    }),
             )
-            .children(self.render_dismiss_button())
-            .into_any_element()
-    }
-
-    fn render_trial_state(&self, cx: &mut App) -> AnyElement {
-        v_flex()
-            .w_full()
-            .relative()
-            .gap_1()
-            .child(Self::pro_trial_stamp(cx))
-            .child(Headline::new("Welcome to Barq Pro Trial"))
-            .child(
-                Label::new("Included for 14 days from when your trial started:")
-                    .color(Color::Muted)
-                    .mb_2(),
-            )
-            .child(PlanDefinitions.pro_trial(false))
-            .children(self.render_dismiss_button())
-            .into_any_element()
-    }
-
-    fn render_pro_plan_state(&self, cx: &mut App) -> AnyElement {
-        v_flex()
-            .w_full()
-            .relative()
-            .gap_1()
-            .child(Self::certified_user_stamp(cx))
-            .child(Headline::new("Welcome to Barq Pro"))
-            .child(
-                Label::new("Here's what you get:")
-                    .color(Color::Muted)
-                    .mb_2(),
-            )
-            .child(PlanDefinitions.pro_plan())
-            .children(self.render_dismiss_button())
-            .into_any_element()
-    }
-
-    fn render_business_plan_state(&self, cx: &mut App) -> AnyElement {
-        v_flex()
-            .w_full()
-            .relative()
-            .gap_1()
-            .child(Self::business_stamp(cx))
-            .child(Headline::new("Welcome to Barq Business"))
-            .child(
-                Label::new("Here's what you get:")
-                    .color(Color::Muted)
-                    .mb_2(),
-            )
-            .child(PlanDefinitions.business_plan())
-            .children(self.render_dismiss_button())
-            .into_any_element()
-    }
-
-    fn render_vip_plan_state(&self, cx: &mut App) -> AnyElement {
-        v_flex()
-            .w_full()
-            .relative()
-            .gap_1()
-            .child(Self::vip_stamp(cx))
-            .child(Headline::new("Welcome to Barq VIP"))
-            .child(
-                Label::new("Here's what you get:")
-                    .color(Color::Muted)
-                    .mb_2(),
-            )
-            .child(PlanDefinitions.vip_plan())
-            .children(self.render_dismiss_button())
-            .into_any_element()
-    }
-
-    fn render_student_plan_state(&self, cx: &mut App) -> AnyElement {
-        v_flex()
-            .w_full()
-            .relative()
-            .gap_1()
-            .child(Self::student_stamp(cx))
-            .child(Headline::new("Welcome to Barq Student"))
-            .child(
-                Label::new("Here's what you get:")
-                    .color(Color::Muted)
-                    .mb_2(),
-            )
-            .child(PlanDefinitions.student_plan())
             .children(self.render_dismiss_button())
             .into_any_element()
     }
@@ -403,20 +138,7 @@ impl ZedAiOnboarding {
 
 impl RenderOnce for ZedAiOnboarding {
     fn render(self, _window: &mut ui::Window, cx: &mut App) -> impl IntoElement {
-        if matches!(self.sign_in_status, SignInStatus::SignedIn) {
-            match self.plan {
-                None => self.render_free_plan_state(cx),
-                Some(Plan::ZedFree) => self.render_free_plan_state(cx),
-                Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo) => self.render_delta_plan_state(),
-                Some(Plan::ZedProTrial) => self.render_trial_state(cx),
-                Some(Plan::ZedPro) => self.render_pro_plan_state(cx),
-                Some(Plan::ZedBusiness) => self.render_business_plan_state(cx),
-                Some(Plan::ZedVip) => self.render_vip_plan_state(cx),
-                Some(Plan::ZedStudent) => self.render_student_plan_state(cx),
-            }
-        } else {
-            self.render_sign_in_disclaimer(cx)
-        }
+        self.render_mizan_setup_card(cx)
     }
 }
 

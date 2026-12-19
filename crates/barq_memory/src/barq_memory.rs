@@ -1,5 +1,6 @@
 pub mod error;
 pub mod ledger;
+pub mod session_snapshot;
 pub mod state;
 
 pub use error::BarqMemoryError;
@@ -8,6 +9,7 @@ pub use hikmah_kernel::ledger::{LedgerHead, VerifyReport};
 pub use hikmah_kernel::recall::RecallResult;
 pub use hikmah_kernel::trace::{PrivacyClass, Provenance, Trace, TraceKind, TraceStatus};
 pub use ledger::{ForgeLedgerEntry, ForgeLedgerSnapshot, HikmahLedger};
+pub use session_snapshot::{PersistedTaskSession, PersistedWorkflowStep, SessionSnapshotStore};
 pub use state::{DEFAULT_STATE_MAX_BYTES, SessionHandoffState, StateStore};
 
 use hikmah_kernel::KernelError;
