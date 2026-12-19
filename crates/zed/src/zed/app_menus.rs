@@ -66,6 +66,26 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             "Verify Diffs (Barq)",
             barq_ui::VerifyOpenDiffs,
         ));
+        view_items.push(MenuItem::action("ForgeKit: Doctor", barq_ui::ForgeDoctor));
+        view_items.push(MenuItem::action("ForgeKit: Verify", barq_ui::ForgeVerify));
+        view_items.push(MenuItem::action(
+            "ForgeKit: Run Native Guard Sweep",
+            barq_ui::ForgeGuardSweep,
+        ));
+        view_items.push(MenuItem::action(
+            "ForgeKit: Skills & Crew Catalog",
+            barq_ui::ForgeSkillsCatalog,
+        ));
+        view_items.push(MenuItem::action("ForgeKit: Doctor", barq_ui::ForgeDoctor));
+        view_items.push(MenuItem::action("ForgeKit: Verify", barq_ui::ForgeVerify));
+        view_items.push(MenuItem::action(
+            "ForgeKit: Run Native Guard Sweep",
+            barq_ui::ForgeGuardSweep,
+        ));
+        view_items.push(MenuItem::action(
+            "ForgeKit: Skills & Crew Catalog",
+            barq_ui::ForgeSkillsCatalog,
+        ));
     }
 
     view_items.extend([
@@ -336,20 +356,13 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action(
                     "Documentation",
                     super::OpenBrowser {
-                        url: "https://zed.dev/docs".into(),
-                    },
-                ),
-                MenuItem::action("Zed Repository", feedback::OpenZedRepo),
-                MenuItem::action(
-                    "Zed Twitter",
-                    super::OpenBrowser {
-                        url: "https://twitter.com/zeddotdev".into(),
+                        url: "https://github.com/CodeWithJuber/barq".into(),
                     },
                 ),
                 MenuItem::action(
-                    "Join the Team",
+                    "Barq Repository",
                     super::OpenBrowser {
-                        url: "https://zed.dev/jobs".into(),
+                        url: "https://github.com/CodeWithJuber/barq".into(),
                     },
                 ),
             ],

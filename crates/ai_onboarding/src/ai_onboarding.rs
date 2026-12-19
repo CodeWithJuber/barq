@@ -165,7 +165,7 @@ impl ZedAiOnboarding {
             .w_full()
             .relative()
             .gap_1()
-            .child(Headline::new("Welcome to Zed AI"))
+            .child(Headline::new("Welcome to Barq AI (Mizan)"))
             .child(
                 Label::new("Sign in to try GPT Luna. Your 14 days begin when you start the trial.")
                     .color(Color::Muted)
@@ -195,7 +195,7 @@ impl ZedAiOnboarding {
                 .relative()
                 .min_w_0()
                 .gap_1()
-                .child(Headline::new("Welcome to Zed AI"))
+                .child(Headline::new("Welcome to Barq AI (Mizan)"))
                 .child(YoungAccountBanner)
                 .child(
                     v_flex()
@@ -232,7 +232,7 @@ impl ZedAiOnboarding {
                 .w_full()
                 .relative()
                 .gap_1()
-                .child(Headline::new("Welcome to Zed AI"))
+                .child(Headline::new("Welcome to Barq AI (Mizan)"))
                 .child(
                     v_flex()
                         .mt_2()
@@ -297,10 +297,10 @@ impl ZedAiOnboarding {
             .w_full()
             .relative()
             .gap_1()
-            .child(Headline::new("Welcome to Zed AI"))
+            .child(Headline::new("Welcome to Barq AI (Mizan)"))
             .child(
                 Label::new(
-                    "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.",
+                    "Your organization is on a Delta plan. Create a new organization to subscribe to Barq.",
                 )
                 .color(Color::Muted)
                 .mb_2(),
@@ -321,7 +321,7 @@ impl ZedAiOnboarding {
             .relative()
             .gap_1()
             .child(Self::pro_trial_stamp(cx))
-            .child(Headline::new("Welcome to the Zed Pro Trial"))
+            .child(Headline::new("Welcome to Barq Pro Trial"))
             .child(
                 Label::new("Included for 14 days from when your trial started:")
                     .color(Color::Muted)
@@ -338,7 +338,7 @@ impl ZedAiOnboarding {
             .relative()
             .gap_1()
             .child(Self::certified_user_stamp(cx))
-            .child(Headline::new("Welcome to Zed Pro"))
+            .child(Headline::new("Welcome to Barq Pro"))
             .child(
                 Label::new("Here's what you get:")
                     .color(Color::Muted)
@@ -355,7 +355,7 @@ impl ZedAiOnboarding {
             .relative()
             .gap_1()
             .child(Self::business_stamp(cx))
-            .child(Headline::new("Welcome to Zed Business"))
+            .child(Headline::new("Welcome to Barq Business"))
             .child(
                 Label::new("Here's what you get:")
                     .color(Color::Muted)
@@ -372,7 +372,7 @@ impl ZedAiOnboarding {
             .relative()
             .gap_1()
             .child(Self::vip_stamp(cx))
-            .child(Headline::new("Welcome to Zed VIP"))
+            .child(Headline::new("Welcome to Barq VIP"))
             .child(
                 Label::new("Here's what you get:")
                     .color(Color::Muted)
@@ -389,7 +389,7 @@ impl ZedAiOnboarding {
             .relative()
             .gap_1()
             .child(Self::student_stamp(cx))
-            .child(Headline::new("Welcome to Zed Student"))
+            .child(Headline::new("Welcome to Barq Student"))
             .child(
                 Label::new("Here's what you get:")
                     .color(Color::Muted)
@@ -431,7 +431,7 @@ impl Component for ZedAiOnboarding {
 
     fn description() -> &'static str {
         "The onboarding surface shown to new agent panel users, \
-        guiding them through signing in to Zed and selecting a plan \
+        guiding them through configuring Mizan (Barq) or BYO-key providers \
         before they can start using the agent."
     }
 

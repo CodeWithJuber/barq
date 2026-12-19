@@ -110,9 +110,9 @@ use zed_actions::{
     OpenServerSettings, OpenSettingsFile, OpenStatusPage, OpenZedUrl, Quit,
 };
 
-const DOCS_URL: &str = "https://zed.dev/docs/";
-const STATUS_URL: &str = "https://status.zed.dev";
-const MERCH_URL: &str = "https://merch.zed.dev/";
+const DOCS_URL: &str = "https://github.com/CodeWithJuber/barq";
+const STATUS_URL: &str = "https://github.com/CodeWithJuber/barq/issues";
+const MERCH_URL: &str = "https://github.com/CodeWithJuber/barq";
 
 pub struct CrashHandler(pub Arc<crashes::Client>);
 
@@ -443,7 +443,328 @@ pub fn init(cx: &mut App) {
                 |_, _, _| None,
             );
         });
+    })
+    .on_action(|_: &barq_ui::ForgeDoctor, cx| {
+        run_barq_forge_action(BarqForgeActionKind::Doctor, cx);
+    })
+    .on_action(|_: &barq_ui::ForgeVerify, cx| {
+        run_barq_forge_action(BarqForgeActionKind::Verify, cx);
+    })
+    .on_action(|_: &barq_ui::ForgePreflight, cx| {
+        run_barq_forge_action(BarqForgeActionKind::Preflight, cx);
+    })
+    .on_action(|_: &barq_ui::ForgeSubstrate, cx| {
+        run_barq_forge_action(BarqForgeActionKind::Substrate, cx);
+    })
+    .on_action(|_: &barq_ui::ForgeImpact, cx| {
+        run_barq_forge_action(BarqForgeActionKind::Impact, cx);
+    })
+    .on_action(|_: &barq_ui::ForgeGuardSweep, cx| {
+        run_barq_forge_action(BarqForgeActionKind::GuardSweep, cx);
+    })
+    .on_action(|_: &barq_ui::ForgeSkillsCatalog, cx| {
+        run_barq_forge_action(BarqForgeActionKind::SkillsCatalog, cx);
     });
+}
+
+#[derive(Clone, Copy)]
+enum BarqForgeActionKind {
+    Doctor,
+    Verify,
+    Preflight,
+    Substrate,
+    Impact,
+    GuardSweep,
+    SkillsCatalog,
+}
+
+fn guard_result_to_badge(result: barq_forge::GuardCheckResult) -> barq_ui::GuardStatusBadge {
+    let verdict = match result.verdict {
+        barq_forge::GuardVerdict::Allow => "allow",
+        barq_forge::GuardVerdict::Warn { .. } => "warn",
+        barq_forge::GuardVerdict::Block { .. } => "block",
+    };
+    barq_ui::GuardStatusBadge {
+        guard: result.guard.as_str().to_string(),
+        verdict: verdict.to_string(),
+        detail: result.detail,
+    }
+}
+
+fn run_barq_forge_action(kind: BarqForgeActionKind, cx: &mut App) {
+    struct BarqForgeToast;
+
+    if matches!(kind, BarqForgeActionKind::SkillsCatalog) {
+        let Some(bundle_dir) = barq_forge::resolve_bundled_forgekit_dir(None) else {
+            with_active_or_new_workspace(cx, |workspace, _, cx| {
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<BarqForgeToast>(),
+                        "Bundled ForgeKit resource directory not found.",
+                    ),
+                    cx,
+                );
+            });
+            return;
+        };
+        let catalog = barq_forge::discover_forge_catalog(&bundle_dir);
+        let summary = barq_ui::ForgeCatalogSummary {
+            skills_count: catalog.skills.len(),
+            crew_count: catalog.crew.len(),
+            guards_count: catalog.guards.len(),
+            commands_count: catalog.commands.len(),
+        };
+        let message = format!(
+            "ForgeKit catalog: {} skills | {} crew | {} guards | {} commands",
+            summary.skills_count, summary.crew_count, summary.guards_count, summary.commands_count
+        );
+        barq_ui::update_cockpit_catalog(cx, summary);
+        with_active_or_new_workspace(cx, move |workspace, _, cx| {
+            workspace.show_toast(
+                Toast::new(NotificationId::unique::<BarqForgeToast>(), message),
+                cx,
+            );
+        });
+        return;
+    }
+
+    with_active_or_new_workspace(cx, move |workspace, window, cx| {
+        let Some(repo_root) = workspace
+            .worktrees(cx)
+            .next()
+            .map(|wt| wt.read(cx).abs_path().to_path_buf())
+        else {
+            workspace.show_toast(
+                Toast::new(
+                    NotificationId::unique::<BarqForgeToast>(),
+                    "No workspace folder open for ForgeKit.",
+                ),
+                cx,
+            );
+            return;
+        };
+
+        if matches!(kind, BarqForgeActionKind::GuardSweep) {
+            let candidate_paths: Vec<PathBuf> = workspace
+                .items_of_type::<Editor>(cx)
+                .filter_map(|editor| {
+                    editor
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .as_singleton()
+                        .and_then(|buffer| buffer.read(cx).file())
+                        .map(|file| file.path().as_std_path().to_path_buf())
+                })
+                .collect();
+            let sweep = barq_forge::run_local_guard_sweep(&repo_root, &candidate_paths);
+            let blocked = sweep.iter().filter(|item| item.is_blocked()).count();
+            let warned = sweep
+                .iter()
+                .filter(|item| matches!(item.verdict, barq_forge::GuardVerdict::Warn { .. }))
+                .count();
+            let allowed = sweep.len().saturating_sub(blocked + warned);
+            let badges: Vec<barq_ui::GuardStatusBadge> =
+                sweep.into_iter().map(guard_result_to_badge).collect();
+            barq_ui::update_cockpit_guards(cx, badges);
+            workspace.show_toast(
+                Toast::new(
+                    NotificationId::unique::<BarqForgeToast>(),
+                    format!(
+                        "ForgeKit guard sweep: {allowed} allow, {warned} warn, {blocked} block"
+                    ),
+                ),
+                cx,
+            );
+            return;
+        }
+
+        if !repo_root.join(".forge").is_dir() {
+            let status = barq_forge::detect_workspace_onboarding(&repo_root);
+            barq_ui::update_cockpit_onboarding(cx, &status);
+            workspace.show_toast(
+                Toast::new(
+                    NotificationId::unique::<BarqForgeToast>(),
+                    "ForgeKit is not initialized in this workspace (.forge/ absent). Open Barq Cockpit to initialize with consent.",
+                ),
+                cx,
+            );
+            barq_ui::open_cockpit_window(cx);
+            return;
+        }
+
+        let impact_target = workspace
+            .active_item(cx)
+            .and_then(|item| item.project_path(cx))
+            .map(|project_path| project_path.path.as_unix_str().to_string())
+            .unwrap_or_else(|| ".".to_string());
+
+        cx.spawn_in(window, async move |workspace, cx| {
+            let client = barq_forge::ForgeClient::discover()?;
+            match kind {
+                BarqForgeActionKind::Doctor => {
+                    let doctor_root = repo_root.clone();
+                    let report = gpui_tokio::Tokio::spawn_result(cx, async move {
+                        client
+                            .doctor(&doctor_root)
+                            .await
+                            .map_err(anyhow::Error::from)
+                    })
+                    .await?;
+                    let summary_text = format!(
+                        "ForgeKit doctor: {} ok, {} warn, {} fail",
+                        report.ok_count, report.warn_count, report.fail_count
+                    );
+                    let mut status = barq_forge::detect_workspace_onboarding(&repo_root);
+                    status.doctor = Some(report);
+                    workspace.update_in(cx, |workspace, _, cx| {
+                        barq_ui::update_cockpit_onboarding(cx, &status);
+                        workspace.show_toast(
+                            Toast::new(NotificationId::unique::<BarqForgeToast>(), summary_text),
+                            cx,
+                        );
+                    })?;
+                }
+                BarqForgeActionKind::Verify => {
+                    let res = gpui_tokio::Tokio::spawn_result(cx, async move {
+                        anyhow::Ok(barq_forge::run_verify_on_done(&client, &repo_root).await)
+                    })
+                    .await?;
+                    let badge = guard_result_to_badge(res);
+                    let message = format!("ForgeKit verify [{}]: {}", badge.verdict, badge.detail);
+                    workspace.update_in(cx, |workspace, _, cx| {
+                        barq_ui::update_cockpit_guards(cx, vec![badge]);
+                        workspace.show_toast(
+                            Toast::new(NotificationId::unique::<BarqForgeToast>(), message),
+                            cx,
+                        );
+                    })?;
+                }
+                BarqForgeActionKind::Preflight => {
+                    let res = gpui_tokio::Tokio::spawn_result(cx, async move {
+                        anyhow::Ok(barq_forge::run_preflight_guard(&client, &repo_root).await)
+                    })
+                    .await?;
+                    let badge = guard_result_to_badge(res);
+                    let message =
+                        format!("ForgeKit preflight [{}]: {}", badge.verdict, badge.detail);
+                    workspace.update_in(cx, |workspace, _, cx| {
+                        barq_ui::update_cockpit_guards(cx, vec![badge]);
+                        workspace.show_toast(
+                            Toast::new(NotificationId::unique::<BarqForgeToast>(), message),
+                            cx,
+                        );
+                    })?;
+                }
+                BarqForgeActionKind::Substrate => {
+                    let res = gpui_tokio::Tokio::spawn_result(cx, async move {
+                        anyhow::Ok(barq_forge::run_substrate_guard(&client, &repo_root).await)
+                    })
+                    .await?;
+                    let badge = guard_result_to_badge(res);
+                    let message =
+                        format!("ForgeKit substrate [{}]: {}", badge.verdict, badge.detail);
+                    workspace.update_in(cx, |workspace, _, cx| {
+                        barq_ui::update_cockpit_guards(cx, vec![badge]);
+                        workspace.show_toast(
+                            Toast::new(NotificationId::unique::<BarqForgeToast>(), message),
+                            cx,
+                        );
+                    })?;
+                }
+                BarqForgeActionKind::Impact => {
+                    let res = gpui_tokio::Tokio::spawn_result(cx, async move {
+                        anyhow::Ok(
+                            barq_forge::run_impact_guard(&client, &repo_root, &impact_target).await,
+                        )
+                    })
+                    .await?;
+                    let badge = guard_result_to_badge(res);
+                    let message = format!("ForgeKit impact [{}]: {}", badge.verdict, badge.detail);
+                    workspace.update_in(cx, |workspace, _, cx| {
+                        barq_ui::update_cockpit_guards(cx, vec![badge]);
+                        workspace.show_toast(
+                            Toast::new(NotificationId::unique::<BarqForgeToast>(), message),
+                            cx,
+                        );
+                    })?;
+                }
+                BarqForgeActionKind::GuardSweep | BarqForgeActionKind::SkillsCatalog => {}
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err("ForgeKit action failed", window, cx, |_, _, _| None);
+    });
+}
+
+struct BarqStatusStrip;
+
+impl gpui::Render for BarqStatusStrip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let summary = barq_ui::cockpit_status_strip_summary(cx);
+        let guard_segment = if summary.guards_blocked > 0 {
+            format!(" | Guards: {} BLOCKED", summary.guards_blocked)
+        } else {
+            String::new()
+        };
+        let forge_segment = if summary.skills_count > 0 {
+            format!(
+                "Forge: {} ({} skills)",
+                summary.verify_label, summary.skills_count
+            )
+        } else {
+            format!("Forge: {}", summary.verify_label)
+        };
+
+        div()
+            .id("barq-status-strip")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_xs()
+            .on_click(|_event, _window, cx| {
+                barq_ui::open_cockpit_window(cx);
+            })
+            .child(div().text_color(gpui::rgb(0xf59e0b)).child("⚡ Barq"))
+            .child(
+                div()
+                    .text_color(gpui::rgb(0x14b8a6))
+                    .child(format!("Mizan: {}", summary.active_stage)),
+            )
+            .child(
+                div()
+                    .text_color(if summary.guards_blocked > 0 {
+                        gpui::rgb(0xf85149)
+                    } else {
+                        gpui::rgb(0x8b949e)
+                    })
+                    .child(format!("{forge_segment}{guard_segment}")),
+            )
+            .child(
+                div()
+                    .text_color(gpui::rgb(0x8b949e))
+                    .child(format!("${:.2}", summary.task_spent_usd)),
+            )
+    }
+}
+
+impl workspace::StatusItemView for BarqStatusStrip {
+    fn set_active_pane_item(
+        &mut self,
+        _active_pane_item: Option<&dyn workspace::ItemHandle>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+    }
+
+    fn hide_setting(&self, _cx: &App) -> Option<workspace::HideStatusItem> {
+        None
+    }
 }
 
 fn bind_on_window_closed(cx: &mut App) -> Option<gpui::Subscription> {
@@ -745,7 +1066,9 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
         let merge_conflict_indicator =
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
+        let barq_status_strip = cx.new(|_| BarqStatusStrip);
         workspace.status_bar().update(cx, |status_bar, cx| {
+            status_bar.add_left_item(barq_status_strip, window, cx);
             status_bar.add_left_item(search_button, window, cx);
             status_bar.add_left_item(lsp_button, window, cx);
             status_bar.add_left_item(diagnostic_summary, window, cx);
@@ -798,7 +1121,9 @@ fn initialize_file_watcher(fs: &dyn Fs, window: &mut Window, cx: &mut Context<Wo
         cx.spawn(async move |_, cx| {
             if prompt.await == Ok(0) {
                 cx.update(|cx| {
-                    cx.open_url("https://zed.dev/docs/linux#could-not-start-inotify");
+                    cx.open_url(
+                        "https://github.com/CodeWithJuber/barq#building-and-testing-locally",
+                    );
                     cx.quit();
                 });
             }
@@ -815,7 +1140,7 @@ fn initialize_file_watcher(fs: &dyn Fs, window: &mut Window, cx: &mut Context<Wo
             db::indoc! {r#"
             ReadDirectoryChangesW initialization failed: {}
 
-            This may occur on network filesystems and WSL paths. For troubleshooting see: https://zed.dev/docs/windows
+            This may occur on network filesystems and WSL paths. For troubleshooting see: https://github.com/CodeWithJuber/barq#building-and-testing-locally
             "#},
             e
         );
@@ -829,7 +1154,9 @@ fn initialize_file_watcher(fs: &dyn Fs, window: &mut Window, cx: &mut Context<Wo
         cx.spawn(async move |_, cx| {
             if prompt.await == Ok(0) {
                 cx.update(|cx| {
-                    cx.open_url("https://zed.dev/docs/windows");
+                    cx.open_url(
+                        "https://github.com/CodeWithJuber/barq#building-and-testing-locally",
+                    );
                     cx.quit()
                 });
             }
@@ -847,19 +1174,19 @@ fn show_software_emulation_warning_if_needed(
         let (graphics_api, docs_url, open_url) = if cfg!(target_os = "windows") {
             (
                 "DirectX",
-                "https://zed.dev/docs/windows",
-                "https://zed.dev/docs/windows",
+                "https://github.com/CodeWithJuber/barq#building-and-testing-locally",
+                "https://github.com/CodeWithJuber/barq#building-and-testing-locally",
             )
         } else {
             (
                 "Vulkan",
-                "https://zed.dev/docs/linux",
-                "https://zed.dev/docs/linux#zed-fails-to-open-windows",
+                "https://github.com/CodeWithJuber/barq#building-and-testing-locally",
+                "https://github.com/CodeWithJuber/barq#building-and-testing-locally",
             )
         };
         let message = format!(
             db::indoc! {r#"
-            Zed uses {} for rendering and requires a compatible GPU.
+            Barq uses {} for rendering and requires a compatible GPU.
 
             Currently you are using a software emulated GPU ({}) which
             will result in awful performance.
@@ -1714,11 +2041,14 @@ fn open_about_window(cx: &mut App) {
             let content = match self.commit.as_ref() {
                 Some(commit) => {
                     format!(
-                        "{}\nCommit: {}\nVersion: {}",
+                        "{}\nBuilt on Zed (GPL-3.0 / Apache-2.0)\nCommit: {}\nVersion: {}",
                         self.message, commit, self.full_version
                     )
                 }
-                None => format!("{}\nVersion: {}", self.message, self.full_version),
+                None => format!(
+                    "{}\nBuilt on Zed (GPL-3.0 / Apache-2.0)\nVersion: {}",
+                    self.message, self.full_version
+                ),
             };
             cx.write_to_clipboard(ClipboardItem::new_string(content));
             window.remove_window();
@@ -1766,7 +2096,12 @@ fn open_about_window(cx: &mut App) {
                                     .color(Color::Muted)
                                     .size(LabelSize::XSmall),
                             )
-                            .child(Label::new(self.full_version.clone()).size(LabelSize::Small)),
+                            .child(Label::new(self.full_version.clone()).size(LabelSize::Small))
+                            .child(
+                                Label::new("Built on Zed (GPL-3.0 / Apache-2.0)")
+                                    .color(Color::Muted)
+                                    .size(LabelSize::XSmall),
+                            ),
                     )
                     .child(
                         h_flex()

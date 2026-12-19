@@ -1,53 +1,38 @@
 > [!IMPORTANT]
 > Remove this line to confirm you've reviewed this PR before submitting.
 
-# Zed
+# Barq
 
-[![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
-[![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
+Barq is a Rust + GPUI agentic coding IDE built on [Zed](https://github.com/zed-industries/zed), unifying the `CodeWithJuber` verification and memory stack in isolated `crates/barq_*` workspace crates:
 
-Welcome to Zed, a high-performance, multiplayer code editor from the creators of [Atom](https://github.com/atom/atom) and [Tree-sitter](https://github.com/tree-sitter/tree-sitter).
+- **`barq_bridge` (`barq-daemon`):** JSON-RPC 2.0 ACP v1.0 host and MCP stdio hub supervising Mizan (server-mode SSE chat streaming, Tadbir permission holds, `auto`/`auto_edits`/`ask`/`plan` modes, Sakk receipts, Isnad grades) and `forge-cortex` with SHA-256 tool-list digest pinning.
+- **`barq_forge`:** Automatic ForgeKit v2.7.0 integration bundling unmodified ForgeKit resources with consent-gated `.forge/` onboarding, read-only `AGENTS.md`/`CLAUDE.md` precedence shadow detection, and `forge-cortex` registration.
+- **`barq_memory`:** Embedded `hikmah-stack` v3.1.0 provenance memory, hash-chained JSONL ledger verification, and `.forge/state.md` session handoff.
+- **`barq_router`:** TLS-enabled Anthropic/OpenAI/local model router, OS keychain & encrypted vault credential lookup, cache-first 4-zone prompt engine, hard budget breaker, and eval calibration.
+- **`barq_codegraph` & `barq_harness`:** Tree-sitter Merkle watcher, LSP call/impact graph, hybrid FTS5 + dense vector search, Adaptive Edit Router, and 3-strike doom-loop breaker.
+- **`barq_sandbox` & `barq_worktree`:** Fail-closed OS sandboxing, host egress proxy, parallel CoW Git worktrees, and SHA-256 branching checkpoints.
+- **`barq_ui`:** Native GPUI Barq Cockpit (`forge dash` metrics, worktree merge/discard, Sakk/Isnad badges, ForgeKit onboarding card), Spec-Driven Development (SDD) pane, and MultiBuffer governance badges.
 
-![Zed screenshot](./assets/readme/screenshot.png)
+## Current Status (Local Development Branch `barq-main`)
 
----
+This branch is under active pre-release development:
 
-### Installation
+- Barq runs `Mizan` (`barq-daemon`) as the default agent with Zed cloud AI, Copilot auto-init, Zeta cloud edit predictions, telemetry, and `zed.dev` auto-updates disabled by default.
+- Mizan server-mode ACP routing (`https://mizan.jubershaikh.com`, v3.3.0, Keychain `barq`/`mizan_api_key`) is live-verified for `GET /api/health`, `GET /api/auth/me`, `GET /api/chat/approvals`, and `POST /api/chat/stream` (`plan` mode SSE); interactive tool-approval/stop/Sakk live turns and out-of-process sidecar supervision remain pending.
+- Bundle IDs (`dev.zed.Zed*`), `zed://` URL scheme migration, and Keychain/config migration from legacy Zed directories remain intentionally untouched pending dedicated security review.
 
-On macOS, Linux, and Windows you can [download Zed directly](https://zed.dev/download) or install Zed via your local package manager ([macOS](https://zed.dev/docs/installation#macos)/[Linux](https://zed.dev/docs/linux#installing-via-a-package-manager)/[Windows](https://zed.dev/docs/windows#package-managers)).
+## Building and Testing Locally
 
-Other platforms are not yet available:
+Run scoped checks on the Barq crates or check the `barq` desktop binary:
 
-- Web ([tracking discussion](https://github.com/zed-industries/zed/discussions/26195))
+```sh
+cargo test -p barq_bridge -p barq_ui -p barq_forge -p barq_router -p barq_memory -p barq_worktree -p barq_harness -p barq_codegraph -p barq_sandbox
+cargo check -p zed --bin barq
+./script/check-licenses
+```
 
-### Developing Zed
+On macOS, `script/build-barq-mac` packages `target/barq/Barq.app` along with bundled ForgeKit resources.
 
-- [Building Zed for macOS](./docs/src/development/macos.md)
-- [Building Zed for Linux](./docs/src/development/linux.md)
-- [Building Zed for Windows](./docs/src/development/windows.md)
+## Lineage and Licensing
 
-### Contributing
-
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for ways you can contribute to Zed.
-
-Also... we're hiring! Check out our [jobs](https://zed.dev/jobs) page for open roles.
-
-### Licensing
-
-Zed source code is licensed primarily under GPL-3.0-or-later, with Apache-2.0 components where marked.
-
-License information for third party dependencies must be correctly provided for CI to pass.
-
-We use [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) to automatically comply with open source licenses. If CI is failing, check the following:
-
-- Is it showing a `no license specified` error for a crate you've created? If so, add `publish = false` under `[package]` in your crate's Cargo.toml.
-- Is the error `failed to satisfy license requirements` for a dependency? If so, first determine what license the project has and whether this system is sufficient to comply with this license's requirements. If you're unsure, ask a lawyer. Once you've verified that this system is acceptable add the license's SPDX identifier to the `accepted` array in `script/licenses/zed-licenses.toml`.
-- Is `cargo-about` unable to find the license for a dependency? If so, add a clarification field at the end of `script/licenses/zed-licenses.toml`, as specified in the [cargo-about book](https://embarkstudios.github.io/cargo-about/cli/generate/config.html#crate-configuration).
-
-## Sponsorship
-
-Zed is developed by **Zed Industries, Inc.**, a for-profit company.
-
-If you’d like to financially support the project, you can do so via GitHub Sponsors.
-Sponsorships go directly to Zed Industries and are used as general company revenue.
-There are no perks or entitlements associated with sponsorship.
+Barq is built on **Zed** by **Zed Industries, Inc.** Upstream copyright notices, third-party attributions, and dual/mixed license terms are preserved in [LICENSE-GPL](./LICENSE-GPL) and [LICENSE-APACHE](./LICENSE-APACHE). Original `crates/barq_*` crates and bundled `@codewithjuber/forgekit` are MIT/Apache-2.0 licensed as declared in their respective `Cargo.toml` and `LICENSE` files.

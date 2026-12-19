@@ -664,26 +664,30 @@ fn main() {
             cx.background_executor().clone(),
         );
         command_palette::init(cx);
-        let copilot_chat_configuration = copilot_chat::CopilotChatConfiguration {
-            enterprise_uri: settings::CopilotSettings::get_global(cx)
-                .enterprise_uri
-                .clone(),
-        };
-        let credentials_provider = zed_credentials_provider::global(cx);
-        copilot_chat::init(
-            app_state.client.http_client(),
-            credentials_provider,
-            copilot_chat_configuration,
-            cx,
-        );
+        if language_models::ENABLE_ZED_CLOUD_AND_SUBSCRIBED_PROVIDERS {
+            let copilot_chat_configuration = copilot_chat::CopilotChatConfiguration {
+                enterprise_uri: settings::CopilotSettings::get_global(cx)
+                    .enterprise_uri
+                    .clone(),
+            };
+            let credentials_provider = zed_credentials_provider::global(cx);
+            copilot_chat::init(
+                app_state.client.http_client(),
+                credentials_provider,
+                copilot_chat_configuration,
+                cx,
+            );
 
-        copilot_ui::init(&app_state, cx);
+            copilot_ui::init(&app_state, cx);
+        }
         language_model::init(cx);
-        RefreshLlmTokenListener::register(
-            app_state.client.clone(),
-            app_state.user_store.clone(),
-            cx,
-        );
+        if language_models::ENABLE_ZED_CLOUD_AND_SUBSCRIBED_PROVIDERS {
+            RefreshLlmTokenListener::register(
+                app_state.client.clone(),
+                app_state.user_store.clone(),
+                cx,
+            );
+        }
         language_models::init(app_state.user_store.clone(), app_state.client.clone(), cx);
         acp_tools::init(cx);
         zed::telemetry_log::init(cx);
@@ -763,6 +767,7 @@ fn main() {
         collab_ui::init(&app_state, cx);
         git_ui::init(cx);
         barq_ui::init(cx);
+        init_barq_forge(app_state.managed_resources.clone(), cx);
         feedback::init(cx);
         markdown_preview::init(cx);
         tabular_data_preview::init(cx);
@@ -2522,4 +2527,220 @@ fn check_for_conpty_dll() {
     } else {
         log::warn!("Failed to load conpty.dll. Terminal will work with reduced functionality.");
     }
+}
+
+struct ForgeCortexContextServerDescriptor {
+    managed_resources: gpui::Entity<managed_resources::ManagedResourceStore>,
+}
+
+impl project::context_server_store::registry::ContextServerDescriptor
+    for ForgeCortexContextServerDescriptor
+{
+    fn command(
+        &self,
+        worktree_store: gpui::Entity<project::worktree_store::WorktreeStore>,
+        cx: &AsyncApp,
+    ) -> Task<Result<context_server::ContextServerCommand>> {
+        let managed_resources = self.managed_resources.clone();
+        cx.spawn(async move |cx| {
+            let repo_root = worktree_store.read_with(cx, |store, cx| {
+                store
+                    .visible_worktrees(cx)
+                    .next()
+                    .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+            });
+
+            let explicit_node = resolve_barq_managed_node(&managed_resources, cx).await;
+            let client =
+                barq_forge::ForgeClient::discover_with_options(barq_forge::ForgeDiscoveryOptions {
+                    explicit_node,
+                    explicit_resource_dir: None,
+                    allow_path_lookup: true,
+                })
+                .map_err(anyhow::Error::from)?;
+
+            let (probe_dir, pin_store_path) = match repo_root.as_ref() {
+                Some(root) if root.join(".forge").is_dir() => {
+                    (root.clone(), root.join(".barq").join("mcp-pins.json"))
+                }
+                _ => {
+                    let barq_data_dir = paths::data_dir().join("barq");
+                    std::fs::create_dir_all(&barq_data_dir).with_context(|| {
+                        format!(
+                            "failed to create Barq data directory '{}'",
+                            barq_data_dir.display()
+                        )
+                    })?;
+                    let pin_path = barq_data_dir.join("mcp-pins.json");
+                    (barq_data_dir, pin_path)
+                }
+            };
+
+            let client_for_probe = client.clone();
+            let probe_summary = Tokio::spawn_result(cx, async move {
+                barq_forge::probe_and_pin_cortex(&client_for_probe, &probe_dir, &pin_store_path)
+                    .await
+                    .map_err(anyhow::Error::from)
+            })
+            .await?;
+
+            if let Some(root) = repo_root {
+                cx.update(|cx| barq_ui::update_cockpit_cortex_probe(cx, &root, &probe_summary));
+            }
+
+            let (path, args) = client.command_and_args(&["cortex-mcp"]);
+            Ok(context_server::ContextServerCommand {
+                path,
+                args,
+                env: None,
+                timeout: None,
+            })
+        })
+    }
+
+    fn configuration(
+        &self,
+        _worktree_store: gpui::Entity<project::worktree_store::WorktreeStore>,
+        _cx: &AsyncApp,
+    ) -> Task<Result<Option<extension::ContextServerConfiguration>>> {
+        Task::ready(Ok(None))
+    }
+}
+
+async fn resolve_barq_managed_node(
+    managed_resources: &gpui::Entity<managed_resources::ManagedResourceStore>,
+    cx: &mut AsyncApp,
+) -> Option<PathBuf> {
+    managed_resources::ManagedResourceStore::execute::<node_runtime::Npm, _>(
+        managed_resources,
+        "node".into(),
+        node_runtime::NodeBinaryPath,
+        managed_resources::ResourceExecutionBill {
+            root: managed_resources::ExecutionBillRoot::AgentServer {
+                name: "ForgeKit".into(),
+            },
+            reasoning: vec!["Locate Node.js runtime for bundled ForgeKit".into()],
+            source: None,
+        },
+        cx,
+    )
+    .await
+    .ok()
+    .and_then(|res| res.ok())
+}
+
+fn inspect_workspace_forge_onboarding(
+    root: PathBuf,
+    managed_resources: gpui::Entity<managed_resources::ManagedResourceStore>,
+    cx: &mut App,
+) {
+    let status = barq_forge::detect_workspace_onboarding(&root);
+    barq_ui::update_cockpit_onboarding(cx, &status);
+
+    let auto_doctor = cx
+        .try_global::<settings::SettingsStore>()
+        .and_then(|store| {
+            store
+                .raw_user_settings()
+                .and_then(|user| user.content.barq.as_ref()?.forgekit_auto_doctor)
+                .or_else(|| {
+                    store
+                        .raw_default_settings()
+                        .barq
+                        .as_ref()?
+                        .forgekit_auto_doctor
+                })
+        })
+        .unwrap_or(true);
+
+    if !status.forge_dir_present || !auto_doctor {
+        return;
+    }
+
+    cx.spawn(async move |cx| {
+        let explicit_node = resolve_barq_managed_node(&managed_resources, cx).await;
+        let Ok(client) =
+            barq_forge::ForgeClient::discover_with_options(barq_forge::ForgeDiscoveryOptions {
+                explicit_node,
+                explicit_resource_dir: None,
+                allow_path_lookup: true,
+            })
+        else {
+            return;
+        };
+
+        let doctor_root = root.clone();
+        if let Ok(report) = Tokio::spawn_result(cx, async move {
+            client
+                .doctor(&doctor_root)
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await
+        {
+            let mut updated_status = status;
+            updated_status.doctor = Some(report);
+            cx.update(|cx| barq_ui::update_cockpit_onboarding(cx, &updated_status));
+        }
+    })
+    .detach();
+}
+
+fn init_barq_forge(
+    managed_resources: gpui::Entity<managed_resources::ManagedResourceStore>,
+    cx: &mut App,
+) {
+    if let Some(bundle_dir) = barq_forge::resolve_bundled_forgekit_dir(None) {
+        let catalog = barq_forge::discover_forge_catalog(&bundle_dir);
+        barq_ui::update_cockpit_catalog(
+            cx,
+            barq_ui::ForgeCatalogSummary {
+                skills_count: catalog.skills.len(),
+                crew_count: catalog.crew.len(),
+                guards_count: catalog.guards.len(),
+                commands_count: catalog.commands.len(),
+            },
+        );
+    }
+
+    let registry =
+        project::context_server_store::registry::ContextServerDescriptorRegistry::default_global(
+            cx,
+        );
+    registry.update(cx, |registry, cx| {
+        registry.register_context_server_descriptor(
+            Arc::from(barq_forge::FORGE_CORTEX_SERVER_ID),
+            Arc::new(ForgeCortexContextServerDescriptor {
+                managed_resources: managed_resources.clone(),
+            }),
+            cx,
+        );
+    });
+
+    cx.observe_new::<workspace::Workspace>(move |workspace, _window, cx| {
+        let seen_root = Rc::new(RefCell::new(None::<PathBuf>));
+        let initial_root = workspace
+            .visible_worktrees(cx)
+            .next()
+            .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
+        if let Some(root) = initial_root {
+            *seen_root.borrow_mut() = Some(root.clone());
+            inspect_workspace_forge_onboarding(root, managed_resources.clone(), cx);
+        }
+
+        let worktree_store = workspace.project().read(cx).worktree_store();
+        let managed_for_sub = managed_resources.clone();
+        cx.subscribe(&worktree_store, move |_, _, event, cx| {
+            if let project::worktree_store::WorktreeStoreEvent::WorktreeAdded(worktree) = event {
+                let root = worktree.read(cx).abs_path().to_path_buf();
+                let mut seen = seen_root.borrow_mut();
+                if seen.as_ref() != Some(&root) {
+                    *seen = Some(root.clone());
+                    inspect_workspace_forge_onboarding(root, managed_for_sub.clone(), cx);
+                }
+            }
+        })
+        .detach();
+    })
+    .detach();
 }
