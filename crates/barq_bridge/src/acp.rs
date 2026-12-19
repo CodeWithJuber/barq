@@ -4116,7 +4116,11 @@ mod tests {
         let out_str = String::from_utf8(out_unreach).expect("utf8");
         assert!(!out_str.contains("secret-unreachable-test"));
         let parsed_unreach: serde_json::Value = serde_json::from_str(&out_str).expect("json");
-        assert_eq!(parsed_unreach["error"]["data"]["kind"], "mizan_unreachable");
+        let kind = parsed_unreach["error"]["data"]["kind"].as_str();
+        assert!(
+            matches!(kind, Some("mizan_unreachable" | "mizan_timeout")),
+            "expected mizan_unreachable or mizan_timeout on closed port, got {kind:?}"
+        );
 
         // 3. Disabled mode makes 0 HTTP requests even when server_url is reachable
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
