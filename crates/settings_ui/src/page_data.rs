@@ -305,6 +305,30 @@ fn barq_forgekit_page() -> SettingsPage {
                 metadata: None,
                 files: USER | PROJECT,
             }),
+            SettingsPageItem::SectionHeader("Command palette"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Labs Commands",
+                description: "Include the 24 experimental ForgeKit Labs commands in the command palette. Type `forge` in the palette to see the generated ForgeKit entries.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.forgekit_labs_enabled"),
+                    pick: |settings_content| {
+                        settings_content
+                            .barq
+                            .as_ref()?
+                            .forgekit_labs_enabled
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .barq
+                            .get_or_insert_default()
+                            .forgekit_labs_enabled = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
             SettingsPageItem::SectionHeader("Run ForgeKit"),
             SettingsPageItem::ActionLink(ActionLink {
                 title: "Doctor".into(),

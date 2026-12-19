@@ -106,6 +106,15 @@ pub struct BarqSettingsContent {
     ///
     /// Default: 80
     pub budget_alert_percent: Option<u32>,
+    /// Show the 24 experimental "Labs" ForgeKit commands in the command palette.
+    ///
+    /// Default: false
+    pub forgekit_labs_enabled: Option<bool>,
+    /// ForgeKit command groups shown in the command palette. Empty shows every group
+    /// (Labs still needs `forgekit_labs_enabled`).
+    ///
+    /// Default: []
+    pub forgekit_palette_groups: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]

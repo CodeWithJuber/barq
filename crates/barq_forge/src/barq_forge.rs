@@ -4,6 +4,7 @@ pub mod cortex;
 pub mod error;
 pub mod guards;
 pub mod onboarding;
+pub mod registry;
 
 pub use barq_bridge::{DestructiveGateResult, DestructiveRiskCategory, evaluate_destructive_gate};
 pub use catalog::{ForgeCatalog, ForgeCatalogEntry, discover_forge_catalog};
@@ -25,6 +26,9 @@ pub use guards::{
 };
 pub use onboarding::{
     ForgeOnboardingStatus, apply_consented_onboarding, detect_workspace_onboarding,
+};
+pub use registry::{
+    ForgeCommandSpec, ForgeFlag, ForgeRegistry, PaletteMatch, runs_without_forge_dir,
 };
 
 #[cfg(test)]

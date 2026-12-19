@@ -1,0 +1,103 @@
+//! Command-palette entries generated from the bundled ForgeKit registry.
+//!
+//! Typing `forge`, a command name or part of its summary lists matching commands; text after the
+//! name is passed to the command as arguments (that is how flags are given to strict commands).
+
+use barq_forge::ForgeRegistry;
+use command_palette_hooks::{CommandInterceptItem, GlobalCommandPaletteExtras};
+use gpui::{Action, App, Global};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use std::sync::Arc;
+
+/// Run a bundled ForgeKit command by name; arguments are passed through unchanged.
+#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = barq)]
+#[serde(deny_unknown_fields)]
+pub struct RunForgeCommand {
+    pub name: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+struct LoadedRegistry(Arc<ForgeRegistry>);
+
+impl Global for LoadedRegistry {}
+
+/// Commands with a dedicated Barq action that also updates the Cockpit; the palette dispatches
+/// that action instead of the generic runner when no arguments were typed.
+fn native_action(name: &str) -> Option<Box<dyn Action>> {
+    Some(match name {
+        "doctor" => Box::new(barq_ui::ForgeDoctor),
+        "verify" => Box::new(barq_ui::ForgeVerify),
+        "preflight" => Box::new(barq_ui::ForgePreflight),
+        "substrate" => Box::new(barq_ui::ForgeSubstrate),
+        "impact" => Box::new(barq_ui::ForgeImpact),
+        _ => return None,
+    })
+}
+
+pub fn install_forge_palette(registry: ForgeRegistry, cx: &mut App) {
+    cx.set_global(LoadedRegistry(Arc::new(registry)));
+    GlobalCommandPaletteExtras::set(cx, |query, _workspace, cx| {
+        let Some(loaded) = cx.try_global::<LoadedRegistry>() else {
+            return Vec::new();
+        };
+        let registry = loaded.0.clone();
+        let (labs_enabled, groups) = palette_settings(cx);
+        registry
+            .palette_matches(query, labs_enabled, &groups)
+            .into_iter()
+            .map(|hit| {
+                let action = if hit.args.is_empty() {
+                    native_action(&hit.name)
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    Box::new(RunForgeCommand {
+                        name: hit.name.clone(),
+                        args: hit.args.clone(),
+                    })
+                });
+                CommandInterceptItem {
+                    action,
+                    string: hit.label,
+                    positions: Vec::new(),
+                }
+            })
+            .collect()
+    });
+}
+
+fn palette_settings(cx: &App) -> (bool, Vec<String>) {
+    let Some(store) = cx.try_global::<settings::SettingsStore>() else {
+        return (false, Vec::new());
+    };
+    let user = store
+        .raw_user_settings()
+        .and_then(|user| user.content.barq.as_ref());
+    let defaults = store.raw_default_settings().barq.as_ref();
+    let labs = user
+        .and_then(|barq| barq.forgekit_labs_enabled)
+        .or_else(|| defaults.and_then(|barq| barq.forgekit_labs_enabled))
+        .unwrap_or(false);
+    let groups = user
+        .and_then(|barq| barq.forgekit_palette_groups.clone())
+        .or_else(|| defaults.and_then(|barq| barq.forgekit_palette_groups.clone()))
+        .unwrap_or_default();
+    (labs, groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn five_commands_keep_their_cockpit_actions() {
+        for name in ["doctor", "verify", "preflight", "substrate", "impact"] {
+            assert!(native_action(name).is_some(), "{name}");
+        }
+        assert!(native_action("ledger").is_none());
+    }
+}

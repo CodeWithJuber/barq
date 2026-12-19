@@ -1,4 +1,5 @@
 use crate::error::ForgeError;
+use crate::registry::{ForgeRegistry, REGISTRY_DUMP_SCRIPT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -326,6 +327,45 @@ impl ForgeClient {
             detail: err.to_string(),
             stdout,
         })
+    }
+
+    /// Reads the bundled command registry. Only the bundled ForgeKit is supported: a system
+    /// `forge` binary has no stable way to export its registry, so Barq says so instead of guessing.
+    pub async fn load_registry(&self) -> Result<ForgeRegistry, ForgeError> {
+        let ForgeBinaryResolution::Bundled {
+            node_path,
+            resource_dir,
+            ..
+        } = &self.resolution
+        else {
+            return Err(ForgeError::Registry(
+                "the command registry needs the bundled ForgeKit".to_string(),
+            ));
+        };
+        let mut process = Command::new(node_path);
+        process
+            .args(["--input-type=module", "-e", REGISTRY_DUMP_SCRIPT])
+            .arg(resource_dir.join("src").join("commands.js"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let timeout_ms = self.timeout_ms;
+        let output = tokio::time::timeout(Duration::from_millis(timeout_ms), process.output())
+            .await
+            .map_err(|_| ForgeError::Timeout {
+                command: "registry".to_string(),
+                timeout_ms,
+            })??;
+        if !output.status.success() {
+            return Err(ForgeError::CommandFailed {
+                command: "registry".to_string(),
+                exit_code: output.status.code(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
+        ForgeRegistry::parse_json(&String::from_utf8_lossy(&output.stdout))
     }
 
     pub async fn doctor(&self, repo_root: &Path) -> Result<ForgeDoctorReport, ForgeError> {
