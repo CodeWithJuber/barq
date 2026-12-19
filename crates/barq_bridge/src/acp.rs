@@ -399,10 +399,10 @@ impl AcpServer {
                         .session_start_context(None, 5, DEFAULT_STATE_MAX_BYTES)
                         .ok();
                     let resumed = load_persisted_session_if_enabled(&cwd);
-                    let default_mode = resumed
-                        .as_ref()
-                        .and_then(|snap| MizanMode::parse_mode_id(&snap.mode))
-                        .unwrap_or(self.config.mizan.default_mode);
+                    let default_mode = resumed_mode_within_ceiling(
+                        resumed.as_ref(),
+                        self.config.mizan.default_mode,
+                    );
                     let mut state = AcpSessionState::new(cwd, default_mode);
                     state.session_start = session_start;
                     if let Some(snap) = resumed {
@@ -442,10 +442,7 @@ impl AcpServer {
                     let default_mode = self.config.mizan.default_mode;
                     self.sessions.entry(session_key).or_insert_with(|| {
                         let resumed = load_persisted_session_if_enabled(&cwd);
-                        let mode = resumed
-                            .as_ref()
-                            .and_then(|snap| MizanMode::parse_mode_id(&snap.mode))
-                            .unwrap_or(default_mode);
+                        let mode = resumed_mode_within_ceiling(resumed.as_ref(), default_mode);
                         let mut state = AcpSessionState::new(cwd.clone(), mode);
                         state.session_start = BarqMemory::for_repo(&cwd)
                             .session_start_context(None, 5, DEFAULT_STATE_MAX_BYTES)
@@ -2209,12 +2206,24 @@ fn load_persisted_session_if_enabled(repo_root: &Path) -> Option<PersistedTaskSe
         .flatten()
 }
 
+/// Repo-local snapshots are untrusted input: a resumed session may only keep or lower the
+/// configured permission mode, never raise it.
+fn resumed_mode_within_ceiling(
+    resumed: Option<&PersistedTaskSession>,
+    ceiling: MizanMode,
+) -> MizanMode {
+    resumed
+        .and_then(|snap| MizanMode::parse_mode_id(&snap.mode))
+        .map_or(ceiling, |persisted| persisted.restricted_to(ceiling))
+}
+
 fn truncate_prompt_summary(prompt: &str) -> String {
     let compact: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.len() <= 120 {
+    if compact.chars().count() <= 120 {
         compact
     } else {
-        format!("{}...", &compact[..120])
+        let truncated: String = compact.chars().take(120).collect();
+        format!("{truncated}...")
     }
 }
 
@@ -4672,5 +4681,38 @@ mod tests {
             resumed_state.last_checkpoint_id.as_deref(),
             Some(cps[0].id.as_str())
         );
+    }
+
+    #[test]
+    fn resumed_session_mode_never_exceeds_configured_ceiling() {
+        let snapshot = |mode: &str| PersistedTaskSession::new("session", mode);
+        let auto = snapshot("auto");
+        let plan = snapshot("plan");
+        let junk = snapshot("root");
+        assert_eq!(
+            resumed_mode_within_ceiling(Some(&auto), MizanMode::Ask),
+            MizanMode::Ask
+        );
+        assert_eq!(
+            resumed_mode_within_ceiling(Some(&plan), MizanMode::Ask),
+            MizanMode::Plan
+        );
+        assert_eq!(
+            resumed_mode_within_ceiling(Some(&junk), MizanMode::Ask),
+            MizanMode::Ask
+        );
+        assert_eq!(
+            resumed_mode_within_ceiling(None, MizanMode::AutoEdits),
+            MizanMode::AutoEdits
+        );
+    }
+
+    #[test]
+    fn prompt_summary_truncates_on_char_boundary() {
+        let multibyte = "é".repeat(200);
+        let summary = truncate_prompt_summary(&multibyte);
+        assert_eq!(summary.chars().count(), 123);
+        assert!(summary.ends_with("..."));
+        assert_eq!(truncate_prompt_summary("short  prompt"), "short prompt");
     }
 }

@@ -132,6 +132,24 @@ impl MizanMode {
     pub fn all() -> [Self; 4] {
         [Self::Auto, Self::AutoEdits, Self::Ask, Self::Plan]
     }
+
+    fn permissiveness(self) -> u8 {
+        match self {
+            Self::Plan => 0,
+            Self::Ask => 1,
+            Self::AutoEdits => 2,
+            Self::Auto => 3,
+        }
+    }
+
+    /// Returns the less permissive of `self` and `ceiling`.
+    pub fn restricted_to(self, ceiling: Self) -> Self {
+        if self.permissiveness() <= ceiling.permissiveness() {
+            self
+        } else {
+            ceiling
+        }
+    }
 }
 
 /// Out-of-process Mizan backend configuration (server mode first).

@@ -2579,30 +2579,19 @@ impl project::context_server_store::registry::ContextServerDescriptor
                 }
             };
 
-            let (path, args) = client.command_and_args(&["cortex-mcp"]);
-            let client_for_probe = client;
-            cx.spawn(async move |cx| {
-                let probe_summary = Tokio::spawn_result(cx, async move {
-                    barq_forge::probe_and_pin_cortex(&client_for_probe, &probe_dir, &pin_store_path)
-                        .await
-                        .map_err(anyhow::Error::from)
-                })
-                .await;
-                match probe_summary {
-                    Ok(summary) => {
-                        if let Some(root) = repo_root {
-                            cx.update(|cx| {
-                                barq_ui::update_cockpit_cortex_probe(cx, &root, &summary);
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("forge-cortex background probe failed: {err:#}");
-                    }
-                }
+            let client_for_probe = client.clone();
+            let probe_summary = Tokio::spawn_result(cx, async move {
+                barq_forge::probe_and_pin_cortex(&client_for_probe, &probe_dir, &pin_store_path)
+                    .await
+                    .map_err(anyhow::Error::from)
             })
-            .detach();
+            .await?;
 
+            if let Some(root) = repo_root {
+                cx.update(|cx| barq_ui::update_cockpit_cortex_probe(cx, &root, &probe_summary));
+            }
+
+            let (path, args) = client.command_and_args(&["cortex-mcp"]);
             Ok(context_server::ContextServerCommand {
                 path,
                 args,
