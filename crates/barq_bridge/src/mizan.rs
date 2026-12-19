@@ -262,6 +262,13 @@ pub fn validate_mizan_server_url(raw: &str) -> Result<String, MizanError> {
         reason: err.to_string(),
     })?;
 
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(MizanError::InvalidServerUrl {
+            url: parsed.host_str().unwrap_or_default().to_string(),
+            reason: "credentials in the server URL are not allowed".to_string(),
+        });
+    }
+
     let host = parsed.host_str().unwrap_or_default();
     if host.is_empty() {
         return Err(MizanError::InvalidServerUrl {

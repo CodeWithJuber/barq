@@ -258,13 +258,10 @@ fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
 
 /// Key presence is derived from the resolve result only; the secret itself is dropped unread.
 async fn mizan_status_payload(config: &barq_bridge::MizanConfig) -> serde_json::Value {
-    let key_present = barq_bridge::mizan::resolve_mizan_api_key(
-        config,
-        &AsyncOsKeychain::new(),
-        None,
-    )
-    .await
-    .is_ok();
+    let key_present =
+        barq_bridge::mizan::resolve_mizan_api_key(config, &AsyncOsKeychain::new(), None)
+            .await
+            .is_ok();
     let health = barq_bridge::mizan::MizanClient::probe_health_for_config(config, None).await;
     let (reachable, version, modes, detail) = match health {
         Ok(status) => (true, status.version, status.modes, status.status),

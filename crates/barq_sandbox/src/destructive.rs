@@ -114,8 +114,8 @@ pub fn evaluate_destructive_gate(
             } else {
                 repo_root.join(trimmed)
             };
-            let normalized = normalize_lexical(&joined);
-            let canonical_target = canonicalize_deepest(&normalized);
+            let resolved = resolve_with_parent_dirs(&joined);
+            let canonical_target = canonicalize_deepest(&resolved);
             if !canonical_target.starts_with(&canonical_root) {
                 return DestructiveGateResult::block(
                     tool_name,
@@ -276,6 +276,23 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Applies `..` after resolving symlinks in the prefix, as the OS does. Lexical popping would
+/// treat `root/link/../x` as `root/x` even when `link` points outside the workspace.
+fn resolve_with_parent_dirs(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved = canonicalize_deepest(&resolved);
+                resolved.pop();
+            }
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    resolved
+}
+
 fn canonicalize_deepest(path: &Path) -> PathBuf {
     let mut current = path.to_path_buf();
     let mut suffix = Vec::new();
@@ -309,6 +326,32 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn destructive_gate_blocks_parent_dir_after_symlink_escape() {
+        let repo = TempDir::new().expect("temp repo");
+        let outside = TempDir::new().expect("outside dir");
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("link")).expect("symlink");
+
+        let escaped = evaluate_destructive_gate(
+            repo.path(),
+            "write_file",
+            &json!({ "path": "link/../escaped.txt" }),
+        );
+        assert!(escaped.blocked);
+        assert_eq!(
+            escaped.category,
+            Some(DestructiveRiskCategory::OutsideWorkspaceWrite)
+        );
+
+        let inside = evaluate_destructive_gate(
+            repo.path(),
+            "write_file",
+            &json!({ "path": "src/../notes.txt" }),
+        );
+        assert!(!inside.blocked);
+    }
 
     #[test]
     fn destructive_gate_blocks_file_wipe_db_drop_git_rewrite_and_outside_paths() {

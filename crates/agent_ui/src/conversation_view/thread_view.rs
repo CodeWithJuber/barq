@@ -1050,6 +1050,7 @@ impl ThreadView {
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
 
         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe_global::<barq_ui::BarqUiGlobalState>(|_, cx| cx.notify()));
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
             if matches!(
@@ -14285,10 +14286,8 @@ impl ThreadView {
         });
         let message_editor = self.message_editor.clone();
         barq_home::render_agent_empty_state(&state, has_project, move |task, window, cx| {
-            message_editor.update(cx, |editor, cx| {
-                editor.clear(window, cx);
-                editor.insert_text(task, window, cx);
-            });
+            // Insert at the cursor so a draft the user already typed is never discarded.
+            message_editor.update(cx, |editor, cx| editor.insert_text(task, window, cx));
         })
     }
 }
@@ -14316,7 +14315,10 @@ impl Render for ThreadView {
                         .into_any()
                 } else {
                     this.flex_1()
-                        .child(self.render_barq_empty_state(cx))
+                        .when(
+                            self.agent_id.as_ref() == agent_servers::BARQ_DAEMON_ID,
+                            |this| this.child(self.render_barq_empty_state(cx)),
+                        )
                         .into_any()
                 }
             });

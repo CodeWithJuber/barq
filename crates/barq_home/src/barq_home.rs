@@ -57,10 +57,13 @@ pub struct StatusRow {
     pub action: Option<(&'static str, HomeAction)>,
 }
 
+/// Host only: never show userinfo, path or query, which can carry credentials.
 fn host_of(url: &str) -> &str {
-    url.trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
+    let rest = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.rsplit('@').next().unwrap_or(authority)
 }
 
 pub fn mizan_row(state: &CockpitState) -> StatusRow {
@@ -85,7 +88,7 @@ pub fn mizan_row(state: &CockpitState) -> StatusRow {
         )
     } else if state.mizan_key_present == Some(true) && state.mizan_reachable == Some(true) {
         (
-            format!("Connected · mode {}", state.mizan_mode),
+            format!("Server reachable, key set · mode {}", state.mizan_mode),
             Health::Ok,
             Some(("Open", HomeAction::OpenAgentPanel)),
         )
@@ -525,6 +528,15 @@ mod tests {
     }
 
     #[test]
+    fn host_of_drops_userinfo_path_and_query() {
+        assert_eq!(
+            host_of("https://user:tok@mizan.example.com/p?k=v"),
+            "mizan.example.com"
+        );
+        assert_eq!(host_of("http://localhost:8080/"), "localhost:8080");
+    }
+
+    #[test]
     fn proof_rows_start_unknown_then_surface_blocked_guards() {
         let rows = proof_rows(&ready_state());
         assert_eq!(rows[0].headline, "ask");
@@ -569,7 +581,7 @@ mod tests {
     #[test]
     fn mizan_row_connected_shows_mode_and_host_only() {
         let row = mizan_row(&ready_state());
-        assert_eq!(row.headline, "Connected · mode ask");
+        assert_eq!(row.headline, "Server reachable, key set · mode ask");
         assert_eq!(row.detail.as_deref(), Some("mizan.jubershaikh.com"));
     }
 

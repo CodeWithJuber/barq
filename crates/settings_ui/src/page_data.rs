@@ -101,7 +101,7 @@ fn barq_mizan_page() -> SettingsPage {
                     },
                 }),
                 metadata: None,
-                files: USER | PROJECT,
+                files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Mizan Server URL",
@@ -123,7 +123,7 @@ fn barq_mizan_page() -> SettingsPage {
                     placeholder: Some("https://mizan.jubershaikh.com"),
                     ..Default::default()
                 })),
-                files: USER | PROJECT,
+                files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Mizan Default Mode",
@@ -142,7 +142,7 @@ fn barq_mizan_page() -> SettingsPage {
                     },
                 }),
                 metadata: None,
-                files: USER | PROJECT,
+                files: USER,
             }),
             SettingsPageItem::SectionHeader("Open Mizan"),
             SettingsPageItem::ActionLink(ActionLink {

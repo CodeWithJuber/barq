@@ -307,8 +307,6 @@ pub fn update_cockpit_guards(cx: &mut gpui::App, guards: Vec<GuardStatusBadge>) 
     }
 }
 
-/// Returns a compact summary of the active Mizan workflow stage, ForgeKit status, guards, and spend
-/// for the workspace bottom status bar strip.
 /// Mizan connection settings mirrored from the user's `barq.*` settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MizanSettingsSnapshot {
@@ -334,21 +332,42 @@ pub fn sync_mizan_settings(cx: &mut gpui::App, settings: MizanSettingsSnapshot) 
         state.cockpit.mizan_mode = settings.mode;
         state.cockpit.mizan_key_present = None;
         state.cockpit.mizan_reachable = None;
+        state.cockpit.mizan_version = None;
+        state.cockpit.keychain_status = None;
+        state.cockpit.mizan_health_status = None;
     });
     true
 }
 
+/// Newest probe wins: a slow probe for an old URL must not overwrite a newer result.
+static MIZAN_PROBE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MIZAN_PROBE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Asks `barq-daemon mizan-status` whether a key exists and the server answers, then stores the
-/// outcome in the shared cockpit state.
+/// outcome in the shared cockpit state. Debounced, and skipped entirely while Mizan is disabled.
 pub fn refresh_mizan_status(cx: &mut gpui::App) {
+    use std::sync::atomic::Ordering;
     ensure_global_state(cx);
+    let generation = MIZAN_PROBE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let cockpit = &cx.global::<BarqUiGlobalState>().cockpit;
     let (enabled, url, mode) = (
         cockpit.mizan_enabled,
         cockpit.mizan_server_url.clone(),
         cockpit.mizan_mode.clone(),
     );
+    if !enabled {
+        update_global_state(cx, |state| {
+            state
+                .cockpit
+                .apply_mizan_status(Ok(serde_json::json!({ "enabled": false })));
+        });
+        return;
+    }
     cx.spawn(async move |cx| {
+        cx.background_executor().timer(MIZAN_PROBE_DEBOUNCE).await;
+        if MIZAN_PROBE_GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
         let result = cx
             .background_spawn(async move {
                 block_on_daemon(async move {
@@ -359,7 +378,9 @@ pub fn refresh_mizan_status(cx: &mut gpui::App) {
             })
             .await;
         cx.update(|cx| {
-            update_global_state(cx, |state| state.cockpit.apply_mizan_status(result));
+            if MIZAN_PROBE_GENERATION.load(Ordering::SeqCst) == generation {
+                update_global_state(cx, |state| state.cockpit.apply_mizan_status(result));
+            }
         });
     })
     .detach();
@@ -373,6 +394,8 @@ pub fn cockpit_state(cx: &gpui::App) -> CockpitState {
     cx.global::<BarqUiGlobalState>().cockpit.clone()
 }
 
+/// Returns a compact summary of the active Mizan workflow stage, ForgeKit status, guards, and spend
+/// for the workspace bottom status bar strip.
 pub fn cockpit_status_strip_summary(cx: &gpui::App) -> BarqStripSummary {
     if !cx.has_global::<BarqUiGlobalState>() {
         return BarqStripSummary::default();
