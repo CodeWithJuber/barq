@@ -11,8 +11,8 @@ use fs::{FileLock, FileLockKind, Fs, RemoveOptions, RenameOptions};
 use futures::StreamExt;
 use github_releases::AssetKind;
 use gpui::{
-    AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
-    TaskExt,
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription,
+    Task, TaskExt,
 };
 use http_client::HttpClient;
 use itertools::Itertools as _;
@@ -238,9 +238,61 @@ impl ExternalAgentEntry {
 pub struct AgentServerStore {
     state: AgentServerStoreState,
     pub external_agents: HashMap<AgentId, ExternalAgentEntry>,
+    /// Env last handed to the Barq daemon. Barq settings live outside `agent_servers`, so without
+    /// this a changed `barq.*` value never re-registers the agent and new threads keep stale env.
+    barq_env: HashMap<String, String>,
     // A remote client launches agents itself, so this store never learns when they exit
     // and keeps the lease of every version it resolved for one.
     remote_client_installation_leases: HashMap<Arc<Path>, AgentInstallationLease>,
+}
+
+/// Env for the Barq daemon, built from `barq.*` settings. Pure so it can be compared and tested.
+/// Budget caps are passed only when the whole set is valid; otherwise the daemon keeps its
+/// defaults and the UI reports the invalid values.
+pub fn barq_daemon_env(cx: &App) -> HashMap<String, String> {
+    let settings_store = cx.global::<SettingsStore>();
+    let barq_settings = settings_store
+        .raw_user_settings()
+        .and_then(|user| user.content.barq.as_ref())
+        .or_else(|| settings_store.raw_default_settings().barq.as_ref());
+    let mut env = HashMap::default();
+    let Some(barq) = barq_settings else {
+        return env;
+    };
+    if let Some(enabled) = barq.mizan_enabled {
+        env.insert("BARQ_MIZAN_ENABLED".to_string(), enabled.to_string());
+    }
+    if let Some(url) = barq.mizan_server_url.as_deref()
+        && !url.trim().is_empty()
+    {
+        env.insert("BARQ_MIZAN_SERVER_URL".to_string(), url.trim().to_string());
+    }
+    if let Some(mode) = barq.mizan_default_mode {
+        env.insert(
+            "BARQ_MIZAN_DEFAULT_MODE".to_string(),
+            mode.as_str().to_string(),
+        );
+    }
+    if let Ok(caps) = barq_router::BudgetCaps::from_optional(
+        barq.budget_task_usd.map(f64::from),
+        barq.budget_daily_usd.map(f64::from),
+        barq.budget_alert_percent
+            .and_then(|percent| u8::try_from(percent).ok()),
+    ) {
+        env.insert(
+            "BARQ_BUDGET_TASK_USD".to_string(),
+            format!("{:.2}", caps.task_usd),
+        );
+        env.insert(
+            "BARQ_BUDGET_DAILY_USD".to_string(),
+            format!("{:.2}", caps.daily_usd),
+        );
+        env.insert(
+            "BARQ_BUDGET_ALERT_PERCENT".to_string(),
+            caps.alert_percent.to_string(),
+        );
+    }
+    env
 }
 
 pub struct AgentServersUpdated;
@@ -339,7 +391,7 @@ impl AgentServerStore {
             .global::<SettingsStore>()
             .get::<AllAgentServersSettings>(None)
             .clone();
-        if Some(&new_settings) == old_settings.as_ref() {
+        if Some(&new_settings) == old_settings.as_ref() && barq_daemon_env(cx) == self.barq_env {
             return;
         }
 
@@ -501,6 +553,8 @@ impl AgentServerStore {
         }
 
         let barq_agent_id = AgentId("barq-daemon".into());
+        let barq_env = barq_daemon_env(cx);
+        self.barq_env = barq_env.clone();
         self.external_agents
             .entry(barq_agent_id)
             .or_insert_with(|| {
@@ -514,30 +568,6 @@ impl AgentServerStore {
                     .and_then(|exe| exe.parent().map(|parent| parent.join(barq_binary_name)))
                     .filter(|candidate| candidate.is_file())
                     .unwrap_or_else(|| PathBuf::from("barq-daemon"));
-
-                let settings_store = cx.global::<SettingsStore>();
-                let barq_settings = settings_store
-                    .raw_user_settings()
-                    .and_then(|user| user.content.barq.as_ref())
-                    .or_else(|| settings_store.raw_default_settings().barq.as_ref());
-                let mut barq_env = HashMap::default();
-                if let Some(barq) = barq_settings {
-                    if let Some(enabled) = barq.mizan_enabled {
-                        barq_env.insert("BARQ_MIZAN_ENABLED".to_string(), enabled.to_string());
-                    }
-                    if let Some(url) = barq.mizan_server_url.as_deref()
-                        && !url.trim().is_empty()
-                    {
-                        barq_env
-                            .insert("BARQ_MIZAN_SERVER_URL".to_string(), url.trim().to_string());
-                    }
-                    if let Some(mode) = barq.mizan_default_mode {
-                        barq_env.insert(
-                            "BARQ_MIZAN_DEFAULT_MODE".to_string(),
-                            mode.as_str().to_string(),
-                        );
-                    }
-                }
 
                 ExternalAgentEntry::new(
                     Box::new(LocalCustomAgent {
@@ -665,6 +695,7 @@ impl AgentServerStore {
             },
             external_agents: HashMap::default(),
             remote_client_installation_leases: HashMap::default(),
+            barq_env: HashMap::default(),
         };
         this.agent_servers_settings_changed(cx);
         this
@@ -683,6 +714,7 @@ impl AgentServerStore {
             },
             external_agents: HashMap::default(),
             remote_client_installation_leases: HashMap::default(),
+            barq_env: HashMap::default(),
         }
     }
 
@@ -691,6 +723,7 @@ impl AgentServerStore {
             state: AgentServerStoreState::Collab,
             external_agents: HashMap::default(),
             remote_client_installation_leases: HashMap::default(),
+            barq_env: HashMap::default(),
         }
     }
 
@@ -2326,6 +2359,120 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
+    }
+
+    fn set_barq_settings(
+        cx: &mut TestAppContext,
+        apply: impl FnOnce(&mut settings::BarqSettingsContent),
+    ) {
+        use gpui::UpdateGlobal as _;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    apply(settings.barq.get_or_insert_default());
+                });
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn barq_daemon_env_carries_budget_caps_and_defaults_to_five_and_twenty_five(
+        cx: &mut TestAppContext,
+    ) {
+        init_test_settings(cx);
+        let env = cx.update(|cx| barq_daemon_env(cx));
+        assert_eq!(
+            env.get("BARQ_BUDGET_TASK_USD").map(String::as_str),
+            Some("5.00")
+        );
+        assert_eq!(
+            env.get("BARQ_BUDGET_DAILY_USD").map(String::as_str),
+            Some("25.00")
+        );
+        assert_eq!(
+            env.get("BARQ_BUDGET_ALERT_PERCENT").map(String::as_str),
+            Some("80")
+        );
+        assert_eq!(
+            env.get("BARQ_MIZAN_DEFAULT_MODE").map(String::as_str),
+            Some("ask")
+        );
+
+        set_barq_settings(cx, |barq| {
+            barq.budget_task_usd = Some(1.0);
+            barq.budget_daily_usd = Some(2.0);
+        });
+        let env = cx.update(|cx| barq_daemon_env(cx));
+        assert_eq!(
+            env.get("BARQ_BUDGET_TASK_USD").map(String::as_str),
+            Some("1.00")
+        );
+        assert_eq!(
+            env.get("BARQ_BUDGET_DAILY_USD").map(String::as_str),
+            Some("2.00")
+        );
+    }
+
+    fn barq_agent_env(
+        store: &gpui::Entity<AgentServerStore>,
+        cx: &mut TestAppContext,
+    ) -> HashMap<String, String> {
+        store.read_with(cx, |store, _| {
+            let entry = store
+                .external_agents
+                .get(&AgentId("barq-daemon".into()))
+                .expect("barq-daemon is always registered");
+            let agent = entry
+                .server
+                .as_any()
+                .downcast_ref::<LocalCustomAgent>()
+                .expect("barq-daemon is a LocalCustomAgent");
+            agent.command.env.clone().unwrap_or_default()
+        })
+    }
+
+    // D4: `barq.*` settings sit outside `agent_servers`, so the store used to build the daemon env
+    // once and never again. A changed cap must reach the next thread without a restart.
+    #[gpui::test]
+    async fn barq_budget_change_reregisters_the_daemon_with_new_env(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        let store = create_agent_server_store(cx);
+        cx.run_until_parked();
+        let before = barq_agent_env(&store, cx);
+        assert_eq!(
+            before.get("BARQ_BUDGET_TASK_USD").map(String::as_str),
+            Some("5.00")
+        );
+
+        set_barq_settings(cx, |barq| {
+            barq.budget_task_usd = Some(1.0);
+            barq.budget_daily_usd = Some(2.0);
+        });
+        cx.run_until_parked();
+        let after = barq_agent_env(&store, cx);
+        assert_eq!(
+            after.get("BARQ_BUDGET_TASK_USD").map(String::as_str),
+            Some("1.00")
+        );
+        assert_eq!(
+            after.get("BARQ_BUDGET_DAILY_USD").map(String::as_str),
+            Some("2.00")
+        );
+    }
+
+    #[gpui::test]
+    async fn barq_daemon_env_omits_budget_when_caps_are_invalid(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        set_barq_settings(cx, |barq| {
+            barq.budget_task_usd = Some(10.0);
+            barq.budget_daily_usd = Some(5.0);
+        });
+        let env = cx.update(|cx| barq_daemon_env(cx));
+        assert!(
+            !env.contains_key("BARQ_BUDGET_TASK_USD"),
+            "invalid set must not reach the daemon"
+        );
+        assert!(!env.contains_key("BARQ_BUDGET_DAILY_USD"));
     }
 
     fn init_registry(

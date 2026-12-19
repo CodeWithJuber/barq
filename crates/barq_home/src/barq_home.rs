@@ -183,7 +183,7 @@ pub fn spend_row(state: &CockpitState) -> StatusRow {
         );
     let health = if ratio >= 1.0 {
         Health::Bad
-    } else if ratio >= 0.8 {
+    } else if ratio >= f64::from(meter.alert_percent) / 100.0 {
         Health::Warn
     } else {
         Health::Ok
@@ -631,6 +631,31 @@ mod tests {
         assert_eq!(spend_row(&state).health, Health::Warn);
         state.meter.task_spent_usd = 10.0;
         assert_eq!(spend_row(&state).health, Health::Bad);
+    }
+
+    #[test]
+    fn spend_row_warns_at_the_configured_alert_percent() {
+        let mut state = CockpitState::default();
+        state.meter.per_task_limit_usd = 10.0;
+        state.meter.daily_limit_usd = 100.0;
+        state.meter.task_spent_usd = 6.0;
+        assert_eq!(
+            spend_row(&state).health,
+            Health::Ok,
+            "60% is below the 80% default"
+        );
+        state.meter.alert_percent = 50;
+        assert_eq!(spend_row(&state).health, Health::Warn);
+    }
+
+    #[test]
+    fn spend_row_default_caps_read_five_and_twenty_five() {
+        let row = spend_row(&CockpitState::default());
+        assert_eq!(row.headline, "$0.00 of $5.00 this task");
+        assert_eq!(
+            row.detail.as_deref(),
+            Some("$0.00 of $25.00 today · agents stop at the cap")
+        );
     }
 
     #[test]

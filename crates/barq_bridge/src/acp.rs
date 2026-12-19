@@ -159,6 +159,7 @@ pub struct CockpitStatusSnapshot {
     pub per_task_limit_usd: f64,
     pub daily_spent_usd: f64,
     pub daily_limit_usd: f64,
+    pub alert_percent: u8,
     pub cache_hit_ratio: f64,
     pub thinking_tokens: u64,
     pub worktrees: Vec<WorktreeCardSnapshot>,
@@ -248,7 +249,7 @@ impl AcpServer {
     pub fn new(config: BridgeConfig) -> Result<Self, BridgeError> {
         let pin_store = DigestPinStore::load(&config.pin_store_path)?;
         let supervisor = SubprocessSupervisor::from_config(&config);
-        let budget_breaker = HardBudgetBreaker::new(5.00, 25.00)?;
+        let budget_breaker = HardBudgetBreaker::from_caps(&config.budget)?;
         Ok(Self {
             config,
             supervisor,
@@ -2129,6 +2130,7 @@ pub async fn build_cockpit_snapshot(
         per_task_limit_usd: budget_breaker.per_task_limit_usd,
         daily_spent_usd: budget_breaker.daily_spent_usd,
         daily_limit_usd: budget_breaker.daily_limit_usd,
+        alert_percent: budget_breaker.alert_percent,
         cache_hit_ratio,
         thinking_tokens: budget_breaker.total_thinking_tokens,
         worktrees,

@@ -282,6 +282,9 @@ pub struct BridgeConfig {
     pub model: ModelDispatchConfig,
     #[serde(default)]
     pub mizan: MizanConfig,
+    /// Spend caps the daemon enforces; the UI reads the same values from `barq.budget_*` settings.
+    #[serde(default)]
+    pub budget: barq_router::BudgetCaps,
 }
 
 impl BridgeConfig {
@@ -333,6 +336,7 @@ impl BridgeConfig {
             subprocesses,
             model: ModelDispatchConfig::default(),
             mizan: MizanConfig::default(),
+            budget: barq_router::BudgetCaps::default(),
         }
     }
 }

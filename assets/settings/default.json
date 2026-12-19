@@ -3103,5 +3103,10 @@
     "mizan_server_url": "https://mizan.jubershaikh.com",
     "mizan_default_mode": "ask",
     "forgekit_auto_doctor": true,
+    // Spend caps in USD, enforced by the daemon and shown in the cockpit, panel and status bar.
+    // The daily cap must be at least the task cap. Hard stop at 100%; the alert only warns.
+    "budget_task_usd": 5,
+    "budget_daily_usd": 25,
+    "budget_alert_percent": 80,
   },
 }

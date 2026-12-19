@@ -108,7 +108,11 @@ pub struct ConflictQueueItem {
 }
 
 fn default_daily_limit_usd() -> f64 {
-    50.0
+    barq_router::DEFAULT_DAILY_LIMIT_USD
+}
+
+fn default_alert_percent() -> u8 {
+    barq_router::DEFAULT_ALERT_PERCENT
 }
 
 fn default_true() -> bool {
@@ -130,6 +134,8 @@ pub struct SpendCacheMeter {
     pub daily_spent_usd: f64,
     #[serde(default = "default_daily_limit_usd")]
     pub daily_limit_usd: f64,
+    #[serde(default = "default_alert_percent")]
+    pub alert_percent: u8,
     pub cache_hit_ratio: f64,
     pub thinking_tokens: u64,
 }
@@ -138,9 +144,10 @@ impl Default for SpendCacheMeter {
     fn default() -> Self {
         Self {
             task_spent_usd: 0.0,
-            per_task_limit_usd: 5.0,
+            per_task_limit_usd: barq_router::DEFAULT_TASK_LIMIT_USD,
             daily_spent_usd: 0.0,
             daily_limit_usd: default_daily_limit_usd(),
+            alert_percent: default_alert_percent(),
             cache_hit_ratio: 0.0,
             thinking_tokens: 0,
         }
@@ -314,6 +321,8 @@ pub struct CockpitDaemonSnapshot {
     pub per_task_limit_usd: f64,
     pub daily_spent_usd: f64,
     pub daily_limit_usd: f64,
+    #[serde(default = "default_alert_percent")]
+    pub alert_percent: u8,
     pub cache_hit_ratio: f64,
     pub thinking_tokens: u64,
     #[serde(default)]
@@ -457,6 +466,7 @@ impl CockpitState {
         self.meter.per_task_limit_usd = snapshot.per_task_limit_usd;
         self.meter.daily_spent_usd = snapshot.daily_spent_usd;
         self.meter.daily_limit_usd = snapshot.daily_limit_usd;
+        self.meter.alert_percent = snapshot.alert_percent;
         self.meter.cache_hit_ratio = snapshot.cache_hit_ratio;
         self.meter.thinking_tokens = snapshot.thinking_tokens;
         self.worktrees = snapshot.worktrees;

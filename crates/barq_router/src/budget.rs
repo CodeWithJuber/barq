@@ -164,10 +164,80 @@ pub struct PreRunCostEstimate {
     pub would_exceed_cap: bool,
 }
 
+/// Default per-task cap in USD. Every consumer (cockpit meter, launchpad row, daemon breaker,
+/// `assets/settings/default.json`) must read this value, never its own literal.
+pub const DEFAULT_TASK_LIMIT_USD: f64 = 5.0;
+pub const DEFAULT_DAILY_LIMIT_USD: f64 = 25.0;
+/// Percent of a cap at which the UI warns. The hard stop stays at 100%.
+pub const DEFAULT_ALERT_PERCENT: u8 = 80;
+
+fn default_alert_percent() -> u8 {
+    DEFAULT_ALERT_PERCENT
+}
+
+/// The one set of spend caps. Invalid values are rejected with a typed error, never clamped.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BudgetCaps {
+    pub task_usd: f64,
+    pub daily_usd: f64,
+    pub alert_percent: u8,
+}
+
+impl Default for BudgetCaps {
+    fn default() -> Self {
+        Self {
+            task_usd: DEFAULT_TASK_LIMIT_USD,
+            daily_usd: DEFAULT_DAILY_LIMIT_USD,
+            alert_percent: DEFAULT_ALERT_PERCENT,
+        }
+    }
+}
+
+impl BudgetCaps {
+    pub fn new(task_usd: f64, daily_usd: f64, alert_percent: u8) -> Result<Self, RouterError> {
+        if !task_usd.is_finite() || !daily_usd.is_finite() || task_usd <= 0.0 || daily_usd <= 0.0 {
+            return Err(RouterError::InvalidBudget(
+                "budget caps must be positive numbers".to_string(),
+            ));
+        }
+        if daily_usd < task_usd {
+            return Err(RouterError::InvalidBudget(format!(
+                "daily cap ${daily_usd:.2} must be at least the task cap ${task_usd:.2}"
+            )));
+        }
+        if !(1..=100).contains(&alert_percent) {
+            return Err(RouterError::InvalidBudget(
+                "alert percent must be between 1 and 100".to_string(),
+            ));
+        }
+        Ok(Self {
+            task_usd,
+            daily_usd,
+            alert_percent,
+        })
+    }
+
+    /// Fills unset values from the defaults, then validates the whole set.
+    pub fn from_optional(
+        task_usd: Option<f64>,
+        daily_usd: Option<f64>,
+        alert_percent: Option<u8>,
+    ) -> Result<Self, RouterError> {
+        let defaults = Self::default();
+        Self::new(
+            task_usd.unwrap_or(defaults.task_usd),
+            daily_usd.unwrap_or(defaults.daily_usd),
+            alert_percent.unwrap_or(defaults.alert_percent),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardBudgetBreaker {
     pub per_task_limit_usd: f64,
     pub daily_limit_usd: f64,
+    #[serde(default = "default_alert_percent")]
+    pub alert_percent: u8,
     pub task_spent_usd: f64,
     pub daily_spent_usd: f64,
     pub total_thinking_tokens: u64,
@@ -175,6 +245,12 @@ pub struct HardBudgetBreaker {
 }
 
 impl HardBudgetBreaker {
+    pub fn from_caps(caps: &BudgetCaps) -> Result<Self, RouterError> {
+        let mut breaker = Self::new(caps.task_usd, caps.daily_usd)?;
+        breaker.alert_percent = caps.alert_percent;
+        Ok(breaker)
+    }
+
     pub fn new(per_task_limit_usd: f64, daily_limit_usd: f64) -> Result<Self, RouterError> {
         if per_task_limit_usd <= 0.0 || daily_limit_usd <= 0.0 {
             return Err(RouterError::InvalidBudget(
@@ -184,6 +260,7 @@ impl HardBudgetBreaker {
         Ok(Self {
             per_task_limit_usd,
             daily_limit_usd,
+            alert_percent: DEFAULT_ALERT_PERCENT,
             task_spent_usd: 0.0,
             daily_spent_usd: 0.0,
             total_thinking_tokens: 0,
