@@ -3,3 +3,6 @@
 
 # Ensure the WSL script always has LF line endings, even on Windows
 crates/zed/resources/windows/zed.sh text eol=lf
+
+# Keep bundled ForgeKit files LF across platforms so pinned SHA-256 verification matches
+resources/forgekit/** text=auto eol=lf
