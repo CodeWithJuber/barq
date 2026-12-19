@@ -538,7 +538,8 @@ async fn main() -> Result<()> {
             }
         }
         Command::CockpitStatus { json } => {
-            let budget_breaker = HardBudgetBreaker::new(5.00, 25.00)?;
+            let budget_breaker =
+                HardBudgetBreaker::from_caps(&load_bridge_config(&repo_root)?.budget)?;
             let cache_auditor = CacheAuditor::default();
             let snapshot =
                 build_cockpit_snapshot(&repo_root, &budget_breaker, &cache_auditor, Vec::new())
