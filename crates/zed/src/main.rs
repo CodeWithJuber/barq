@@ -2697,6 +2697,43 @@ fn inspect_workspace_forge_onboarding(
     .detach();
 }
 
+/// Reads the bundled command registry once at startup and turns it into palette entries.
+fn load_forge_command_registry(
+    managed_resources: gpui::Entity<managed_resources::ManagedResourceStore>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        let explicit_node = match barq_forge::resolve_node_binary(None, true) {
+            Some(path) => Some(path),
+            None => resolve_barq_managed_node(&managed_resources, cx).await,
+        };
+        let client = match barq_forge::ForgeClient::discover_with_options(
+            barq_forge::ForgeDiscoveryOptions {
+                explicit_node,
+                explicit_resource_dir: None,
+                allow_path_lookup: true,
+            },
+        ) {
+            Ok(client) => client,
+            Err(error) => {
+                log::warn!("ForgeKit palette entries unavailable: {error}");
+                return;
+            }
+        };
+        let loaded = Tokio::spawn_result(cx, async move {
+            client.load_registry().await.map_err(anyhow::Error::from)
+        })
+        .await;
+        match loaded {
+            Ok(registry) => {
+                cx.update(|cx| crate::zed::barq_palette::install_forge_palette(registry, cx))
+            }
+            Err(error) => log::warn!("ForgeKit command registry could not be read: {error:#}"),
+        }
+    })
+    .detach();
+}
+
 fn init_barq_forge(
     managed_resources: gpui::Entity<managed_resources::ManagedResourceStore>,
     cx: &mut App,
@@ -2713,6 +2750,8 @@ fn init_barq_forge(
             },
         );
     }
+
+    load_forge_command_registry(managed_resources.clone(), cx);
 
     let registry =
         project::context_server_store::registry::ContextServerDescriptorRegistry::default_global(

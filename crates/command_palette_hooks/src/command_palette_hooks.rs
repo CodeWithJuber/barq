@@ -141,13 +141,55 @@ impl GlobalCommandPaletteInterceptor {
     }
 
     /// Intercepts the given query from the command palette.
+    ///
+    /// Items from [`GlobalCommandPaletteExtras`] are appended to the interceptor's results, so a
+    /// feature (vim `:` commands) and Barq's generated ForgeKit entries do not overwrite each other.
     pub fn intercept(
         query: &str,
         workspace: WeakEntity<Workspace>,
         cx: &mut App,
     ) -> Option<Task<CommandInterceptResult>> {
-        let interceptor = cx.try_global::<Self>()?;
-        let handler = interceptor.0.clone();
-        Some(handler(query, workspace, cx))
+        let handler = cx
+            .try_global::<Self>()
+            .map(|interceptor| interceptor.0.clone());
+        let extras = cx
+            .try_global::<GlobalCommandPaletteExtras>()
+            .map(|extras| extras.0.clone());
+        if handler.is_none() && extras.is_none() {
+            return None;
+        }
+        let extra_items = extras
+            .map(|provide| provide(query, workspace.clone(), cx))
+            .unwrap_or_default();
+        let main_task = handler.map(|handle| handle(query, workspace, cx));
+        if extra_items.is_empty() {
+            return main_task;
+        }
+        Some(cx.spawn(async move |_| {
+            let mut result = match main_task {
+                Some(task) => task.await,
+                None => CommandInterceptResult::default(),
+            };
+            result.results.extend(extra_items);
+            result
+        }))
+    }
+}
+
+/// Always-on palette entries that coexist with the single [`GlobalCommandPaletteInterceptor`].
+#[derive(Clone)]
+pub struct GlobalCommandPaletteExtras(
+    Rc<dyn Fn(&str, WeakEntity<Workspace>, &mut App) -> Vec<CommandInterceptItem>>,
+);
+
+impl Global for GlobalCommandPaletteExtras {}
+
+impl GlobalCommandPaletteExtras {
+    /// Sets the provider, replacing a previous one.
+    pub fn set(
+        cx: &mut App,
+        provider: impl Fn(&str, WeakEntity<Workspace>, &mut App) -> Vec<CommandInterceptItem> + 'static,
+    ) {
+        cx.set_global(Self(Rc::new(provider)));
     }
 }

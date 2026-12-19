@@ -32,6 +32,9 @@ pub enum ForgeError {
     #[error("bundled forgekit resource SHA-256 mismatch: expected {expected}, got {actual}")]
     DigestTampering { expected: String, actual: String },
 
+    #[error("forge command registry unavailable: {0}")]
+    Registry(String),
+
     #[error("bridge error: {0}")]
     Bridge(#[from] barq_bridge::BridgeError),
 

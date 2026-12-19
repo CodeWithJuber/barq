@@ -3108,5 +3108,8 @@
     "budget_task_usd": 5,
     "budget_daily_usd": 25,
     "budget_alert_percent": 80,
+    // ForgeKit command palette: Labs commands are experimental and off unless enabled.
+    "forgekit_labs_enabled": false,
+    "forgekit_palette_groups": [],
   },
 }

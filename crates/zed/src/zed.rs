@@ -1,4 +1,5 @@
 mod app_menus;
+pub mod barq_palette;
 pub mod edit_prediction_registry;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_only_instance;
@@ -444,6 +445,9 @@ pub fn init(cx: &mut App) {
             );
         });
     })
+    .on_action(|action: &barq_palette::RunForgeCommand, cx| {
+        run_forge_registry_command(action.name.clone(), action.args.clone(), cx);
+    })
     .on_action(|_: &barq_ui::ForgeDoctor, cx| {
         run_barq_forge_action(BarqForgeActionKind::Doctor, cx);
     })
@@ -464,6 +468,97 @@ pub fn init(cx: &mut App) {
     })
     .on_action(|_: &barq_ui::ForgeSkillsCatalog, cx| {
         run_barq_forge_action(BarqForgeActionKind::SkillsCatalog, cx);
+    });
+}
+
+/// Runs any registry command from the palette. Without `.forge/` only listing commands run; the
+/// rest open the Cockpit consent card, so the palette can never create `.forge/` on its own.
+fn run_forge_registry_command(name: String, args: Vec<String>, cx: &mut App) {
+    struct ForgeCommandToast;
+
+    with_active_or_new_workspace(cx, move |workspace, window, cx| {
+        let Some(repo_root) = workspace
+            .worktrees(cx)
+            .next()
+            .map(|wt| wt.read(cx).abs_path().to_path_buf())
+        else {
+            workspace.show_toast(
+                Toast::new(
+                    NotificationId::unique::<ForgeCommandToast>(),
+                    "No workspace folder open for ForgeKit.",
+                ),
+                cx,
+            );
+            return;
+        };
+
+        if !repo_root.join(".forge").is_dir() && !barq_forge::runs_without_forge_dir(&name, &args) {
+            let status = barq_forge::detect_workspace_onboarding(&repo_root);
+            barq_ui::update_cockpit_onboarding(cx, &status);
+            workspace.show_toast(
+                Toast::new(
+                    NotificationId::unique::<ForgeCommandToast>(),
+                    format!(
+                        "forge {name} needs ForgeKit initialised here (.forge/ absent). Open Barq Cockpit to initialise with consent."
+                    ),
+                ),
+                cx,
+            );
+            barq_ui::open_cockpit_window(cx);
+            return;
+        }
+
+        static RUN_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let run = RUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let title = std::iter::once("forge".to_string())
+            .chain(std::iter::once(name.clone()))
+            .chain(args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        cx.spawn_in(window, async move |workspace, cx| {
+            let client = barq_forge::ForgeClient::discover()?;
+            let outcome = gpui_tokio::Tokio::spawn_result(cx, async move {
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                match client.run_raw(&repo_root, &name, &arg_refs).await {
+                    Ok(stdout) => Ok((true, stdout)),
+                    Err(barq_forge::ForgeError::CommandFailed {
+                        exit_code,
+                        stdout,
+                        stderr,
+                        ..
+                    }) => Ok((false, format!("exit {exit_code:?}\n\n{stderr}\n{stdout}"))),
+                    Err(error) => Err(anyhow::Error::from(error)),
+                }
+            })
+            .await?;
+            let (succeeded, output) = outcome;
+            workspace.update_in(cx, |workspace, window, cx| {
+                let headline = output
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("(no output)")
+                    .chars()
+                    .take(120)
+                    .collect::<String>();
+                let prefix = if succeeded { "ok" } else { "failed" };
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<ForgeCommandToast>(),
+                        format!("{title} [{prefix}]: {headline}"),
+                    ),
+                    cx,
+                );
+                let language = if serde_json::from_str::<serde_json::Value>(output.trim()).is_ok() {
+                    "JSON"
+                } else {
+                    "Markdown"
+                };
+                // A per-run suffix keeps a repeated command from reactivating its stale output tab.
+                let buffer_title = format!("{title} #{run}");
+                open_bundled_file(workspace, output.into(), buffer_title, language, window, cx);
+            })
+        })
+        .detach_and_log_err(cx);
     });
 }
 
@@ -1092,7 +1187,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
                     text,
                     title,
                     language,
-                } => open_bundled_file(workspace, text.clone(), title, language, window, cx),
+                } => open_bundled_file(workspace, text.clone(), *title, language, window, cx),
                 _ => {}
             }
         })
@@ -1519,7 +1614,7 @@ fn register_actions(
                     workspace.update_in(cx, |workspace, window, cx| {
                         let title = "Accessibility Tree".to_string();
                         let buffer = cx.new(|cx| {
-                            MultiBuffer::singleton(buffer, cx).with_title(title.clone())
+                            MultiBuffer::singleton(buffer, cx).with_title(title.to_string())
                         });
                         let editor = cx.new(|cx| {
                             let mut editor = Editor::for_multibuffer(
@@ -3223,15 +3318,16 @@ fn open_local_file(
 fn open_bundled_file(
     workspace: &mut Workspace,
     text: Cow<'static, str>,
-    title: &'static str,
+    title: impl Into<SharedString>,
     language: &'static str,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let title: SharedString = title.into();
     let existing = workspace.items_of_type::<Editor>(cx).find(|editor| {
         editor.read_with(cx, |editor, cx| {
             editor.read_only(cx)
-                && editor.title(cx).as_ref() == title
+                && editor.title(cx).as_ref() == title.as_ref()
                 && editor
                     .buffer()
                     .read(cx)
@@ -3259,8 +3355,8 @@ fn open_bundled_file(
                         buffer.set_text(text.into_owned(), cx);
                         buffer.set_capability(Capability::ReadOnly, cx);
                     });
-                    let buffer =
-                        cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title.into()));
+                    let buffer = cx
+                        .new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title.to_string()));
                     workspace.update_in(cx, |workspace, window, cx| {
                         workspace.add_item_to_active_pane(
                             Box::new(cx.new(|cx| {
@@ -3272,7 +3368,7 @@ fn open_bundled_file(
                                 );
                                 editor.set_read_only(true);
                                 editor.set_should_serialize(false, cx);
-                                editor.set_breadcrumb_header(title.into());
+                                editor.set_breadcrumb_header(title.to_string());
                                 editor
                             })),
                             None,
