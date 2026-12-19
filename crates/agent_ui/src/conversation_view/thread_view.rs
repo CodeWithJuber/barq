@@ -14287,7 +14287,15 @@ impl ThreadView {
         let message_editor = self.message_editor.clone();
         barq_home::render_agent_empty_state(&state, has_project, move |task, window, cx| {
             // Insert at the cursor so a draft the user already typed is never discarded.
-            message_editor.update(cx, |editor, cx| editor.insert_text(task, window, cx));
+            message_editor.update(cx, |editor, cx| {
+                // Without a separator a second click fuses the sentences ("plan.Explain").
+                let text = if editor.is_empty(cx) {
+                    task.to_string()
+                } else {
+                    format!("\n{task}")
+                };
+                editor.insert_text(&text, window, cx);
+            });
         })
     }
 }
