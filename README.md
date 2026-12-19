@@ -1,6 +1,3 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
 # Barq
 
 Barq is a Rust + GPUI agentic coding IDE built on [Zed](https://github.com/zed-industries/zed), unifying the `CodeWithJuber` verification and memory stack in isolated `crates/barq_*` workspace crates:
