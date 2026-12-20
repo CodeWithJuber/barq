@@ -2206,6 +2206,9 @@ impl ConversationView {
                 activity_duration,
                 stop_reason,
             } => {
+                // The daemon appends the turn's cost to the spend ledger before it answers the
+                // prompt, so the cards can read the new daily total as soon as the turn stops.
+                barq_ui::refresh_budget_meter(cx);
                 if thread.read(cx).uses_reported_activity()
                     && let Some(active) = self.thread_view(&session_id)
                 {

@@ -217,6 +217,16 @@ impl BudgetCaps {
         })
     }
 
+    /// The environment variables the daemon reads its caps from, so every caller that launches
+    /// the daemon formats them the same way.
+    pub fn env_pairs(&self) -> [(&'static str, String); 3] {
+        [
+            ("BARQ_BUDGET_TASK_USD", format!("{:.2}", self.task_usd)),
+            ("BARQ_BUDGET_DAILY_USD", format!("{:.2}", self.daily_usd)),
+            ("BARQ_BUDGET_ALERT_PERCENT", self.alert_percent.to_string()),
+        ]
+    }
+
     /// Fills unset values from the defaults, then validates the whole set.
     pub fn from_optional(
         task_usd: Option<f64>,

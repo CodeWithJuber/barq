@@ -407,6 +407,74 @@ pub fn refresh_mizan_status(cx: &mut gpui::App) {
     .detach();
 }
 
+/// Mirrors the configured caps into the shared cockpit state. Takes the raw settings values and
+/// applies the same fill-and-validate rule the agent daemon's launcher uses; invalid caps become
+/// `None`, which the daemon reads as its own defaults. Returns `true` when they changed, so the
+/// caller knows the meter is due a refresh.
+pub fn sync_budget_caps(
+    cx: &mut gpui::App,
+    task_usd: Option<f32>,
+    daily_usd: Option<f32>,
+    alert_percent: Option<u32>,
+) -> bool {
+    let caps = barq_router::BudgetCaps::from_optional(
+        task_usd.map(f64::from),
+        daily_usd.map(f64::from),
+        alert_percent.and_then(|percent| u8::try_from(percent).ok()),
+    )
+    .ok();
+    ensure_global_state(cx);
+    if cx.global::<BarqUiGlobalState>().cockpit.budget_caps == caps {
+        return false;
+    }
+    update_global_state(cx, |state| state.cockpit.budget_caps = caps);
+    true
+}
+
+/// Newest refresh wins: a slow read started before a settings change must not overwrite a newer one.
+static BUDGET_REFRESH_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const BUDGET_REFRESH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Reads the configured caps and today's spend from `barq-daemon budget-status` and stores only
+/// the meter in the shared cockpit state, which is what the welcome page and the Mizan panel's
+/// "Budget cap" cards render. A failed read leaves the last figures in place and says so in the
+/// Cockpit's status line rather than showing zeros.
+pub fn refresh_budget_meter(cx: &mut gpui::App) {
+    use std::sync::atomic::Ordering;
+    ensure_global_state(cx);
+    let generation = BUDGET_REFRESH_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let caps = cx.global::<BarqUiGlobalState>().cockpit.budget_caps;
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(BUDGET_REFRESH_DEBOUNCE)
+            .await;
+        if BUDGET_REFRESH_GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let result = cx
+            .background_spawn(async move {
+                block_on_daemon(async move {
+                    BarqDaemonClient::discover().fetch_budget_status(caps).await
+                })
+            })
+            .await;
+        cx.update(|cx| {
+            if BUDGET_REFRESH_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            update_global_state(cx, |state| match &result {
+                Ok(status) => state.cockpit.apply_budget_status(status),
+                Err(error) => {
+                    state.cockpit.last_refresh_status =
+                        Some(format!("budget refresh error: {error}"));
+                }
+            });
+        });
+    })
+    .detach();
+}
+
 /// Clone of the shared cockpit state for read-only rendering outside this crate.
 pub fn cockpit_state(cx: &gpui::App) -> CockpitState {
     if !cx.has_global::<BarqUiGlobalState>() {

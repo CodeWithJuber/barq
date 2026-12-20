@@ -816,8 +816,14 @@ pub fn sync_barq_settings(cx: &mut App) {
             .as_str()
             .to_string(),
     };
+    let budget_task_usd = pick(user, defaults, |barq| barq.budget_task_usd);
+    let budget_daily_usd = pick(user, defaults, |barq| barq.budget_daily_usd);
+    let budget_alert_percent = pick(user, defaults, |barq| barq.budget_alert_percent);
     if barq_ui::sync_mizan_settings(cx, snapshot) {
         barq_ui::refresh_mizan_status(cx);
+    }
+    if barq_ui::sync_budget_caps(cx, budget_task_usd, budget_daily_usd, budget_alert_percent) {
+        barq_ui::refresh_budget_meter(cx);
     }
 }
 
