@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use barq_harness::contract::{Contract, Gate, GateKind};
 use barq_harness::evidence::{Evidence, GateRun, Outcome};
 use barq_sandbox::is_secret_env_name;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -201,14 +201,42 @@ pub fn load_evidence(repo_root: &Path) -> Result<Option<Evidence>> {
         .with_context(|| format!("{EVIDENCE_PATH} is not valid gate evidence"))
 }
 
+/// A repo can ship `.barq/` entries of its own, so nothing here follows a link: both directories
+/// must be real directories, and the temp file is created exclusively (`create_new` is O_EXCL, which
+/// fails on a planted symlink instead of writing through it). `rename` replaces a link at the final
+/// path rather than following it.
 fn save_evidence(repo_root: &Path, evidence: &Evidence) -> Result<()> {
     let path = evidence_file(repo_root);
     let dir = path.parent().context("evidence path has no parent")?;
-    fs::create_dir_all(dir).context("could not create the evidence directory")?;
-    let temp = dir.join("contract-gates.json.tmp");
-    fs::write(&temp, serde_json::to_vec_pretty(evidence)?)
-        .context("could not write the gate evidence file")?;
+    ensure_real_dir(&repo_root.join(".barq"))?;
+    ensure_real_dir(dir)?;
+    let temp = dir.join(format!(".contract-gates.{}.tmp", std::process::id()));
+    // A leftover from a crashed run; removing a symlink here removes the link, not its target.
+    let _ = fs::remove_file(&temp);
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .and_then(|mut file| file.write_all(&serde_json::to_vec_pretty(evidence)?));
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(err).context("could not write the gate evidence file");
+    }
     fs::rename(&temp, &path).context("could not replace the gate evidence file")
+}
+
+fn ensure_real_dir(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => bail!(
+            "{} is not a real directory (links are not followed)",
+            dir.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(dir).with_context(|| format!("could not create {}", dir.display()))
+        }
+        Err(err) => Err(err).with_context(|| format!("could not inspect {}", dir.display())),
+    }
 }
 
 #[cfg(test)]
@@ -382,5 +410,45 @@ mod tests {
                 .to_string()
                 .contains("not a regular file")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_planted_symlink_at_the_temp_path_is_not_written_through() {
+        let outside = TempDir::new().expect("outside");
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "keep me").expect("victim");
+        let repo = TempDir::new().expect("repo");
+        let dir = repo.path().join(".barq/evidence");
+        fs::create_dir_all(&dir).expect("dir");
+        let temp = dir.join(format!(".contract-gates.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &temp).expect("plant");
+
+        run_gates(repo.path(), &contract(PASS_FAIL_HUMAN), None)
+            .await
+            .expect("runs");
+
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "keep me");
+        assert!(load_evidence(repo.path()).expect("loads").is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_evidence_directory_is_refused() {
+        let outside = TempDir::new().expect("outside");
+        let repo = TempDir::new().expect("repo");
+        fs::create_dir_all(repo.path().join(".barq")).expect("dir");
+        std::os::unix::fs::symlink(outside.path(), repo.path().join(".barq/evidence"))
+            .expect("plant");
+
+        let result = run_gates(repo.path(), &contract(PASS_FAIL_HUMAN), None).await;
+
+        assert!(
+            result
+                .expect_err("refused")
+                .to_string()
+                .contains("not a real directory")
+        );
+        assert_eq!(fs::read_dir(outside.path()).expect("outside").count(), 0);
     }
 }
