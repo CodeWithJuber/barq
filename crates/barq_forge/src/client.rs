@@ -506,6 +506,21 @@ pub fn parse_doctor_json_value(
     })
 }
 
+/// Version of the ForgeKit bundled with this build, from its `VERSION` file. A file read only: no
+/// Node, no subprocess and no workspace consent, so it is known before the doctor has ever run.
+/// Resolved once; `None` when no bundle is found or its manifest does not parse.
+pub fn bundled_forgekit_version() -> Option<String> {
+    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let dir = resolve_bundled_forgekit_dir(None)?;
+            ForgeVersionManifest::parse_from_dir(&dir)
+                .ok()
+                .map(|manifest| manifest.version)
+        })
+        .clone()
+}
+
 pub fn resolve_bundled_forgekit_dir(explicit_resource_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = explicit_resource_dir {
         return (dir.join("VERSION").is_file() && dir.join("src").join("cli.js").is_file())

@@ -1600,7 +1600,11 @@ impl Render for BarqCockpitView {
         }
 
         if let Some(forge_card) = &self.state.forge_onboarding {
-            let forgekit_label = match forge_card.forgekit_version.as_deref() {
+            let forgekit_label = match forge_card
+                .forgekit_version
+                .clone()
+                .or_else(barq_forge::bundled_forgekit_version)
+            {
                 Some(version) => format!("ForgeKit v{version}"),
                 None => "ForgeKit (version unknown)".to_string(),
             };

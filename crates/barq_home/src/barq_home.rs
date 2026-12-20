@@ -170,7 +170,10 @@ pub fn forge_row(state: &CockpitState, has_project: bool) -> StatusRow {
         label: "ForgeKit",
         headline,
         detail: Some(
-            match onboarding.and_then(|card| card.forgekit_version.as_deref()) {
+            match onboarding
+                .and_then(|card| card.forgekit_version.clone())
+                .or_else(barq_forge::bundled_forgekit_version)
+            {
                 Some(version) => format!("v{version} · {}", counts(&summary)),
                 None => counts(&summary),
             },
@@ -692,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn forge_row_shows_the_version_the_doctor_reported_and_never_a_made_up_one() {
+    fn forge_row_shows_the_doctor_version_then_the_bundle_version_and_never_a_made_up_one() {
         let mut state = CockpitState::default();
         assert_eq!(forge_row(&state, true).label, "ForgeKit");
 
@@ -703,9 +706,16 @@ mod tests {
         let known = forge_row(&state, true).detail.expect("detail");
         assert!(known.starts_with("v9.9.9 · "), "{known}");
 
+        // No doctor report yet (fresh profile, no `.forge/`): the bundle's own VERSION is shown.
+        let bundled = barq_forge::bundled_forgekit_version()
+            .expect("the bundled ForgeKit resolves from the source tree");
         state.forge_onboarding = Some(barq_ui::ForgeOnboardingCardState::default());
-        let unknown = forge_row(&state, true).detail.expect("detail");
-        assert!(!unknown.starts_with('v'), "{unknown}");
+        let fallback = forge_row(&state, true).detail.expect("detail");
+        assert!(
+            fallback.starts_with(&format!("v{bundled} · ")),
+            "{fallback}"
+        );
+        assert!(!fallback.contains("9.9.9"));
     }
 
     #[test]

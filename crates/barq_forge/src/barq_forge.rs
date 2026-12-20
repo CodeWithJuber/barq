@@ -11,9 +11,9 @@ pub use barq_bridge::{DestructiveGateResult, DestructiveRiskCategory, evaluate_d
 pub use catalog::{ForgeCatalog, ForgeCatalogEntry, discover_forge_catalog};
 pub use client::{
     ForgeBinaryResolution, ForgeClient, ForgeDiscoveryOptions, ForgeDoctorItem, ForgeDoctorReport,
-    ForgeInitSyncReport, ForgeVersionManifest, MANAGED_NODE_VERSION, compute_directory_sha256,
-    managed_node_binary_candidates, parse_doctor_json_value, resolve_bundled_forgekit_dir,
-    resolve_node_binary,
+    ForgeInitSyncReport, ForgeVersionManifest, MANAGED_NODE_VERSION, bundled_forgekit_version,
+    compute_directory_sha256, managed_node_binary_candidates, parse_doctor_json_value,
+    resolve_bundled_forgekit_dir, resolve_node_binary,
 };
 pub use cortex::{
     CortexProbeSummary, CortexToolSummary, FORGE_CORTEX_SERVER_ID, ToolApprovalPolicy,
@@ -54,6 +54,16 @@ mod tests {
 
     fn resolve_test_node() -> PathBuf {
         resolve_node_binary(None, true).expect("Node >=22 must be available in test environment")
+    }
+
+    #[test]
+    fn bundled_version_is_read_from_the_bundle_without_node() {
+        let on_disk = ForgeVersionManifest::parse_from_dir(&repo_forgekit_dir())
+            .expect("bundled VERSION parses");
+        assert_eq!(
+            bundled_forgekit_version().as_deref(),
+            Some(on_disk.version.as_str())
+        );
     }
 
     #[test]
