@@ -341,6 +341,13 @@ impl HardBudgetBreaker {
         Ok(())
     }
 
+    /// Charge a cost already known in USD, e.g. an estimate while a provider reports no usage.
+    pub fn record_cost(&mut self, cost_usd: f64) {
+        self.task_spent_usd += cost_usd;
+        self.daily_spent_usd += cost_usd;
+        self.turns_recorded += 1;
+    }
+
     pub fn record_usage(&mut self, provider: ProviderKind, usage: &TurnUsage) -> f64 {
         let cost = estimate_turn_cost_usd(provider, usage);
         self.task_spent_usd += cost;

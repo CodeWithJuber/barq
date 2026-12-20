@@ -1068,6 +1068,7 @@ impl AcpServer {
                     return self.write_mizan_rpc_error(writer, request_id, &err).await;
                 }
                 EitherStreamOrInbound::Stream(Ok(None)) => {
+                    self.charge_mizan_turn(&estimate);
                     self.record_turn_provenance_and_persist(session_key, repo_root, mode);
                     return write_result(
                         writer,
@@ -1409,6 +1410,7 @@ impl AcpServer {
                             Some("cancelled") => acp::StopReason::Cancelled,
                             _ => acp::StopReason::EndTurn,
                         };
+                        self.charge_mizan_turn(&estimate);
                         if matches!(reason, acp::StopReason::EndTurn) {
                             self.record_turn_provenance_and_persist(session_key, repo_root, mode);
                         }
@@ -2385,6 +2387,13 @@ impl AcpServer {
         if let Err(err) = SessionSnapshotStore::for_repo(repo_root).save(&snapshot) {
             tracing::warn!(%err, "failed persisting session snapshot");
         }
+    }
+
+    /// Mizan reports no usage yet, so a turn that ran to its end is charged at the pre-send
+    /// upper bound. shortcut: an estimate, not a bill; swap in real figures once `done` carries
+    /// them. Erring toward stopping is the safe direction for a spend cap.
+    fn charge_mizan_turn(&mut self, estimate: &barq_router::PreRunCostEstimate) {
+        self.budget_breaker.record_cost(estimate.max_usd);
     }
 
     fn record_turn_provenance_and_persist(
@@ -3815,6 +3824,137 @@ mod tests {
                 DEFAULT_STATE_MAX_BYTES,
             )
             .expect("write handoff");
+    }
+
+    /// A mock Mizan that answers every connection with `sse` and counts how many it saw.
+    /// It stops listening 1.5 s after the last connection, so a turn that must NOT dispatch
+    /// shows up as an extra hit.
+    async fn mock_mizan_answering(
+        sse: &'static str,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mizan");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let task = tokio::spawn(async move {
+            while let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(1500), listener.accept())
+                    .await
+            {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut socket).await;
+                let _ = socket.write_all(sse.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (url, hits, task)
+    }
+
+    fn mizan_server_for(repo: &Path, url: &str) -> AcpServer {
+        let vault = LocalVaultFallback::open(repo.join("vault.json"), "pw-test");
+        VerifiedCredentialStore::new(vault.clone())
+            .store_and_verify("barq", "mizan_api_key", "mzn_test_key")
+            .expect("store mock key");
+        let mut config = BridgeConfig::default_for_repo(repo);
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        config.mizan.enabled = true;
+        config.mizan.server_url = Some(url.to_string());
+        AcpServer::new(config)
+            .expect("acp server")
+            .with_local_vault(vault)
+    }
+
+    async fn send_mizan_prompt(server: &mut AcpServer, text: &str) -> String {
+        let request = format!(
+            "{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/prompt",
+                "params": acp::PromptRequest::new("s-spend", vec![text.into()]),
+            })
+        );
+        let mut out = Vec::new();
+        server
+            .serve(BufReader::new(request.as_bytes()), &mut out)
+            .await
+            .expect("serve");
+        String::from_utf8(out).expect("utf8")
+    }
+
+    const MIZAN_DONE_SSE: &str = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "data: {\"delta\":\"ok\"}\n\n",
+        "event: done\ndata: {\"stop_reason\":\"end_turn\"}\n\n"
+    );
+
+    #[tokio::test]
+    async fn a_finished_mizan_turn_is_charged_and_the_cap_then_stops_the_next_one() {
+        let repo = TempDir::new().expect("repo");
+        let (url, hits, mock) = mock_mizan_answering(MIZAN_DONE_SSE).await;
+        let mut server = mizan_server_for(repo.path(), &url);
+        assert_eq!(server.budget_breaker.task_spent_usd, 0.0);
+
+        send_mizan_prompt(&mut server, "first").await;
+        let spent = server.budget_breaker.task_spent_usd;
+        assert!(
+            spent > 0.0,
+            "a finished Mizan turn must reach the budget card"
+        );
+        assert_eq!(server.budget_breaker.daily_spent_usd, spent);
+        assert_eq!(server.budget_breaker.turns_recorded, 1);
+
+        // Room for one more estimate would need 2x; give it 1.5x so the second turn must be refused.
+        server.budget_breaker.per_task_limit_usd = spent * 1.5;
+        let second = send_mizan_prompt(&mut server, "second").await;
+        mock.await.expect("mock mizan done");
+        assert!(second.contains("budget_exceeded"), "{second}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            server.budget_breaker.task_spent_usd, spent,
+            "a refused turn costs nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mizan_stream_that_closes_without_a_done_frame_is_still_charged() {
+        let repo = TempDir::new().expect("repo");
+        let (url, _hits, mock) = mock_mizan_answering(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"delta\":\"ok\"}\n\n"
+        ))
+        .await;
+        let mut server = mizan_server_for(repo.path(), &url);
+
+        send_mizan_prompt(&mut server, "first").await;
+        mock.await.expect("mock mizan done");
+        assert!(server.budget_breaker.task_spent_usd > 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_mizan_stream_that_errors_is_not_charged() {
+        let repo = TempDir::new().expect("repo");
+        let (url, hits, mock) = mock_mizan_answering(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "event: error\ndata: {\"message\":\"model unavailable\"}\n\n"
+        ))
+        .await;
+        let mut server = mizan_server_for(repo.path(), &url);
+
+        send_mizan_prompt(&mut server, "first").await;
+        mock.await.expect("mock mizan done");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server.budget_breaker.task_spent_usd, 0.0);
+        assert_eq!(server.budget_breaker.turns_recorded, 0);
     }
 
     #[tokio::test]
