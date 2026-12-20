@@ -218,6 +218,16 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use tempfile::TempDir;
 
+    /// A script written a moment ago can take seconds to start on a loaded macOS runner (the OS
+    /// checks a new executable before its first run); two CI runs hit the 5 s default that way.
+    /// These tests check what the client does with the script's output, not how fast it starts, so
+    /// they get a generous limit. Only the timeout test keeps a tight one.
+    fn client_for(script_path: &std::path::Path) -> BarqDaemonClient {
+        let mut client = BarqDaemonClient::with_binary(script_path);
+        client.timeout_ms = 60_000;
+        client
+    }
+
     #[tokio::test]
     async fn slow_daemon_times_out_and_is_killed() {
         let temp_dir = TempDir::new().expect("create temp dir");
@@ -244,7 +254,7 @@ mod tests {
         std::fs::write(&script_path, "#!/bin/sh\necho boom >&2\nexit 3\n").expect("write script");
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
             .expect("chmod script");
-        let error = BarqDaemonClient::with_binary(&script_path)
+        let error = client_for(&script_path)
             .fetch_mizan_status(true, "https://example.com", "ask")
             .await
             .expect_err("non-zero exit must fail");
@@ -293,7 +303,7 @@ EOF
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script_path, permissions).expect("chmod +x mock script");
 
-        let client = BarqDaemonClient::with_binary(&script_path);
+        let client = client_for(&script_path);
         let snapshot = client
             .fetch_cockpit_snapshot(temp_dir.path())
             .await
@@ -367,7 +377,7 @@ esac
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script_path, permissions).expect("chmod +x mock script");
 
-        let client = BarqDaemonClient::with_binary(&script_path);
+        let client = client_for(&script_path);
 
         let merged = client
             .merge_worktree(temp_dir.path(), "wt-42")
