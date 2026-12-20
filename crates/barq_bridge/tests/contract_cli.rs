@@ -21,6 +21,8 @@ async fn daemon(repo: &Path, args: &[&str]) -> Output {
         .arg(repo)
         .arg("contract")
         .args(args)
+        // Never the developer's terminal: `sign` must see "no terminal" even under `cargo test`.
+        .stdin(std::process::Stdio::null())
         .output()
         .await
         .expect("run barq-daemon")
@@ -143,6 +145,7 @@ async fn a_gate_does_not_inherit_the_developers_secret_looking_variables() {
         .arg(repo.path())
         .args(["contract", "run", "--json"])
         .env("GITHUB_TOKEN", "do-not-leak")
+        .stdin(std::process::Stdio::null())
         .output()
         .await
         .expect("run barq-daemon");
@@ -150,5 +153,46 @@ async fn a_gate_does_not_inherit_the_developers_secret_looking_variables() {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn sign_refuses_without_an_interactive_terminal_and_writes_nothing() {
+    let repo = repo_with(CONTRACT);
+    let output = daemon(repo.path(), &["sign", "--gate", "G-3", "--by", "Juber"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
+    assert!(!repo.path().join(".barq/evidence/signoffs.json").exists());
+    let status = json(&daemon(repo.path(), &["status", "--json"]).await);
+    assert_eq!(
+        status["verdict"]["human_pending"],
+        serde_json::json!(["G-3"])
+    );
+}
+
+#[tokio::test]
+async fn status_counts_a_signature_for_this_contract_and_ignores_it_after_an_edit() {
+    let repo = repo_with(CONTRACT);
+    // Written the way sign_gate stores it; the terminal-only command is covered by the refusal test.
+    let contract = barq_harness::contract::load(repo.path())
+        .expect("loads")
+        .expect("present");
+    barq_bridge::contract_gates::sign_gate(repo.path(), &contract, "G-3", "Juber", None)
+        .expect("signs");
+
+    let signed = json(&daemon(repo.path(), &["status", "--json"]).await);
+    assert_eq!(signed["verdict"]["signed"], serde_json::json!(["G-3"]));
+    assert_eq!(signed["verdict"]["human_pending"], serde_json::json!([]));
+
+    fs::write(
+        repo.path().join(".barq/contract.yaml"),
+        CONTRACT.replace("Is the risk acceptable?", "Is the risk really acceptable?"),
+    )
+    .expect("edit");
+    let voided = json(&daemon(repo.path(), &["status", "--json"]).await);
+    assert_eq!(voided["verdict"]["stale_signoffs"], true);
+    assert_eq!(
+        voided["verdict"]["human_pending"],
+        serde_json::json!(["G-3"])
     );
 }

@@ -7,17 +7,19 @@
 
 use anyhow::{Context, Result, bail};
 use barq_harness::contract::{Contract, Gate, GateKind};
-use barq_harness::evidence::{Evidence, GateRun, Outcome};
+use barq_harness::evidence::{Evidence, GateRun, Outcome, Signoffs};
 use barq_sandbox::is_secret_env_name;
+use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::time::timeout;
 
 pub const EVIDENCE_PATH: &str = ".barq/evidence/contract-gates.json";
+pub const SIGNOFFS_PATH: &str = ".barq/evidence/signoffs.json";
 const DEFAULT_GATE_TIMEOUT_SECS: u64 = 300;
 const MAX_GATE_TIMEOUT_SECS: u64 = 3600;
 const MAX_EVIDENCE_BYTES: u64 = 256 * 1024;
@@ -175,54 +177,90 @@ fn output_tail(stdout: &[u8], stderr: &[u8]) -> String {
     tail[start..].to_string()
 }
 
-fn evidence_file(repo_root: &Path) -> PathBuf {
-    repo_root.join(EVIDENCE_PATH)
-}
-
 /// `Ok(None)` when no gate has been run. A file that exists but cannot be read or parsed is an
 /// error: it must not quietly turn into "nothing has run".
 pub fn load_evidence(repo_root: &Path) -> Result<Option<Evidence>> {
-    let path = evidence_file(repo_root);
+    load_record(repo_root, EVIDENCE_PATH)
+}
+
+/// `Ok(None)` when nobody has signed. An unreadable file is an error, never "nobody signed".
+pub fn load_signoffs(repo_root: &Path) -> Result<Option<Signoffs>> {
+    load_record(repo_root, SIGNOFFS_PATH)
+}
+
+fn save_evidence(repo_root: &Path, evidence: &Evidence) -> Result<()> {
+    save_record(repo_root, EVIDENCE_PATH, evidence)
+}
+
+/// Records `signer`'s decision on one human gate of `contract`. Whether a person is really
+/// there (a terminal, a typed "yes") is the caller's job; this only validates and stores.
+pub fn sign_gate(
+    repo_root: &Path,
+    contract: &Contract,
+    gate: &str,
+    signer: &str,
+    note: Option<&str>,
+) -> Result<Signoffs> {
+    let signed_at =
+        chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
+    let signoffs = Signoffs::signed(
+        load_signoffs(repo_root)?,
+        contract,
+        gate,
+        signer,
+        note,
+        signed_at,
+    )?;
+    save_record(repo_root, SIGNOFFS_PATH, &signoffs)?;
+    Ok(signoffs)
+}
+
+fn load_record<T: DeserializeOwned>(repo_root: &Path, relative: &str) -> Result<Option<T>> {
+    let path = repo_root.join(relative);
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => bail!("{EVIDENCE_PATH} is not a regular file"),
+        Ok(_) => bail!("{relative} is not a regular file"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).context("could not inspect the gate evidence file"),
+        Err(err) => return Err(err).with_context(|| format!("could not inspect {relative}")),
     }
     let mut text = String::new();
     File::open(&path)
         .and_then(|file| file.take(MAX_EVIDENCE_BYTES + 1).read_to_string(&mut text))
-        .context("could not read the gate evidence file")?;
+        .with_context(|| format!("could not read {relative}"))?;
     if text.len() as u64 > MAX_EVIDENCE_BYTES {
-        bail!("{EVIDENCE_PATH} is larger than {MAX_EVIDENCE_BYTES} bytes");
+        bail!("{relative} is larger than {MAX_EVIDENCE_BYTES} bytes");
     }
     serde_json::from_str(&text)
         .map(Some)
-        .with_context(|| format!("{EVIDENCE_PATH} is not valid gate evidence"))
+        .with_context(|| format!("{relative} is not valid"))
 }
 
 /// A repo can ship `.barq/` entries of its own, so nothing here follows a link: both directories
 /// must be real directories, and the temp file is created exclusively (`create_new` is O_EXCL, which
 /// fails on a planted symlink instead of writing through it). `rename` replaces a link at the final
 /// path rather than following it.
-fn save_evidence(repo_root: &Path, evidence: &Evidence) -> Result<()> {
-    let path = evidence_file(repo_root);
-    let dir = path.parent().context("evidence path has no parent")?;
+fn save_record<T: Serialize>(repo_root: &Path, relative: &str, value: &T) -> Result<()> {
+    let path = repo_root.join(relative);
+    let dir = path.parent().context("record path has no parent")?;
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("record");
     ensure_real_dir(&repo_root.join(".barq"))?;
     ensure_real_dir(dir)?;
-    let temp = dir.join(format!(".contract-gates.{}.tmp", std::process::id()));
+    let temp = dir.join(format!(".{stem}.{}.tmp", std::process::id()));
     // A leftover from a crashed run; removing a symlink here removes the link, not its target.
     let _ = fs::remove_file(&temp);
     let written = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp)
-        .and_then(|mut file| file.write_all(&serde_json::to_vec_pretty(evidence)?));
+        .and_then(|mut file| file.write_all(&serde_json::to_vec_pretty(value)?));
     if let Err(err) = written {
         let _ = fs::remove_file(&temp);
-        return Err(err).context("could not write the gate evidence file");
+        return Err(err).with_context(|| format!("could not write {relative}"));
     }
-    fs::rename(&temp, &path).context("could not replace the gate evidence file")
+    fs::rename(&temp, &path).with_context(|| format!("could not replace {relative}"))
 }
 
 fn ensure_real_dir(dir: &Path) -> Result<()> {
@@ -450,5 +488,44 @@ mod tests {
                 .contains("not a real directory")
         );
         assert_eq!(fs::read_dir(outside.path()).expect("outside").count(), 0);
+    }
+
+    #[test]
+    fn a_signature_is_stored_for_this_contract_and_survives_a_reload() {
+        let repo = TempDir::new().expect("repo");
+        let contract = contract(PASS_FAIL_HUMAN);
+        let stored = sign_gate(repo.path(), &contract, "G-3", "Juber", Some("ok")).expect("signs");
+        assert_eq!(
+            load_signoffs(repo.path()).expect("loads"),
+            Some(stored.clone())
+        );
+        assert_eq!(stored.contract_hash, contract.hash());
+        assert!(
+            load_evidence(repo.path()).expect("loads").is_none(),
+            "signing is not a gate run"
+        );
+    }
+
+    #[test]
+    fn a_refused_signature_writes_nothing() {
+        let repo = TempDir::new().expect("repo");
+        let contract = contract(PASS_FAIL_HUMAN);
+        for (gate, signer) in [("G-1", "me"), ("G-9", "me"), ("G-3", "  ")] {
+            assert!(
+                sign_gate(repo.path(), &contract, gate, signer, None).is_err(),
+                "{gate}"
+            );
+        }
+        assert!(!repo.path().join(SIGNOFFS_PATH).exists());
+    }
+
+    #[test]
+    fn unreadable_signoffs_are_an_error_not_nobody_signed() {
+        let repo = TempDir::new().expect("repo");
+        fs::create_dir_all(repo.path().join(".barq/evidence")).expect("dir");
+        fs::write(repo.path().join(SIGNOFFS_PATH), "{ nope").expect("write");
+        assert!(load_signoffs(repo.path()).is_err());
+        let blocked = sign_gate(repo.path(), &contract(PASS_FAIL_HUMAN), "G-3", "me", None);
+        assert!(blocked.is_err(), "must not overwrite a file it cannot read");
     }
 }

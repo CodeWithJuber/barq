@@ -7,6 +7,7 @@ use barq_bridge::{
     run_verify_ledger,
 };
 use barq_codegraph::{CodeGraph, CompressionLevel};
+use barq_harness::contract::flat;
 use barq_memory::{BarqMemory, DEFAULT_STATE_MAX_BYTES};
 use barq_router::{AsyncOsKeychain, CacheAuditor, HardBudgetBreaker, RouterError};
 use barq_sandbox::{HostFilesystemLocation, SandboxPolicy, probe_sandbox_support, run_sandboxed};
@@ -239,6 +240,19 @@ enum ContractAction {
         #[arg(long)]
         json: bool,
     },
+    /// Record that a person decided a human gate. Needs an interactive terminal and a typed
+    /// "yes"; any edit to the contract voids the signature.
+    Sign {
+        #[arg(long)]
+        gate: String,
+        /// Your name, as you want it recorded. Not checked against any identity.
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn load_required_contract(repo_root: &Path) -> Result<barq_harness::contract::Contract> {
@@ -247,20 +261,22 @@ fn load_required_contract(repo_root: &Path) -> Result<barq_harness::contract::Co
 }
 
 fn print_verdict(verdict: &barq_harness::evidence::Verdict) {
+    // Gate ids come from the contract file; flat() keeps a hostile one from repainting the terminal.
     let list = |ids: &[String]| {
         if ids.is_empty() {
             "-".to_string()
         } else {
-            ids.join(", ")
+            ids.iter().map(|id| flat(id)).collect::<Vec<_>>().join(", ")
         }
     };
     println!("  passed:        {}", list(&verdict.passed));
     println!("  failed:        {}", list(&verdict.failed));
     println!("  not run:       {}", list(&verdict.not_run));
-    println!(
-        "  human pending: {} (Barq cannot record a sign-off yet)",
-        list(&verdict.human_pending)
-    );
+    println!("  human signed:  {}", list(&verdict.signed));
+    println!("  human pending: {}", list(&verdict.human_pending));
+    if verdict.stale_signoffs {
+        println!("  note: stored sign-offs were made against an earlier contract and were ignored");
+    }
     if verdict.stale_evidence {
         println!("  note: stored evidence was made against an earlier contract and was ignored");
     }
@@ -270,8 +286,83 @@ fn print_verdict(verdict: &barq_harness::evidence::Verdict) {
     );
 }
 
+fn current_verdict(
+    repo_root: &Path,
+    contract: &barq_harness::contract::Contract,
+    evidence: Option<&barq_harness::evidence::Evidence>,
+) -> Result<barq_harness::evidence::Verdict> {
+    let signoffs = barq_bridge::contract_gates::load_signoffs(repo_root)?;
+    Ok(barq_harness::evidence::evaluate(contract, evidence)
+        .with_signoffs(contract, signoffs.as_ref()))
+}
+
+/// Not a security boundary: a script can allocate a terminal or write the file. It keeps an
+/// agent's shell, which has no terminal, from signing through the normal command by accident.
+fn confirm_sign_off(
+    contract: &barq_harness::contract::Contract,
+    gate: &barq_harness::contract::Gate,
+    signer: &str,
+) -> Result<()> {
+    eprintln!(
+        "Sign off on contract {} ({}), hash {}",
+        flat(&contract.requirement),
+        flat(&contract.title),
+        &contract.hash()[..12]
+    );
+    eprintln!(
+        "  gate {}, owner {}: {}",
+        flat(&gate.id),
+        flat(gate.owner.as_deref().unwrap_or("-")),
+        flat(gate.question.as_deref().unwrap_or("-"))
+    );
+    eprintln!("  signing as: {}", flat(signer));
+    eprint!("Type 'yes' to record that you decided this: ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    anyhow::ensure!(answer.trim() == "yes", "not signed");
+    Ok(())
+}
+
+fn handle_contract_sign(
+    repo_root: &Path,
+    contract: &barq_harness::contract::Contract,
+    gate_id: &str,
+    signer: &str,
+    note: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    use std::io::IsTerminal;
+    anyhow::ensure!(
+        std::io::stdin().is_terminal(),
+        "a sign-off records that a person decided, so it needs an interactive terminal; run `barq-daemon contract sign` yourself in a terminal"
+    );
+    // A missing or machine gate is left to sign_gate, which names the problem.
+    let human_gate = contract
+        .acceptance_gates
+        .iter()
+        .find(|gate| gate.id == gate_id && gate.kind == barq_harness::contract::GateKind::Human);
+    if let Some(gate) = human_gate {
+        confirm_sign_off(contract, gate, signer)?;
+    }
+    let signoffs =
+        barq_bridge::contract_gates::sign_gate(repo_root, contract, gate_id, signer, note)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "gate": gate_id, "contract_hash": signoffs.contract_hash })
+        );
+    } else {
+        println!(
+            "signed {} for contract hash {}",
+            flat(gate_id),
+            &signoffs.contract_hash[..12]
+        );
+    }
+    Ok(())
+}
+
 async fn handle_contract(repo_root: &Path, action: ContractAction) -> Result<()> {
-    use barq_harness::evidence::{Outcome, evaluate};
+    use barq_harness::evidence::Outcome;
     let contract = load_required_contract(repo_root)?;
     match action {
         ContractAction::Check { json } => {
@@ -293,14 +384,18 @@ async fn handle_contract(repo_root: &Path, action: ContractAction) -> Result<()>
                     })
                 );
             } else {
-                println!("contract {}: {}", contract.requirement, contract.title);
+                println!(
+                    "contract {}: {}",
+                    flat(&contract.requirement),
+                    flat(&contract.title)
+                );
                 println!("  {machine} machine gate(s), {human} human gate(s)");
                 println!("  hash {}", contract.hash());
             }
         }
         ContractAction::Status { json } => {
             let evidence = barq_bridge::contract_gates::load_evidence(repo_root)?;
-            let verdict = evaluate(&contract, evidence.as_ref());
+            let verdict = current_verdict(repo_root, &contract, evidence.as_ref())?;
             if json {
                 println!(
                     "{}",
@@ -312,15 +407,25 @@ async fn handle_contract(repo_root: &Path, action: ContractAction) -> Result<()>
                     }))?
                 );
             } else {
-                println!("contract {}: {}", contract.requirement, contract.title);
+                println!(
+                    "contract {}: {}",
+                    flat(&contract.requirement),
+                    flat(&contract.title)
+                );
                 print_verdict(&verdict);
             }
         }
+        ContractAction::Sign {
+            gate,
+            by,
+            note,
+            json,
+        } => handle_contract_sign(repo_root, &contract, &gate, &by, note.as_deref(), json)?,
         ContractAction::Run { gate, json } => {
             let report =
                 barq_bridge::contract_gates::run_gates(repo_root, &contract, gate.as_deref())
                     .await?;
-            let verdict = evaluate(&contract, Some(&report.evidence));
+            let verdict = current_verdict(repo_root, &contract, Some(&report.evidence))?;
             let all_passed = report.ran.iter().all(|run| run.outcome == Outcome::Passed);
             if json {
                 println!(
@@ -336,7 +441,10 @@ async fn handle_contract(repo_root: &Path, action: ContractAction) -> Result<()>
                 for run in &report.ran {
                     println!(
                         "{} {:?} (exit {:?}, {} ms)",
-                        run.gate, run.outcome, run.exit_code, run.duration_ms
+                        flat(&run.gate),
+                        run.outcome,
+                        run.exit_code,
+                        run.duration_ms
                     );
                 }
                 print_verdict(&verdict);
