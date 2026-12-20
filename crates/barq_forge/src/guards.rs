@@ -223,24 +223,14 @@ fn contains_aws_access_key(content: &str) -> bool {
 /// Validates target write paths stay inside the workspace root and avoid protected VCS/credential dirs.
 pub fn run_protect_paths(repo_root: &Path, target_path: &Path) -> GuardCheckResult {
     let normalized = target_path.to_string_lossy().replace('\\', "/");
-    let forbidden_segments = [
-        ".git/hooks",
-        ".git/config",
-        ".git/HEAD",
-        "/.ssh/",
-        "/.aws/",
-        "/etc/",
-    ];
-    for seg in forbidden_segments {
-        if normalized.contains(seg) || normalized == seg.trim_start_matches('/') {
-            return GuardCheckResult {
-                guard: GuardKind::ProtectPaths,
-                verdict: GuardVerdict::Block {
-                    reason: format!("write target '{}' hits protected path '{seg}'", normalized),
-                },
-                detail: normalized,
-            };
-        }
+    if let Some(seg) = barq_bridge::protected_segment_hit(&normalized) {
+        return GuardCheckResult {
+            guard: GuardKind::ProtectPaths,
+            verdict: GuardVerdict::Block {
+                reason: format!("write target '{}' hits protected path '{seg}'", normalized),
+            },
+            detail: normalized,
+        };
     }
 
     let candidate = if target_path.is_absolute() {

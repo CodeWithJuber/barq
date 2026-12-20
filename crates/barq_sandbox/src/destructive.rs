@@ -132,6 +132,32 @@ pub fn evaluate_destructive_gate(
     DestructiveGateResult::allow(tool_name)
 }
 
+/// Write targets ForgeKit's protect-paths guard refuses outright. `barq_forge` and the bridge's
+/// held-call gate both read this one list so the two cannot drift.
+pub const PROTECTED_WRITE_SEGMENTS: [&str; 6] = [
+    ".git/hooks",
+    ".git/config",
+    ".git/HEAD",
+    "/.ssh/",
+    "/.aws/",
+    "/etc/",
+];
+
+/// The protected segment a write target hits, if any. Compared as written, not resolved.
+pub fn protected_segment_hit(path: &str) -> Option<&'static str> {
+    let normalized = path.replace('\\', "/");
+    PROTECTED_WRITE_SEGMENTS
+        .into_iter()
+        .find(|seg| normalized.contains(seg) || normalized == seg.trim_start_matches('/'))
+}
+
+/// Paths a tool call names, read from the same input keys the destructive gate reads.
+pub fn write_target_paths(raw_input: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    collect_commands_and_paths(raw_input, None, &mut Vec::new(), &mut paths);
+    paths
+}
+
 fn is_write_or_delete_tool(tool_name: &str) -> bool {
     let lower = tool_name.to_ascii_lowercase();
     lower.contains("write")
@@ -428,5 +454,34 @@ mod tests {
             &json!({ "command": "cargo test -p barq_sandbox" }),
         );
         assert!(!safe_cmd.blocked);
+    }
+    #[test]
+    fn protected_segments_match_as_written_and_ordinary_paths_pass() {
+        assert_eq!(
+            protected_segment_hit(".git/hooks/pre-commit"),
+            Some(".git/hooks")
+        );
+        assert_eq!(
+            protected_segment_hit("a\\.git\\config"),
+            Some(".git/config")
+        );
+        assert_eq!(
+            protected_segment_hit("/home/dev/.ssh/id_rsa"),
+            Some("/.ssh/")
+        );
+        assert_eq!(protected_segment_hit("/etc/passwd"), Some("/etc/"));
+        assert_eq!(protected_segment_hit("src/main.rs"), None);
+    }
+
+    #[test]
+    fn write_target_paths_reads_path_keys_and_ignores_commands() {
+        let input = serde_json::json!({
+            "file_path": "src/a.rs",
+            "nested": {"destination": "b.txt"},
+            "command": "rm -rf build",
+        });
+        let mut paths = write_target_paths(&input);
+        paths.sort();
+        assert_eq!(paths, vec!["b.txt", "src/a.rs"]);
     }
 }

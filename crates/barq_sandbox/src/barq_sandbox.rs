@@ -5,7 +5,10 @@ pub mod path_guard;
 pub mod policy;
 pub mod runner;
 
-pub use destructive::{DestructiveGateResult, DestructiveRiskCategory, evaluate_destructive_gate};
+pub use destructive::{
+    DestructiveGateResult, DestructiveRiskCategory, PROTECTED_WRITE_SEGMENTS,
+    evaluate_destructive_gate, protected_segment_hit, write_target_paths,
+};
 pub use egress_proxy::{EgressProxyServer, SecretBroker};
 pub use error::SandboxError;
 pub use path_guard::HostFilesystemLocation;
