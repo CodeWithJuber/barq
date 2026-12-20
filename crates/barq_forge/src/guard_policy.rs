@@ -420,6 +420,43 @@ mod tests {
     }
 
     #[test]
+    fn a_protect_paths_guard_in_warn_mode_still_lets_the_secret_scan_run() {
+        let repo = planted_secret_repo();
+        let hook = PathBuf::from(".git/hooks/pre-commit");
+        let planted = std::fs::read_to_string(repo.path().join("leak.rs")).expect("read");
+        std::fs::create_dir_all(repo.path().join(".git/hooks")).expect("dirs");
+        std::fs::write(repo.path().join(&hook), planted).expect("write");
+        let run = |user: &[(&str, GuardMode)]| {
+            let policy = GuardPolicy::resolve(&registry(), &modes(user), None);
+            crate::guards::run_local_guard_sweep(repo.path(), std::slice::from_ref(&hook), &policy)
+        };
+
+        let enforced = run(&[]);
+        assert!(
+            enforced
+                .iter()
+                .any(|r| r.guard == GuardKind::ProtectPaths && r.is_blocked())
+        );
+        assert!(
+            !enforced.iter().any(|r| r.guard == GuardKind::SecretScan),
+            "a path that is refused outright is never scanned"
+        );
+
+        let relaxed = run(&[("protect-paths", GuardMode::Warn)]);
+        assert!(
+            !relaxed
+                .iter()
+                .any(|r| r.guard == GuardKind::ProtectPaths && r.is_blocked())
+        );
+        assert!(
+            relaxed
+                .iter()
+                .any(|r| r.guard == GuardKind::SecretScan && r.is_blocked()),
+            "the write is allowed, so the secret in it must still block"
+        );
+    }
+
+    #[test]
     fn sweep_in_warn_mode_reports_without_blocking() {
         let repo = planted_secret_repo();
         let results = sweep(repo.path(), &[("secret-redact", GuardMode::Warn)]);

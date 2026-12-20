@@ -322,9 +322,11 @@ pub fn run_local_guard_sweep(
     let mut results = Vec::new();
     for path in candidate_paths {
         if protect_paths {
-            let path_check = run_protect_paths(repo_root, path);
-            let blocked = path_check.is_blocked();
-            results.push(policy.apply(path_check));
+            // Short-circuit on the verdict after the policy: a protect-paths guard set to warn
+            // does not stop the write, so the secret scan must still look at the file.
+            let applied = policy.apply(run_protect_paths(repo_root, path));
+            let blocked = applied.is_blocked();
+            results.push(applied);
             if blocked {
                 continue;
             }
