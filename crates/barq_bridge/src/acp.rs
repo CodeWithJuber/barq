@@ -1170,7 +1170,7 @@ impl AcpServer {
                             title
                         };
                         let gate = protect_paths_gate(
-                            &destructive,
+                            repo_root,
                             arguments.as_ref().unwrap_or(&serde_json::Value::Null),
                             &self.config.harness.guard_modes,
                         );

@@ -143,12 +143,36 @@ pub const PROTECTED_WRITE_SEGMENTS: [&str; 6] = [
     "/etc/",
 ];
 
-/// The protected segment a write target hits, if any. Compared as written, not resolved.
+/// The protected segment a write target hits, if any. The target is normalised first (`.` and
+/// `..` applied, repeated slashes collapsed, ASCII-lowercased) so `./.GIT//x/../hooks/y` compares
+/// like `.git/hooks/y`; symlinks are the caller's job (`HostFilesystemLocation::capture_write`).
 pub fn protected_segment_hit(path: &str) -> Option<&'static str> {
-    let normalized = path.replace('\\', "/");
-    PROTECTED_WRITE_SEGMENTS
-        .into_iter()
-        .find(|seg| normalized.contains(seg) || normalized == seg.trim_start_matches('/'))
+    let normalized = normalize_for_segment_match(path);
+    let as_directory = format!("{normalized}/");
+    PROTECTED_WRITE_SEGMENTS.into_iter().find(|seg| {
+        let seg = seg.to_ascii_lowercase();
+        normalized.contains(&seg) || as_directory == seg.trim_start_matches('/')
+    })
+}
+
+fn normalize_for_segment_match(path: &str) -> String {
+    let unified = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in unified.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/").to_ascii_lowercase();
+    if unified.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    }
 }
 
 /// Paths a tool call names, read from the same input keys the destructive gate reads.
@@ -253,6 +277,14 @@ fn collect_commands_and_paths(
                     lower_key.as_str(),
                     "path"
                         | "file_path"
+                        | "file"
+                        | "filename"
+                        | "file_name"
+                        | "filepath"
+                        | "new_path"
+                        | "old_path"
+                        | "output_path"
+                        | "new_file_path"
                         | "target_path"
                         | "destination"
                         | "dest"
