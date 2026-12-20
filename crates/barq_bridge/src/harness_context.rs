@@ -277,7 +277,14 @@ fn gate_status(
         )
     });
     match verdict {
-        Ok(verdict) => (format!("{verdict:?}"), verdict.render_for_prompt()),
+        Ok(verdict) => {
+            let mut text = verdict.render_for_prompt();
+            if inputs.signoffs_dir.is_none() && !verdict.human_pending.is_empty() {
+                // Otherwise a signed gate would read as "waiting" with no hint why.
+                text.push_str("\nSign-offs could not be looked up on this system, so human gates show as waiting.");
+            }
+            (format!("{verdict:?}"), text)
+        }
         Err(err) => {
             let note = format!(
                 "Gate status could not be read: {}",
@@ -630,11 +637,32 @@ mod tests {
             "{}",
             first.block
         );
+        assert!(
+            !first.block.contains("could not be looked up"),
+            "{}",
+            first.block
+        );
 
         crate::contract_gates::sign_gate(repo.path(), data.path(), &contract, "G-1", "Juber", None)
             .expect("signs");
         let signed = build_turn_context(&mut state, &with_dir).expect("a signature is news");
         assert!(signed.block.contains("- signed: G-1"), "{}", signed.block);
+    }
+
+    #[test]
+    fn without_a_signoff_directory_the_note_says_why_human_gates_show_as_waiting() {
+        let repo = TempDir::new().expect("repo");
+        write_contract(
+            repo.path(),
+            "requirement: R\ntitle: T\nacceptance_gates:\n  - {id: G-1, type: human, owner: o, question: q}\n",
+        );
+        let first = turn(repo.path(), &mut InjectionState::default()).expect("news");
+        assert!(first.block.contains("- waiting for a person to sign: G-1"));
+        assert!(
+            first.block.contains("Sign-offs could not be looked up"),
+            "{}",
+            first.block
+        );
     }
 
     #[test]
