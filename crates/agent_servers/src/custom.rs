@@ -30,7 +30,7 @@ fn is_barq_mode_memory(agent_id: &str, config_id: &str) -> bool {
     agent_id == BARQ_DAEMON_ID && config_id == BARQ_MODE_CONFIG_ID
 }
 
-fn without_barq_mode_memory(
+pub(crate) fn without_barq_mode_memory(
     agent_id: &str,
     mut options: HashMap<String, settings::AgentConfigOptionValue>,
 ) -> HashMap<String, settings::AgentConfigOptionValue> {
