@@ -339,7 +339,7 @@ impl WelcomePage {
         let focus_settings = self.focus_handle.clone();
         let color = cx.theme().colors();
 
-        let description = "Code with Mizan AI (auto, auto_edits, ask, plan) backed by bundled ForgeKit v2.7.0 guards, worktrees, and OS sandboxing.";
+        let description = "Code with Mizan AI (auto, auto_edits, ask, plan) backed by bundled ForgeKit guards, worktrees, and OS sandboxing.";
 
         v_flex()
             .w_full()

@@ -674,7 +674,7 @@ fn render_ai_section(_user_store: &Entity<UserStore>, cx: &mut App) -> impl Into
                 )
                 .child(
                     Label::new(
-                        "Bundled ForgeKit v2.7.0 provides forge-cortex MCP and 8 native guards. Barq never writes `.forge/` until you approve in Barq Cockpit.",
+                        "Bundled ForgeKit provides forge-cortex MCP and 8 native guards. Barq never writes `.forge/` until you approve in Barq Cockpit.",
                     )
                     .size(LabelSize::Small)
                     .color(Color::Muted),
@@ -710,7 +710,7 @@ fn render_ai_section(_user_store: &Entity<UserStore>, cx: &mut App) -> impl Into
         .child(Label::new("Barq AI & ForgeKit Setup"))
         .child(
             Label::new(
-                "Barq uses Mizan AI by default with bundled ForgeKit v2.7.0 governance — no Zed account or Zed AI required.",
+                "Barq uses Mizan AI by default with bundled ForgeKit governance — no Zed account or Zed AI required.",
             )
             .color(Color::Muted),
         )

@@ -112,7 +112,7 @@ impl ZedAiOnboarding {
             .child(Headline::new("Mizan AI (Default in Barq)"))
             .child(
                 Label::new(
-                    "Barq uses Mizan AI with bundled ForgeKit v2.7.0 governance. No Zed account or subscription required.",
+                    "Barq uses Mizan AI with bundled ForgeKit governance. No Zed account or subscription required.",
                 )
                 .color(Color::Muted),
             )

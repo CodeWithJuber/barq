@@ -281,10 +281,10 @@ fn barq_forgekit_page() -> SettingsPage {
     SettingsPage {
         title: "ForgeKit",
         items: vec![
-            SettingsPageItem::SectionHeader("ForgeKit (bundled v2.7.0)"),
+            SettingsPageItem::SectionHeader("ForgeKit (bundled)"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "ForgeKit Auto Doctor",
-                description: "Run bundled ForgeKit v2.7.0 `forge doctor --json` in the background when a workspace already has `.forge/`. Barq never writes `.forge/` until you consent in Cockpit.",
+                description: "Run the bundled ForgeKit `forge doctor --json` in the background when a workspace already has `.forge/`. Barq never writes `.forge/` until you consent in Cockpit.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("barq.forgekit_auto_doctor"),

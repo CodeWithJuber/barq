@@ -167,9 +167,14 @@ pub fn forge_row(state: &CockpitState, has_project: bool) -> StatusRow {
         }
     };
     StatusRow {
-        label: "ForgeKit v2.7.0",
+        label: "ForgeKit",
         headline,
-        detail: Some(counts(&summary)),
+        detail: Some(
+            match onboarding.and_then(|card| card.forgekit_version.as_deref()) {
+                Some(version) => format!("v{version} · {}", counts(&summary)),
+                None => counts(&summary),
+            },
+        ),
         health,
         action,
     }
@@ -684,6 +689,23 @@ mod tests {
         let state = CockpitState::default();
         assert_eq!(forge_row(&state, false).health, Health::Unknown);
         assert!(forge_row(&state, true).action.is_some());
+    }
+
+    #[test]
+    fn forge_row_shows_the_version_the_doctor_reported_and_never_a_made_up_one() {
+        let mut state = CockpitState::default();
+        assert_eq!(forge_row(&state, true).label, "ForgeKit");
+
+        state.forge_onboarding = Some(barq_ui::ForgeOnboardingCardState {
+            forgekit_version: Some("9.9.9".to_string()),
+            ..Default::default()
+        });
+        let known = forge_row(&state, true).detail.expect("detail");
+        assert!(known.starts_with("v9.9.9 · "), "{known}");
+
+        state.forge_onboarding = Some(barq_ui::ForgeOnboardingCardState::default());
+        let unknown = forge_row(&state, true).detail.expect("detail");
+        assert!(!unknown.starts_with('v'), "{unknown}");
     }
 
     #[test]
