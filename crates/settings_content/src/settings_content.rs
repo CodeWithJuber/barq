@@ -38,6 +38,30 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
 
+/// How a ForgeKit guard's verdict is treated: `block` enforces it, `warn` reports it without
+/// stopping anything, `off` skips the guard.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum BarqGuardMode {
+    #[default]
+    Block,
+    Warn,
+    Off,
+}
+
 /// Default permission mode used by Mizan AI inside Barq.
 #[derive(
     Clone,
@@ -115,6 +139,17 @@ pub struct BarqSettingsContent {
     ///
     /// Default: []
     pub forgekit_palette_groups: Option<Vec<String>>,
+    /// Put the ForgeKit handoff and Hikmah memory recall in front of every coding turn
+    /// automatically. The added context is shown in the Mizan workflow timeline.
+    ///
+    /// Default: true
+    pub harness_auto_inject: Option<bool>,
+    /// Mode per ForgeKit guard id (see Settings > ForgeKit > Guards for the full list). Guards
+    /// not listed stay on `block`. Turning a hard guard (protect-paths, dep-gate,
+    /// completion-gate, cortex:plan-gate) down is reported in the status strip.
+    ///
+    /// Default: {}
+    pub forgekit_guards: Option<BTreeMap<String, BarqGuardMode>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]

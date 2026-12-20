@@ -152,6 +152,30 @@ impl MizanMode {
     }
 }
 
+/// What the harness adds to each coding turn on its own.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessConfig {
+    /// Put the ForgeKit handoff and Hikmah recall in front of every coding turn.
+    #[serde(default = "default_auto_inject")]
+    pub auto_inject: bool,
+    /// Guards the developer set to anything but `block`, by id (`warn` or `off`).
+    #[serde(default)]
+    pub guard_modes: BTreeMap<String, String>,
+}
+
+fn default_auto_inject() -> bool {
+    true
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            auto_inject: default_auto_inject(),
+            guard_modes: BTreeMap::new(),
+        }
+    }
+}
+
 /// Out-of-process Mizan backend configuration (server mode first).
 /// API keys are NEVER persisted here; secrets are read at runtime from OS keychain or encrypted vault.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -285,6 +309,8 @@ pub struct BridgeConfig {
     /// Spend caps the daemon enforces; the UI reads the same values from `barq.budget_*` settings.
     #[serde(default)]
     pub budget: barq_router::BudgetCaps,
+    #[serde(default)]
+    pub harness: HarnessConfig,
 }
 
 impl BridgeConfig {
@@ -337,6 +363,7 @@ impl BridgeConfig {
             model: ModelDispatchConfig::default(),
             mizan: MizanConfig::default(),
             budget: barq_router::BudgetCaps::default(),
+            harness: HarnessConfig::default(),
         }
     }
 }

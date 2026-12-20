@@ -3,7 +3,7 @@
 //! Typing `forge`, a command name or part of its summary lists matching commands; text after the
 //! name is passed to the command as arguments (that is how flags are given to strict commands).
 
-use barq_forge::ForgeRegistry;
+use barq_forge::{ForgeRegistry, GuardMode, GuardPolicy, GuardRegistry};
 use command_palette_hooks::{CommandInterceptItem, GlobalCommandPaletteExtras};
 use gpui::{Action, App, Global};
 use schemars::JsonSchema;
@@ -68,6 +68,43 @@ pub fn install_forge_palette(registry: ForgeRegistry, cx: &mut App) {
             })
             .collect()
     });
+}
+
+/// The user's per-guard modes over the bundled guard list. Without a bundle or a settings store
+/// every guard stays on `block`, the safe default.
+pub fn guard_policy(cx: &App) -> GuardPolicy {
+    let (Some(registry), Some(store)) = (
+        GuardRegistry::bundled(),
+        cx.try_global::<settings::SettingsStore>(),
+    ) else {
+        return GuardPolicy::default();
+    };
+    let user = store
+        .raw_user_settings()
+        .and_then(|user| user.content.barq.as_ref())
+        .and_then(|barq| barq.forgekit_guards.as_ref());
+    let modes = user
+        .into_iter()
+        .flatten()
+        .map(|(id, mode)| {
+            let mode = match mode {
+                settings::BarqGuardMode::Block => GuardMode::Block,
+                settings::BarqGuardMode::Warn => GuardMode::Warn,
+                settings::BarqGuardMode::Off => GuardMode::Off,
+            };
+            (id.clone(), mode)
+        })
+        .collect();
+    GuardPolicy::resolve(registry, &modes, None)
+}
+
+/// Keeps the Cockpit's guard policy equal to the settings, now and on every change.
+pub fn sync_guard_policy(cx: &mut App) {
+    barq_ui::update_cockpit_guard_policy(cx, guard_policy(cx));
+    cx.observe_global::<settings::SettingsStore>(|cx| {
+        barq_ui::update_cockpit_guard_policy(cx, guard_policy(cx));
+    })
+    .detach();
 }
 
 fn palette_settings(cx: &App) -> (bool, Vec<String>) {

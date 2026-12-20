@@ -286,6 +286,27 @@ pub fn update_cockpit_catalog(cx: &mut gpui::App, catalog: ForgeCatalogSummary) 
     }
 }
 
+/// Pushes the user's per-guard modes into the Cockpit so the strip and the sweep use them.
+pub fn update_cockpit_guard_policy(cx: &mut gpui::App, policy: barq_forge::GuardPolicy) {
+    ensure_global_state(cx);
+    let existing_window = cx.update_global::<BarqUiGlobalState, _>(|state, _cx| {
+        state.cockpit.guard_policy = policy.clone();
+        state.cockpit_window
+    });
+    if let Some(handle) = existing_window
+        && handle
+            .update(cx, |view, _window, cx| {
+                view.state.guard_policy = policy;
+                cx.notify();
+            })
+            .is_err()
+    {
+        update_global_state(cx, |state| {
+            state.cockpit_window = None;
+        });
+    }
+}
+
 /// Updates global Cockpit state and any open Cockpit window with native ForgeKit guard check results.
 pub fn update_cockpit_guards(cx: &mut gpui::App, guards: Vec<GuardStatusBadge>) {
     ensure_global_state(cx);
@@ -1300,6 +1321,14 @@ mod tests {
         let summary = state.status_strip_summary();
         assert_eq!(summary.active_stage, "Tadbir");
         assert_eq!(summary.guards_blocked, 1);
+
+        let registry = barq_forge::GuardRegistry::from_hooks_json(
+            r#"{"hooks":{"Stop":[{"hooks":[{"args":["r.mjs","--event","Stop","lean-guard.sh"]}]}]}}"#,
+        )
+        .expect("registry");
+        let user = [("lean-guard".to_string(), barq_forge::GuardMode::Off)].into();
+        state.guard_policy = barq_forge::GuardPolicy::resolve(&registry, &user, None);
+        assert_eq!(state.status_strip_summary().guards_disabled, 1);
         assert_eq!(summary.skills_count, 57);
         assert_eq!(summary.crew_count, 8);
         assert!((summary.task_spent_usd - 1.25).abs() < f64::EPSILON);
@@ -1344,14 +1373,9 @@ mod tests {
             guards_count: catalog.guards.len(),
             commands_count: catalog.commands.len(),
         });
-        let verdict = match preflight.verdict {
-            barq_forge::GuardVerdict::Allow => "allow",
-            barq_forge::GuardVerdict::Warn { .. } => "warn",
-            barq_forge::GuardVerdict::Block { .. } => "block",
-        };
         state.guard_results = vec![GuardStatusBadge {
             guard: preflight.guard.as_str().to_string(),
-            verdict: verdict.to_string(),
+            verdict: preflight.verdict.label().to_string(),
             detail: preflight.detail,
         }];
 

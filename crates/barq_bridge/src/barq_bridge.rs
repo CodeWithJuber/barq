@@ -2,6 +2,7 @@ pub mod acp;
 pub mod config;
 pub mod digest;
 pub mod error;
+pub mod harness_context;
 pub mod mcp;
 pub mod mizan;
 pub mod supervisor;
@@ -10,8 +11,8 @@ pub mod tools;
 pub use acp::{AcpServer, CheckpointCardSnapshot};
 pub use barq_sandbox::{DestructiveGateResult, DestructiveRiskCategory, evaluate_destructive_gate};
 pub use config::{
-    BridgeConfig, ConfiguredProvider, MizanConfig, MizanMode, ModelDispatchConfig, SubprocessKind,
-    SubprocessSpec,
+    BridgeConfig, ConfiguredProvider, HarnessConfig, MizanConfig, MizanMode, ModelDispatchConfig,
+    SubprocessKind, SubprocessSpec,
 };
 pub use digest::{DigestPinStore, McpToolDescriptor, PinRecord, PinVerdict, compute_tools_digest};
 pub use error::BridgeError;

@@ -574,14 +574,9 @@ enum BarqForgeActionKind {
 }
 
 fn guard_result_to_badge(result: barq_forge::GuardCheckResult) -> barq_ui::GuardStatusBadge {
-    let verdict = match result.verdict {
-        barq_forge::GuardVerdict::Allow => "allow",
-        barq_forge::GuardVerdict::Warn { .. } => "warn",
-        barq_forge::GuardVerdict::Block { .. } => "block",
-    };
     barq_ui::GuardStatusBadge {
         guard: result.guard.as_str().to_string(),
-        verdict: verdict.to_string(),
+        verdict: result.verdict.label().to_string(),
         detail: result.detail,
     }
 }
@@ -652,13 +647,18 @@ fn run_barq_forge_action(kind: BarqForgeActionKind, cx: &mut App) {
                         .map(|file| file.path().as_std_path().to_path_buf())
                 })
                 .collect();
-            let sweep = barq_forge::run_local_guard_sweep(&repo_root, &candidate_paths);
+            let policy = barq_palette::guard_policy(cx);
+            let sweep = barq_forge::run_local_guard_sweep(&repo_root, &candidate_paths, &policy);
             let blocked = sweep.iter().filter(|item| item.is_blocked()).count();
             let warned = sweep
                 .iter()
                 .filter(|item| matches!(item.verdict, barq_forge::GuardVerdict::Warn { .. }))
                 .count();
-            let allowed = sweep.len().saturating_sub(blocked + warned);
+            let disabled = sweep
+                .iter()
+                .filter(|item| matches!(item.verdict, barq_forge::GuardVerdict::Disabled { .. }))
+                .count();
+            let allowed = sweep.len().saturating_sub(blocked + warned + disabled);
             let badges: Vec<barq_ui::GuardStatusBadge> =
                 sweep.into_iter().map(guard_result_to_badge).collect();
             barq_ui::update_cockpit_guards(cx, badges);
@@ -666,7 +666,7 @@ fn run_barq_forge_action(kind: BarqForgeActionKind, cx: &mut App) {
                 Toast::new(
                     NotificationId::unique::<BarqForgeToast>(),
                     format!(
-                        "ForgeKit guard sweep: {allowed} allow, {warned} warn, {blocked} block"
+                        "ForgeKit guard sweep: {allowed} allow, {warned} warn, {blocked} block, {disabled} off"
                     ),
                 ),
                 cx,
@@ -840,10 +840,11 @@ impl gpui::Render for BarqStatusStrip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let summary = barq_ui::cockpit_status_strip_summary(cx);
         let mizan = barq_home::mizan_row(&barq_ui::cockpit_state(cx));
-        let guard_segment = if summary.guards_blocked > 0 {
-            format!(" | Guards: {} BLOCKED", summary.guards_blocked)
-        } else {
-            String::new()
+        let guard_segment = match (summary.guards_blocked, summary.guards_disabled) {
+            (0, 0) => String::new(),
+            (blocked, 0) => format!(" | Guards: {blocked} BLOCKED"),
+            (0, off) => format!(" | Guards: {off} off"),
+            (blocked, off) => format!(" | Guards: {blocked} BLOCKED, {off} off"),
         };
         let forge_segment = if summary.skills_count > 0 {
             format!(

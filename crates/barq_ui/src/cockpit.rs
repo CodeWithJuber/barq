@@ -210,6 +210,7 @@ pub struct BarqStripSummary {
     pub active_stage: String,
     pub verify_label: String,
     pub guards_blocked: usize,
+    pub guards_disabled: usize,
     pub task_spent_usd: f64,
     pub skills_count: usize,
     pub crew_count: usize,
@@ -221,6 +222,7 @@ impl Default for BarqStripSummary {
             active_stage: "Ready".to_string(),
             verify_label: "Pending".to_string(),
             guards_blocked: 0,
+            guards_disabled: 0,
             task_spent_usd: 0.0,
             skills_count: 0,
             crew_count: 0,
@@ -374,6 +376,8 @@ pub struct CockpitState {
     #[serde(default)]
     pub guard_results: Vec<GuardStatusBadge>,
     #[serde(default)]
+    pub guard_policy: barq_forge::GuardPolicy,
+    #[serde(default)]
     pub forge_catalog: Option<ForgeCatalogSummary>,
     #[serde(default = "default_true")]
     pub mizan_enabled: bool,
@@ -426,6 +430,7 @@ impl Default for CockpitState {
             workflow_steps: Vec::new(),
             dhikr_memory_enabled: true,
             guard_results: Vec::new(),
+            guard_policy: barq_forge::GuardPolicy::default(),
             forge_catalog: None,
             mizan_enabled: true,
             mizan_key_present: None,
@@ -522,6 +527,7 @@ impl CockpitState {
             active_stage,
             verify_label,
             guards_blocked,
+            guards_disabled: self.guard_policy.disabled_ids().len(),
             task_spent_usd: self.meter.task_spent_usd,
             skills_count,
             crew_count,
@@ -931,12 +937,12 @@ impl BarqCockpitView {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let results = barq_forge::run_local_guard_sweep(&repo_root, &[]);
+        let results = barq_forge::run_local_guard_sweep(&repo_root, &[], &self.state.guard_policy);
         let badges: Vec<GuardStatusBadge> = results
             .into_iter()
             .map(|result| GuardStatusBadge {
                 guard: result.guard.as_str().to_string(),
-                verdict: format!("{:?}", result.verdict).to_ascii_uppercase(),
+                verdict: result.verdict.label().to_string(),
                 detail: result.detail,
             })
             .collect();

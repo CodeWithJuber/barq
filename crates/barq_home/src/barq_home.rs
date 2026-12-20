@@ -334,6 +334,13 @@ pub fn proof_rows(state: &CockpitState) -> Vec<StatusRow> {
             Health::Bad,
             "Open the cockpit to see which guard stopped the task.".to_string(),
         )
+    } else if !state.guard_policy.loosened_hard_guards().is_empty() {
+        let loosened = state.guard_policy.loosened_hard_guards();
+        (
+            format!("{} hard guard(s) turned down", loosened.len()),
+            Health::Warn,
+            format!("Weakened in settings: {}.", loosened.join(", ")),
+        )
     } else if state.guard_results.is_empty() {
         (
             "No guard run yet".to_string(),
@@ -587,6 +594,20 @@ mod tests {
         let guards = &proof_rows(&state)[1];
         assert_eq!(guards.headline, "1 blocked");
         assert_eq!(guards.health, Health::Bad);
+    }
+
+    #[test]
+    fn turning_a_hard_guard_down_is_shown_on_the_guard_row() {
+        let registry = barq_forge::GuardRegistry::from_hooks_json(
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"args":["r.mjs","--event","PreToolUse","protect-paths.sh"]}]}]}}"#,
+        )
+        .expect("registry");
+        let user = [("protect-paths".to_string(), barq_forge::GuardMode::Off)].into();
+        let mut state = ready_state();
+        state.guard_policy = barq_forge::GuardPolicy::resolve(&registry, &user, None);
+        let guards = &proof_rows(&state)[1];
+        assert_eq!(guards.headline, "1 hard guard(s) turned down");
+        assert_eq!(guards.health, Health::Warn);
     }
 
     #[test]

@@ -2179,6 +2179,7 @@ version = "0.1.0"
 dependencies = [
  "barq_bridge",
  "hex",
+ "log",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2204,6 +2205,7 @@ dependencies = [
 name = "barq_home"
 version = "0.1.0"
 dependencies = [
+ "barq_forge",
  "barq_ui",
  "chrono",
  "gpui",
@@ -17279,6 +17281,7 @@ dependencies = [
  "agent_skills",
  "anyhow",
  "audio",
+ "barq_forge",
  "barq_ui",
  "client",
  "cloud_api_types",

@@ -1,4 +1,5 @@
 use crate::client::ForgeClient;
+use crate::guard_policy::{GuardMode, GuardPolicy, disabled_result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -34,8 +35,27 @@ impl GuardKind {
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum GuardVerdict {
     Allow,
-    Warn { reason: String },
-    Block { reason: String },
+    Warn {
+        reason: String,
+    },
+    Block {
+        reason: String,
+    },
+    /// The user turned this guard off; reported so the gap stays visible.
+    Disabled {
+        reason: String,
+    },
+}
+
+impl GuardVerdict {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Warn { .. } => "warn",
+            Self::Block { .. } => "block",
+            Self::Disabled { .. } => "disabled",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -290,17 +310,26 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     stack.iter().collect()
 }
 
-/// Runs deterministic local `ProtectPaths` + `SecretScan` checks over candidate paths without writing files.
+/// Runs deterministic local `ProtectPaths` + `SecretScan` checks over candidate paths without
+/// writing files. A guard the policy turns off is not run; it is reported once as disabled.
 pub fn run_local_guard_sweep(
     repo_root: &Path,
     candidate_paths: &[PathBuf],
+    policy: &GuardPolicy,
 ) -> Vec<GuardCheckResult> {
+    let protect_paths = policy.mode_for_kind(GuardKind::ProtectPaths) != GuardMode::Off;
+    let secret_scan = policy.mode_for_kind(GuardKind::SecretScan) != GuardMode::Off;
     let mut results = Vec::new();
     for path in candidate_paths {
-        let path_check = run_protect_paths(repo_root, path);
-        let blocked = path_check.is_blocked();
-        results.push(path_check);
-        if blocked {
+        if protect_paths {
+            let path_check = run_protect_paths(repo_root, path);
+            let blocked = path_check.is_blocked();
+            results.push(policy.apply(path_check));
+            if blocked {
+                continue;
+            }
+        }
+        if !secret_scan {
             continue;
         }
         let abs = if path.is_absolute() {
@@ -311,15 +340,23 @@ pub fn run_local_guard_sweep(
         if abs.is_file()
             && let Ok(content) = std::fs::read_to_string(&abs)
         {
-            results.push(run_secret_scan(&content, &path.to_string_lossy()));
+            results.push(policy.apply(run_secret_scan(&content, &path.to_string_lossy())));
         }
     }
-    if results.is_empty() {
+    if results.is_empty() && (protect_paths || secret_scan) {
         results.push(GuardCheckResult {
             guard: GuardKind::ProtectPaths,
             verdict: GuardVerdict::Allow,
             detail: "no candidate files supplied".to_string(),
         });
+    }
+    for (enabled, guard) in [
+        (protect_paths, GuardKind::ProtectPaths),
+        (secret_scan, GuardKind::SecretScan),
+    ] {
+        if !enabled {
+            results.push(disabled_result(guard));
+        }
     }
     results
 }
@@ -411,8 +448,9 @@ pub async fn run_precommit_gate(
     client: &ForgeClient,
     repo_root: &Path,
     staged_files: &[PathBuf],
+    policy: &GuardPolicy,
 ) -> GuardCheckResult {
-    let sweep = run_local_guard_sweep(repo_root, staged_files);
+    let sweep = run_local_guard_sweep(repo_root, staged_files, policy);
     if let Some(blocked) = sweep.iter().find(|entry| entry.is_blocked()) {
         return GuardCheckResult {
             guard: GuardKind::PrecommitGate,

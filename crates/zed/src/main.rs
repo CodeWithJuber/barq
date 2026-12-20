@@ -2752,6 +2752,7 @@ fn init_barq_forge(
     }
 
     load_forge_command_registry(managed_resources.clone(), cx);
+    crate::zed::barq_palette::sync_guard_policy(cx);
 
     let registry =
         project::context_server_store::registry::ContextServerDescriptorRegistry::default_global(

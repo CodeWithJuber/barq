@@ -3111,5 +3111,9 @@
     // ForgeKit command palette: Labs commands are experimental and off unless enabled.
     "forgekit_labs_enabled": false,
     "forgekit_palette_groups": [],
+    // The harness adds the ForgeKit handoff and memory recall to each coding turn by itself.
+    "harness_auto_inject": true,
+    // Per-guard mode: "block" | "warn" | "off". Unlisted guards stay on "block".
+    "forgekit_guards": {},
   },
 }
