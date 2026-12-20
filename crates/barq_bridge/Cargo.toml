@@ -26,6 +26,7 @@ barq_sandbox.workspace = true
 barq_worktree.workspace = true
 chrono.workspace = true
 clap.workspace = true
+dirs.workspace = true
 futures.workspace = true
 hex.workspace = true
 reqwest.workspace = true

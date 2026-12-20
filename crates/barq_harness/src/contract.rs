@@ -267,9 +267,14 @@ fn require_text(what: &str, value: &str) -> Result<(), ContractError> {
     Ok(())
 }
 
-/// One line, bounded: newlines and runs of whitespace collapse to single spaces.
-fn flat(text: &str) -> String {
-    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+/// One line, bounded: control characters (an ESC can repaint a terminal), newlines and runs of
+/// whitespace collapse to single spaces. Use it for any contract text shown to a person or a model.
+pub fn flat(text: &str) -> String {
+    let printable: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let joined = printable.split_whitespace().collect::<Vec<_>>().join(" ");
     match joined.char_indices().nth(MAX_FIELD_CHARS) {
         Some((cut, _)) => format!("{}...", &joined[..cut]),
         None => joined,
@@ -418,6 +423,13 @@ acceptance_gates:
         let gates_at = text.find("Acceptance gates:").expect("gates");
         assert!(gates_at < text.find("Out of scope: billing").expect("scope"));
         assert!(text.contains("- G-1 [machine] ./run.sh"));
+    }
+
+    #[test]
+    fn flat_turns_control_characters_into_spaces() {
+        let shown = flat("ok\u{1b}[2J\u{7}fake\nline\t\u{0}end");
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert_eq!(shown, "ok [2J fake line end");
     }
 
     #[test]

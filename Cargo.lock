@@ -2139,6 +2139,7 @@ dependencies = [
  "barq_worktree",
  "chrono",
  "clap",
+ "dirs",
  "futures 0.3.34",
  "hex",
  "serde",

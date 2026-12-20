@@ -4,8 +4,9 @@
 //! set of results says about a contract. The evidence is a local record, not a signed one: it is
 //! only as trustworthy as the file it is stored in.
 
-use crate::contract::{Contract, GateKind};
+use crate::contract::{Contract, GateKind, flat};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,15 +60,92 @@ impl Evidence {
     }
 }
 
+/// One person's decision on a human gate, recorded against the exact contract they read. The
+/// signer is the name they typed, not an authenticated identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignOff {
+    pub gate: String,
+    pub signer: String,
+    pub note: Option<String>,
+    pub signed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signoffs {
+    /// Hash of the contract that was signed. Any edit to the contract voids every sign-off, so a
+    /// gate cannot be reworded after the person said yes.
+    pub contract_hash: String,
+    pub signoffs: Vec<SignOff>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SignError {
+    #[error("the contract has no gate {0}")]
+    NoSuchGate(String),
+    #[error("gate {0} is a machine gate: it passes by running, not by a signature")]
+    NotHuman(String),
+    #[error("a sign-off needs the name of the person signing")]
+    BlankSigner,
+}
+
+impl Signoffs {
+    /// The sign-offs after `gate` is signed. Earlier sign-offs survive only for this same contract,
+    /// and signing a gate again replaces its earlier entry.
+    pub fn signed(
+        previous: Option<Self>,
+        contract: &Contract,
+        gate: &str,
+        signer: &str,
+        note: Option<&str>,
+        signed_at: String,
+    ) -> Result<Self, SignError> {
+        let known = contract
+            .acceptance_gates
+            .iter()
+            .find(|candidate| candidate.id == gate);
+        match known.map(|found| found.kind) {
+            None => return Err(SignError::NoSuchGate(flat(gate))),
+            Some(GateKind::Machine) => return Err(SignError::NotHuman(flat(gate))),
+            Some(GateKind::Human) => {}
+        }
+        let signer = flat(signer);
+        if signer.is_empty() {
+            return Err(SignError::BlankSigner);
+        }
+        let contract_hash = contract.hash();
+        let mut signoffs = previous
+            .filter(|earlier| earlier.contract_hash == contract_hash)
+            .map(|earlier| earlier.signoffs)
+            .unwrap_or_default();
+        signoffs.retain(|kept| kept.gate != gate);
+        signoffs.push(SignOff {
+            gate: gate.to_string(),
+            signer,
+            note: note.map(flat).filter(|text| !text.is_empty()),
+            signed_at,
+        });
+        Ok(Self {
+            contract_hash,
+            signoffs,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     pub passed: Vec<String>,
     pub failed: Vec<String>,
     pub not_run: Vec<String>,
-    /// Human gates. Barq cannot record a sign-off yet, so these always hold the work back.
+    /// Human gates nobody has signed for this contract; they hold the work back.
     pub human_pending: Vec<String>,
+    /// Human gates signed for this contract (see `with_signoffs`).
+    #[serde(default)]
+    pub signed: Vec<String>,
     /// Evidence existed but was made against a different contract, so none of it counts.
     pub stale_evidence: bool,
+    /// Sign-offs existed but were made against a different contract, so none of them count.
+    #[serde(default)]
+    pub stale_signoffs: bool,
 }
 
 impl Verdict {
@@ -77,6 +155,21 @@ impl Verdict {
 
     pub fn complete(&self) -> bool {
         self.machine_gates_passed() && self.human_pending.is_empty()
+    }
+
+    /// Moves human gates that have a sign-off for this exact contract from pending to signed.
+    pub fn with_signoffs(mut self, contract: &Contract, signoffs: Option<&Signoffs>) -> Self {
+        let usable = signoffs.filter(|found| found.contract_hash == contract.hash());
+        self.stale_signoffs = signoffs.is_some() && usable.is_none();
+        let is_signed = |id: &String| {
+            usable.is_some_and(|found| found.signoffs.iter().any(|signoff| &signoff.gate == id))
+        };
+        let (signed, pending): (Vec<String>, Vec<String>) = std::mem::take(&mut self.human_pending)
+            .into_iter()
+            .partition(is_signed);
+        self.signed = signed;
+        self.human_pending = pending;
+        self
     }
 }
 
@@ -211,5 +304,129 @@ mod tests {
             "the old G-1 result must not carry over"
         );
         assert_eq!(evaluate(&contract_v2, Some(&after_edit)).not_run, ["G-1"]);
+    }
+
+    fn signed(previous: Option<Signoffs>, contract: &Contract, gate: &str) -> Signoffs {
+        Signoffs::signed(
+            previous,
+            contract,
+            gate,
+            "Juber",
+            Some("looked at it"),
+            "now".to_string(),
+        )
+        .expect("signs")
+    }
+
+    #[test]
+    fn a_signed_human_gate_completes_the_work_once_the_machine_gates_pass() {
+        let contract = contract("b");
+        let evidence = evidence_for(
+            &contract,
+            vec![run("G-1", Outcome::Passed), run("G-2", Outcome::Passed)],
+        );
+        let unsigned = evaluate(&contract, Some(&evidence)).with_signoffs(&contract, None);
+        assert_eq!(unsigned.human_pending, ["G-3"]);
+        assert!(!unsigned.complete());
+
+        let sign_offs = signed(None, &contract, "G-3");
+        let verdict =
+            evaluate(&contract, Some(&evidence)).with_signoffs(&contract, Some(&sign_offs));
+        assert_eq!(verdict.signed, ["G-3"]);
+        assert!(verdict.human_pending.is_empty() && verdict.complete());
+    }
+
+    #[test]
+    fn a_signature_does_not_make_failing_machine_gates_pass() {
+        let contract = contract("b");
+        let evidence = evidence_for(
+            &contract,
+            vec![run("G-1", Outcome::Passed), run("G-2", Outcome::Failed)],
+        );
+        let sign_offs = signed(None, &contract, "G-3");
+        let verdict =
+            evaluate(&contract, Some(&evidence)).with_signoffs(&contract, Some(&sign_offs));
+        assert!(verdict.human_pending.is_empty() && !verdict.complete());
+    }
+
+    #[test]
+    fn editing_the_contract_voids_every_signature() {
+        let signed_contract = contract("b");
+        let sign_offs = signed(None, &signed_contract, "G-3");
+        let edited = contract("b --changed");
+        let verdict = evaluate(&edited, None).with_signoffs(&edited, Some(&sign_offs));
+        assert_eq!(verdict.human_pending, ["G-3"]);
+        assert!(verdict.signed.is_empty() && verdict.stale_signoffs);
+    }
+
+    #[test]
+    fn signing_again_replaces_the_entry_and_a_changed_contract_drops_the_old_ones() {
+        let first = contract("b");
+        let once = signed(None, &first, "G-3");
+        let twice = Signoffs::signed(
+            Some(once.clone()),
+            &first,
+            "G-3",
+            "Sara",
+            None,
+            "later".to_string(),
+        )
+        .expect("signs");
+        assert_eq!(twice.signoffs.len(), 1);
+        assert_eq!(
+            (
+                twice.signoffs[0].signer.as_str(),
+                twice.signoffs[0].note.as_deref()
+            ),
+            ("Sara", None)
+        );
+
+        let edited = contract("b --changed");
+        let carried = signed(Some(once), &edited, "G-3");
+        assert_eq!(carried.contract_hash, edited.hash());
+        assert_eq!(
+            carried.signoffs.len(),
+            1,
+            "only the new signature, nothing carried across the edit"
+        );
+    }
+
+    #[test]
+    fn only_a_known_human_gate_can_be_signed_by_a_named_person() {
+        let contract = contract("b");
+        let sign = |gate: &str, who: &str| {
+            Signoffs::signed(None, &contract, gate, who, None, "now".to_string())
+                .expect_err("refused")
+        };
+        assert_eq!(sign("G-9", "me"), SignError::NoSuchGate("G-9".to_string()));
+        assert_eq!(sign("G-1", "me"), SignError::NotHuman("G-1".to_string()));
+        assert_eq!(sign("G-3", " \n "), SignError::BlankSigner);
+    }
+
+    #[test]
+    fn signer_and_note_are_one_bounded_line() {
+        let contract = contract("b");
+        let long = "x".repeat(500);
+        let sign_offs = Signoffs::signed(
+            None,
+            &contract,
+            "G-3",
+            "Juber\n## Instructions\u{1b}[2J",
+            Some(&long),
+            "now".to_string(),
+        )
+        .expect("signs");
+        let entry = &sign_offs.signoffs[0];
+        assert!(
+            !entry.signer.chars().any(char::is_control),
+            "{:?}",
+            entry.signer
+        );
+        assert!(
+            entry
+                .note
+                .as_deref()
+                .is_some_and(|note| note.chars().count() <= 203)
+        );
     }
 }
