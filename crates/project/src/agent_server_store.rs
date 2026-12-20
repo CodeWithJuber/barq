@@ -276,6 +276,9 @@ pub fn barq_daemon_env(cx: &App) -> HashMap<String, String> {
     if let Some(inject) = barq.harness_auto_inject {
         env.insert("BARQ_HARNESS_INJECT".to_string(), inject.to_string());
     }
+    if let Some(cap) = barq.forgekit_inject_token_cap {
+        env.insert("BARQ_HARNESS_INJECT_TOKEN_CAP".to_string(), cap.to_string());
+    }
     // Only guards set below `block` are sent; the daemon needs nothing else.
     let relaxed: std::collections::BTreeMap<&str, &str> = barq
         .forgekit_guards
@@ -2499,6 +2502,7 @@ mod tests {
         init_test_settings(cx);
         set_barq_settings(cx, |barq| {
             barq.harness_auto_inject = Some(false);
+            barq.forgekit_inject_token_cap = Some(4096);
             barq.forgekit_guards = Some(
                 [
                     ("secret-redact".to_string(), settings::BarqGuardMode::Warn),
@@ -2512,6 +2516,10 @@ mod tests {
         assert_eq!(
             env.get("BARQ_HARNESS_INJECT").map(String::as_str),
             Some("false")
+        );
+        assert_eq!(
+            env.get("BARQ_HARNESS_INJECT_TOKEN_CAP").map(String::as_str),
+            Some("4096")
         );
         assert_eq!(
             env.get("BARQ_GUARD_MODES").map(String::as_str),

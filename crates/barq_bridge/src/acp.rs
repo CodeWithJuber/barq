@@ -884,6 +884,7 @@ impl AcpServer {
                     prompt: user_prompt,
                     session_start: start.as_ref(),
                     guard_modes: &harness.guard_modes,
+                    cap: harness.inject_cap,
                 },
             )
         } else {
@@ -3754,6 +3755,33 @@ mod tests {
         assert_eq!(
             contents[1], "Now add tests",
             "turn two has nothing new to add"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_configured_token_cap_limits_what_the_first_turn_carries() {
+        let repo = TempDir::new().expect("repo");
+        let goal = "g".repeat(2500);
+        write_handoff(repo.path(), &goal);
+
+        let roomy = mizan_request_contents(repo.path(), |_| {}).await;
+        assert!(
+            roomy[0].contains(&goal),
+            "the default cap keeps the whole handoff"
+        );
+
+        let tight = mizan_request_contents(repo.path(), |config| {
+            config.harness.inject_cap = crate::harness_context::MIN_INJECT_CAP;
+        })
+        .await;
+        assert!(tight[0].contains("[truncated"), "{}", tight[0]);
+        assert!(!tight[0].contains(&goal));
+        assert!(tight[0].ends_with("Refactor the parser"));
+        let ceiling = crate::harness_context::MIN_INJECT_CAP as usize * 4;
+        assert!(
+            tight[0].len() < ceiling + 200 + "Refactor the parser".len(),
+            "{} bytes against a {ceiling} byte cap",
+            tight[0].len()
         );
     }
 

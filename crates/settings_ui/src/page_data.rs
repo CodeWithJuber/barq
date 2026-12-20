@@ -329,6 +329,29 @@ fn barq_forgekit_page() -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Context Size Limit (tokens)",
+                description: "Most the automatic ForgeKit context may add to the first turn, estimated at 4 bytes per token (256-16384, default 2048). Later turns get 3/8 of it. The Mizan timeline shows the actual size.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.forgekit_inject_token_cap"),
+                    pick: |settings_content| {
+                        settings_content
+                            .barq
+                            .as_ref()?
+                            .forgekit_inject_token_cap
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .barq
+                            .get_or_insert_default()
+                            .forgekit_inject_token_cap = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
             SettingsPageItem::SectionHeader("Command palette"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Show Labs Commands",
