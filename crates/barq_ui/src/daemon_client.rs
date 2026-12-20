@@ -1,4 +1,4 @@
-use crate::cockpit::CockpitDaemonSnapshot;
+use crate::cockpit::{BudgetStatusSnapshot, CockpitDaemonSnapshot};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -78,6 +78,20 @@ impl BarqDaemonClient {
         let stdout = self.run_command_bytes(args).await?;
         serde_json::from_slice(&stdout)
             .map_err(|error| format!("failed to parse daemon JSON response: {error}"))
+    }
+
+    /// Caps and today's spend. The caps travel in the environment because that is how the daemon
+    /// reads them; with `None` it reports its own defaults, as the agent's daemon would.
+    pub async fn fetch_budget_status(
+        &self,
+        caps: Option<barq_router::BudgetCaps>,
+    ) -> Result<BudgetStatusSnapshot, String> {
+        let envs: Vec<(&str, String)> = caps.iter().flat_map(|caps| caps.env_pairs()).collect();
+        let stdout = self
+            .run_command_bytes_with_env(&["budget-status", "--json"], &envs)
+            .await?;
+        serde_json::from_slice(&stdout)
+            .map_err(|error| format!("failed to parse budget-status JSON: {error}"))
     }
 
     pub async fn fetch_cockpit_snapshot(
@@ -266,6 +280,43 @@ mod tests {
             .await
             .expect_err("non-zero exit must fail");
         assert!(error.contains("boom"), "{error}");
+    }
+
+    // `set -u` makes the script fail unless the daemon was handed the configured caps in its env.
+    #[tokio::test]
+    async fn fetch_budget_status_passes_the_configured_caps_and_updates_only_the_meter() {
+        let _turn = SCRIPT_TURN.lock().await;
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let script_path = temp_dir.path().join("mock-budget-daemon.sh");
+        let script = r#"#!/bin/sh
+set -eu
+if [ "$#" -ne 2 ] || [ "$1" != "budget-status" ] || [ "$2" != "--json" ]; then
+  echo "unexpected args: $*" >&2
+  exit 2
+fi
+cat <<EOF
+{"task_spent_usd":0.0,"per_task_limit_usd":$BARQ_BUDGET_TASK_USD,"daily_spent_usd":0.75,"daily_limit_usd":$BARQ_BUDGET_DAILY_USD,"alert_percent":$BARQ_BUDGET_ALERT_PERCENT}
+EOF
+"#;
+        std::fs::write(&script_path, script).expect("write mock daemon script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock script");
+
+        let caps = barq_router::BudgetCaps::new(2.5, 12.0, 60).expect("valid caps");
+        let status = client_for(&script_path)
+            .fetch_budget_status(Some(caps))
+            .await
+            .expect("fetch budget status from mock daemon");
+
+        let mut state = CockpitState::default();
+        state.pending_steers = vec!["keep me".to_string()];
+        state.apply_budget_status(&status);
+
+        assert!((state.meter.daily_spent_usd - 0.75).abs() < f64::EPSILON);
+        assert!((state.meter.per_task_limit_usd - 2.5).abs() < f64::EPSILON);
+        assert!((state.meter.daily_limit_usd - 12.0).abs() < f64::EPSILON);
+        assert_eq!(state.meter.alert_percent, 60);
+        assert_eq!(state.pending_steers, vec!["keep me".to_string()]);
     }
 
     #[tokio::test]

@@ -301,17 +301,10 @@ pub fn barq_daemon_env(cx: &App) -> HashMap<String, String> {
         barq.budget_alert_percent
             .and_then(|percent| u8::try_from(percent).ok()),
     ) {
-        env.insert(
-            "BARQ_BUDGET_TASK_USD".to_string(),
-            format!("{:.2}", caps.task_usd),
-        );
-        env.insert(
-            "BARQ_BUDGET_DAILY_USD".to_string(),
-            format!("{:.2}", caps.daily_usd),
-        );
-        env.insert(
-            "BARQ_BUDGET_ALERT_PERCENT".to_string(),
-            caps.alert_percent.to_string(),
+        env.extend(
+            caps.env_pairs()
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value)),
         );
     }
     env

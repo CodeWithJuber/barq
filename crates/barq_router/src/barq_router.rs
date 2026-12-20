@@ -643,6 +643,19 @@ mod tests {
     }
 
     #[test]
+    fn budget_caps_env_pairs_use_the_names_and_formats_the_daemon_reads() {
+        let caps = BudgetCaps::new(2.5, 12.0, 60).expect("valid caps");
+        assert_eq!(
+            caps.env_pairs(),
+            [
+                ("BARQ_BUDGET_TASK_USD", "2.50".to_string()),
+                ("BARQ_BUDGET_DAILY_USD", "12.00".to_string()),
+                ("BARQ_BUDGET_ALERT_PERCENT", "60".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn shipped_default_settings_match_the_budget_constants() {
         let defaults = include_str!("../../../assets/settings/default.json");
         for (key, value) in [

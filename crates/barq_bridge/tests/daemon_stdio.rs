@@ -325,6 +325,43 @@ async fn barq_daemon_cli_cockpit_status_reports_the_daily_spend_recorded_on_disk
     assert_eq!(json["daily_spent_usd"], serde_json::json!(0.5), "{json}");
 }
 
+// The home cards run this on every new view, so it must report the configured caps and today's
+// spend from disk, and must not touch the directory it is pointed at (it may be the user's home).
+#[tokio::test]
+async fn barq_daemon_cli_budget_status_reports_configured_caps_and_todays_spend() {
+    let repo = TempDir::new().expect("create temp repo");
+    let data = TempDir::new().expect("create temp data dir");
+    let ledger = barq_bridge::spend_ledger::ledger_in(data.path());
+    let today = barq_bridge::spend_ledger::today();
+    barq_bridge::spend_ledger::append(&ledger, &today, 0.25).expect("first charge");
+    barq_bridge::spend_ledger::append(&ledger, &today, 0.5).expect("second charge");
+    barq_bridge::spend_ledger::append(&ledger, "1999-01-01", 7.0).expect("another day");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args(["--repo", repo.path().to_str().expect("utf-8 path")])
+        .args(["budget-status", "--json"])
+        .env("BARQ_DATA_DIR", data.path())
+        .env("BARQ_BUDGET_TASK_USD", "2.50")
+        .env("BARQ_BUDGET_DAILY_USD", "12.00")
+        .env("BARQ_BUDGET_ALERT_PERCENT", "60")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run budget-status");
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("budget JSON");
+    assert_eq!(json["daily_spent_usd"], serde_json::json!(0.75), "{json}");
+    assert_eq!(json["per_task_limit_usd"], serde_json::json!(2.5), "{json}");
+    assert_eq!(json["daily_limit_usd"], serde_json::json!(12.0), "{json}");
+    assert_eq!(json["alert_percent"], serde_json::json!(60), "{json}");
+    assert_eq!(json["task_spent_usd"], serde_json::json!(0.0), "{json}");
+    assert_eq!(
+        std::fs::read_dir(repo.path()).expect("list repo").count(),
+        0,
+        "budget-status must not write into the directory it is given"
+    );
+}
+
 #[tokio::test]
 async fn barq_daemon_probe_mcp_pins_digest_and_blocks_tool_tampering() {
     let temp_dir = TempDir::new().expect("create temp repo");

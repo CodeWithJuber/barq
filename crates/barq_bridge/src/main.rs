@@ -181,6 +181,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Report the spend caps and today's spend only. The home cards run this on every new view, so
+    /// it stays far lighter than `cockpit-status`, which sweeps the whole repo.
+    BudgetStatus {
+        #[arg(long)]
+        json: bool,
+    },
     /// Preview an edit's syntax validity and symbol additions/removals using CodeGraph.
     PreviewEdit {
         file: PathBuf,
@@ -637,6 +643,17 @@ fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
             .as_deref(),
     )?;
     Ok(config)
+}
+
+/// The meter fields the home cards show, and nothing else from the breaker.
+fn budget_status_payload(breaker: &barq_router::HardBudgetBreaker) -> serde_json::Value {
+    serde_json::json!({
+        "task_spent_usd": breaker.task_spent_usd,
+        "per_task_limit_usd": breaker.per_task_limit_usd,
+        "daily_spent_usd": breaker.daily_spent_usd,
+        "daily_limit_usd": breaker.daily_limit_usd,
+        "alert_percent": breaker.alert_percent,
+    })
 }
 
 /// Key presence is derived from the resolve result only; the secret itself is dropped unread.
@@ -1122,6 +1139,18 @@ async fn main() -> Result<()> {
         Command::MizanStatus { json } => {
             let config = load_bridge_config(&repo_root)?;
             let payload = mizan_status_payload(&config.mizan).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("{payload}");
+            }
+        }
+        Command::BudgetStatus { json } => {
+            let breaker = barq_bridge::spend_ledger::seeded_breaker(
+                &load_bridge_config(&repo_root)?.budget,
+                barq_bridge::spend_ledger::default_path().as_deref(),
+            )?;
+            let payload = budget_status_payload(&breaker);
             if json {
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {

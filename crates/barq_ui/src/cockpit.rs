@@ -351,6 +351,16 @@ pub struct CockpitDaemonSnapshot {
     pub pre_run_estimate_max_usd: f64,
 }
 
+/// What `barq-daemon budget-status --json` prints: the caps and today's spend, nothing else.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BudgetStatusSnapshot {
+    pub task_spent_usd: f64,
+    pub per_task_limit_usd: f64,
+    pub daily_spent_usd: f64,
+    pub daily_limit_usd: f64,
+    pub alert_percent: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CockpitState {
     pub meter: SpendCacheMeter,
@@ -379,6 +389,10 @@ pub struct CockpitState {
     pub guard_policy: barq_forge::GuardPolicy,
     #[serde(default)]
     pub forge_catalog: Option<ForgeCatalogSummary>,
+    /// The caps the user configured, mirrored from settings so a budget refresh can hand them to
+    /// the daemon. `None` means "use the defaults", exactly as the agent's own daemon does.
+    #[serde(default)]
+    pub budget_caps: Option<barq_router::BudgetCaps>,
     #[serde(default = "default_true")]
     pub mizan_enabled: bool,
     #[serde(default)]
@@ -432,6 +446,7 @@ impl Default for CockpitState {
             guard_results: Vec::new(),
             guard_policy: barq_forge::GuardPolicy::default(),
             forge_catalog: None,
+            budget_caps: None,
             mizan_enabled: true,
             mizan_key_present: None,
             mizan_reachable: None,
@@ -466,6 +481,16 @@ pub struct ForgeOnboardingCardState {
 }
 
 impl CockpitState {
+    /// Takes only the meter fields, so a budget refresh cannot clobber the worktrees, steers or
+    /// control state the Cockpit window owns.
+    pub fn apply_budget_status(&mut self, status: &BudgetStatusSnapshot) {
+        self.meter.task_spent_usd = status.task_spent_usd;
+        self.meter.per_task_limit_usd = status.per_task_limit_usd;
+        self.meter.daily_spent_usd = status.daily_spent_usd;
+        self.meter.daily_limit_usd = status.daily_limit_usd;
+        self.meter.alert_percent = status.alert_percent;
+    }
+
     pub fn apply_daemon_snapshot(&mut self, snapshot: CockpitDaemonSnapshot) {
         self.meter.task_spent_usd = snapshot.task_spent_usd;
         self.meter.per_task_limit_usd = snapshot.per_task_limit_usd;
