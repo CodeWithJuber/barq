@@ -2,6 +2,7 @@ pub mod contract;
 pub mod diagnostics;
 pub mod edit_router;
 pub mod error;
+pub mod evidence;
 pub mod loop_engine;
 
 pub use diagnostics::{

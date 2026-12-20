@@ -1,0 +1,454 @@
+//! Runs a requirement contract's machine gates and keeps the result as evidence.
+//!
+//! A gate is a shell command from `.barq/contract.yaml`, run in the repo root with the developer's
+//! own permissions, exactly like typing it. It is not sandboxed on purpose (real checks need the
+//! real toolchain); a contract that wants isolation says so in its `check`, for example
+//! `barq-daemon sandbox-run ./tests/gate.sh`. Nothing here runs unless a person invokes it.
+
+use anyhow::{Context, Result, bail};
+use barq_harness::contract::{Contract, Gate, GateKind};
+use barq_harness::evidence::{Evidence, GateRun, Outcome};
+use barq_sandbox::is_secret_env_name;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+use tokio::time::timeout;
+
+pub const EVIDENCE_PATH: &str = ".barq/evidence/contract-gates.json";
+const DEFAULT_GATE_TIMEOUT_SECS: u64 = 300;
+const MAX_GATE_TIMEOUT_SECS: u64 = 3600;
+const MAX_EVIDENCE_BYTES: u64 = 256 * 1024;
+const TAIL_LINES: usize = 20;
+const TAIL_MAX_BYTES: usize = 2048;
+
+/// What one invocation produced: the evidence to store, plus a short output tail per gate for the
+/// terminal. The tails are never written to disk.
+#[derive(Debug)]
+pub struct GateRunReport {
+    pub evidence: Evidence,
+    pub ran: Vec<GateRun>,
+    pub tails: Vec<(String, String)>,
+}
+
+/// Runs every machine gate of `contract`, or only `only` when given, one after another (gates may
+/// share ports, databases and build directories). A human gate cannot be run.
+pub async fn run_gates(
+    repo_root: &Path,
+    contract: &Contract,
+    only: Option<&str>,
+) -> Result<GateRunReport> {
+    let selected = select_gates(contract, only)?;
+    let mut ran = Vec::new();
+    let mut tails = Vec::new();
+    for gate in selected {
+        let (run, tail) = run_gate(repo_root, gate).await;
+        tails.push((run.gate.clone(), tail));
+        ran.push(run);
+    }
+    let previous = load_evidence(repo_root)?;
+    let evidence = Evidence::updated(
+        previous,
+        contract,
+        chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339(),
+        ran.clone(),
+    );
+    save_evidence(repo_root, &evidence)?;
+    Ok(GateRunReport {
+        evidence,
+        ran,
+        tails,
+    })
+}
+
+fn select_gates<'a>(contract: &'a Contract, only: Option<&str>) -> Result<Vec<&'a Gate>> {
+    let machine: Vec<&Gate> = contract
+        .acceptance_gates
+        .iter()
+        .filter(|gate| gate.kind == GateKind::Machine)
+        .collect();
+    let Some(wanted) = only else {
+        if machine.is_empty() {
+            bail!("the contract has no machine gates to run");
+        }
+        return Ok(machine);
+    };
+    if let Some(gate) = machine.iter().find(|gate| gate.id == wanted) {
+        return Ok(vec![gate]);
+    }
+    if contract
+        .acceptance_gates
+        .iter()
+        .any(|gate| gate.id == wanted)
+    {
+        bail!("gate {wanted} is a human gate; Barq cannot run it");
+    }
+    bail!("the contract has no gate {wanted}")
+}
+
+async fn run_gate(repo_root: &Path, gate: &Gate) -> (GateRun, String) {
+    let started = Instant::now();
+    let limit = Duration::from_secs(
+        gate.timeout_secs
+            .unwrap_or(DEFAULT_GATE_TIMEOUT_SECS)
+            .min(MAX_GATE_TIMEOUT_SECS),
+    );
+    let (outcome, exit_code, tail) =
+        match spawn_gate(repo_root, gate.check.as_deref().unwrap_or("")) {
+            Err(err) => (Outcome::SpawnFailed, None, err.to_string()),
+            // On timeout the future is dropped, which drops the child, and `kill_on_drop` ends the shell.
+            // shortcut: only the shell is killed, not processes it started; add a process group if gates
+            // start long-lived servers.
+            Ok(child) => match timeout(limit, child.wait_with_output()).await {
+                Err(_) => (
+                    Outcome::TimedOut,
+                    None,
+                    format!("timed out after {}s", limit.as_secs()),
+                ),
+                Ok(Err(err)) => (Outcome::SpawnFailed, None, err.to_string()),
+                Ok(Ok(output)) => {
+                    let outcome = if output.status.success() {
+                        Outcome::Passed
+                    } else {
+                        Outcome::Failed
+                    };
+                    (
+                        outcome,
+                        output.status.code(),
+                        output_tail(&output.stdout, &output.stderr),
+                    )
+                }
+            },
+        };
+    let run = GateRun {
+        gate: gate.id.clone(),
+        outcome,
+        exit_code,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    (run, tail)
+}
+
+fn spawn_gate(repo_root: &Path, check: &str) -> std::io::Result<tokio::process::Child> {
+    let mut command = if cfg!(windows) {
+        let mut shell = Command::new("cmd");
+        shell.args(["/C", check]);
+        shell
+    } else {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", check]);
+        shell
+    };
+    for name in
+        secret_env_names(std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned()))
+    {
+        command.env_remove(name);
+    }
+    command
+        .current_dir(repo_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+/// A gate command should not see the developer's tokens just because it was run from their shell.
+fn secret_env_names(names: impl Iterator<Item = String>) -> Vec<String> {
+    names.filter(|name| is_secret_env_name(name)).collect()
+}
+
+fn output_tail(stdout: &[u8], stderr: &[u8]) -> String {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+    let mut start = tail.len().saturating_sub(TAIL_MAX_BYTES);
+    while !tail.is_char_boundary(start) {
+        start += 1;
+    }
+    tail[start..].to_string()
+}
+
+fn evidence_file(repo_root: &Path) -> PathBuf {
+    repo_root.join(EVIDENCE_PATH)
+}
+
+/// `Ok(None)` when no gate has been run. A file that exists but cannot be read or parsed is an
+/// error: it must not quietly turn into "nothing has run".
+pub fn load_evidence(repo_root: &Path) -> Result<Option<Evidence>> {
+    let path = evidence_file(repo_root);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => bail!("{EVIDENCE_PATH} is not a regular file"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).context("could not inspect the gate evidence file"),
+    }
+    let mut text = String::new();
+    File::open(&path)
+        .and_then(|file| file.take(MAX_EVIDENCE_BYTES + 1).read_to_string(&mut text))
+        .context("could not read the gate evidence file")?;
+    if text.len() as u64 > MAX_EVIDENCE_BYTES {
+        bail!("{EVIDENCE_PATH} is larger than {MAX_EVIDENCE_BYTES} bytes");
+    }
+    serde_json::from_str(&text)
+        .map(Some)
+        .with_context(|| format!("{EVIDENCE_PATH} is not valid gate evidence"))
+}
+
+/// A repo can ship `.barq/` entries of its own, so nothing here follows a link: both directories
+/// must be real directories, and the temp file is created exclusively (`create_new` is O_EXCL, which
+/// fails on a planted symlink instead of writing through it). `rename` replaces a link at the final
+/// path rather than following it.
+fn save_evidence(repo_root: &Path, evidence: &Evidence) -> Result<()> {
+    let path = evidence_file(repo_root);
+    let dir = path.parent().context("evidence path has no parent")?;
+    ensure_real_dir(&repo_root.join(".barq"))?;
+    ensure_real_dir(dir)?;
+    let temp = dir.join(format!(".contract-gates.{}.tmp", std::process::id()));
+    // A leftover from a crashed run; removing a symlink here removes the link, not its target.
+    let _ = fs::remove_file(&temp);
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .and_then(|mut file| file.write_all(&serde_json::to_vec_pretty(evidence)?));
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(err).context("could not write the gate evidence file");
+    }
+    fs::rename(&temp, &path).context("could not replace the gate evidence file")
+}
+
+fn ensure_real_dir(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => bail!(
+            "{} is not a real directory (links are not followed)",
+            dir.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(dir).with_context(|| format!("could not create {}", dir.display()))
+        }
+        Err(err) => Err(err).with_context(|| format!("could not inspect {}", dir.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn contract(gates: &str) -> Contract {
+        Contract::parse(&format!(
+            "requirement: R\ntitle: T\nacceptance_gates:\n{gates}"
+        ))
+        .expect("contract parses")
+    }
+
+    const PASS_FAIL_HUMAN: &str = "  - {id: G-1, type: machine, check: exit 0}\n  - {id: G-2, type: machine, check: exit 3}\n  - {id: G-3, type: human, owner: o, question: q}\n";
+
+    #[tokio::test]
+    async fn gates_run_in_order_record_their_exit_codes_and_are_saved() {
+        let repo = TempDir::new().expect("repo");
+        let report = run_gates(repo.path(), &contract(PASS_FAIL_HUMAN), None)
+            .await
+            .expect("runs");
+        let summary: Vec<_> = report
+            .ran
+            .iter()
+            .map(|run| (run.gate.as_str(), run.outcome, run.exit_code))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("G-1", Outcome::Passed, Some(0)),
+                ("G-2", Outcome::Failed, Some(3)),
+            ]
+        );
+        let stored = load_evidence(repo.path()).expect("loads").expect("present");
+        assert_eq!(stored, report.evidence);
+    }
+
+    #[tokio::test]
+    async fn a_single_gate_can_be_rerun_without_losing_the_others() {
+        let repo = TempDir::new().expect("repo");
+        let contract = contract(PASS_FAIL_HUMAN);
+        run_gates(repo.path(), &contract, None).await.expect("all");
+        let report = run_gates(repo.path(), &contract, Some("G-1"))
+            .await
+            .expect("one");
+        assert_eq!(report.ran.len(), 1);
+        assert_eq!(report.evidence.runs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_machine_gates_that_exist_can_be_selected() {
+        let repo = TempDir::new().expect("repo");
+        let contract = contract(PASS_FAIL_HUMAN);
+        let human = run_gates(repo.path(), &contract, Some("G-3")).await;
+        assert!(human.expect_err("human").to_string().contains("human gate"));
+        let missing = run_gates(repo.path(), &contract, Some("G-9")).await;
+        assert!(
+            missing
+                .expect_err("missing")
+                .to_string()
+                .contains("no gate G-9")
+        );
+        assert!(
+            load_evidence(repo.path()).expect("loads").is_none(),
+            "a refused selection must not write evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_cannot_be_started_is_a_failure_not_a_pass() {
+        let repo = TempDir::new().expect("repo");
+        let contract = contract("  - {id: G-1, type: machine, check: exit 0}\n");
+        let (run, tail) = run_gate(
+            &repo.path().join("missing-dir"),
+            &contract.acceptance_gates[0],
+        )
+        .await;
+        assert_eq!(run.outcome, Outcome::SpawnFailed);
+        assert_eq!(run.exit_code, None);
+        assert!(!tail.is_empty(), "the reason should reach the terminal");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_gate_that_outlives_its_timeout_is_stopped_and_marked_timed_out() {
+        let repo = TempDir::new().expect("repo");
+        let started = Instant::now();
+        let report = run_gates(
+            repo.path(),
+            &contract("  - {id: G-1, type: machine, check: sleep 30, timeout_secs: 1}\n"),
+            None,
+        )
+        .await
+        .expect("runs");
+        assert_eq!(report.ran[0].outcome, Outcome::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_gate_runs_in_the_repo_root_and_its_output_tail_is_kept_for_the_terminal_only() {
+        let repo = TempDir::new().expect("repo");
+        fs::write(repo.path().join("marker.txt"), "x").expect("marker");
+        let report = run_gates(
+            repo.path(),
+            &contract("  - {id: G-1, type: machine, check: 'test -f marker.txt && echo hello-from-gate'}\n"),
+            None,
+        )
+        .await
+        .expect("runs");
+        assert_eq!(report.ran[0].outcome, Outcome::Passed);
+        assert!(report.tails[0].1.contains("hello-from-gate"));
+        let stored = fs::read_to_string(repo.path().join(EVIDENCE_PATH)).expect("file");
+        assert!(
+            !stored.contains("hello-from-gate"),
+            "output must not be persisted"
+        );
+    }
+
+    #[test]
+    fn only_secret_looking_variables_are_withheld_from_a_gate() {
+        let names = ["PATH", "HOME", "GITHUB_TOKEN", "MY_API_KEY", "CARGO_HOME"]
+            .into_iter()
+            .map(String::from);
+        let withheld = secret_env_names(names);
+        assert!(withheld.contains(&"GITHUB_TOKEN".to_string()));
+        assert!(withheld.contains(&"MY_API_KEY".to_string()));
+        assert!(
+            !withheld.contains(&"PATH".to_string())
+                && !withheld.contains(&"CARGO_HOME".to_string())
+        );
+    }
+
+    #[test]
+    fn the_output_tail_is_bounded_by_lines_and_bytes_on_a_char_boundary() {
+        let many_lines = (0..100).map(|n| format!("line {n}\n")).collect::<String>();
+        let tail = output_tail(many_lines.as_bytes(), b"");
+        assert_eq!(tail.lines().count(), TAIL_LINES);
+        assert!(tail.ends_with("line 99"));
+
+        let wide = "é".repeat(TAIL_MAX_BYTES);
+        assert!(output_tail(wide.as_bytes(), b"").len() <= TAIL_MAX_BYTES);
+    }
+
+    #[test]
+    fn unusable_evidence_is_an_error_and_no_file_means_nothing_has_run() {
+        let repo = TempDir::new().expect("repo");
+        fs::create_dir_all(repo.path().join(".barq/evidence")).expect("dir");
+        fs::write(repo.path().join(EVIDENCE_PATH), "{ not json").expect("write");
+        assert!(load_evidence(repo.path()).is_err());
+        assert!(
+            load_evidence(TempDir::new().expect("empty").path())
+                .expect("ok")
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_behind_a_symlink_is_refused() {
+        let outside = TempDir::new().expect("outside");
+        let target = outside.path().join("evidence.json");
+        fs::write(&target, "{}").expect("write");
+        let repo = TempDir::new().expect("repo");
+        fs::create_dir_all(repo.path().join(".barq/evidence")).expect("dir");
+        std::os::unix::fs::symlink(&target, repo.path().join(EVIDENCE_PATH)).expect("symlink");
+        assert!(
+            load_evidence(repo.path())
+                .expect_err("refused")
+                .to_string()
+                .contains("not a regular file")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_planted_symlink_at_the_temp_path_is_not_written_through() {
+        let outside = TempDir::new().expect("outside");
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "keep me").expect("victim");
+        let repo = TempDir::new().expect("repo");
+        let dir = repo.path().join(".barq/evidence");
+        fs::create_dir_all(&dir).expect("dir");
+        let temp = dir.join(format!(".contract-gates.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &temp).expect("plant");
+
+        run_gates(repo.path(), &contract(PASS_FAIL_HUMAN), None)
+            .await
+            .expect("runs");
+
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "keep me");
+        assert!(load_evidence(repo.path()).expect("loads").is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_evidence_directory_is_refused() {
+        let outside = TempDir::new().expect("outside");
+        let repo = TempDir::new().expect("repo");
+        fs::create_dir_all(repo.path().join(".barq")).expect("dir");
+        std::os::unix::fs::symlink(outside.path(), repo.path().join(".barq/evidence"))
+            .expect("plant");
+
+        let result = run_gates(repo.path(), &contract(PASS_FAIL_HUMAN), None).await;
+
+        assert!(
+            result
+                .expect_err("refused")
+                .to_string()
+                .contains("not a real directory")
+        );
+        assert_eq!(fs::read_dir(outside.path()).expect("outside").count(), 0);
+    }
+}

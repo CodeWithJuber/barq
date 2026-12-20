@@ -110,6 +110,11 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
+    /// Requirement contract (`.barq/contract.yaml`): validate it, run its gates, read the evidence.
+    Contract {
+        #[command(subcommand)]
+        action: ContractAction,
+    },
     /// Emit a CockpitDaemonSnapshot JSON or status summary.
     CockpitStatus {
         #[arg(long)]
@@ -211,6 +216,146 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum ContractAction {
+    /// Parse and validate the contract. Exits non-zero when it is missing or invalid.
+    Check {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what the stored gate evidence says about the current contract. Runs nothing.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the contract's machine gates (all, or one with --gate) and store the evidence.
+    /// Each gate is a shell command from the contract file, run in the repo root as you.
+    /// Exits non-zero when any gate that ran did not pass.
+    Run {
+        #[arg(long)]
+        gate: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn load_required_contract(repo_root: &Path) -> Result<barq_harness::contract::Contract> {
+    barq_harness::contract::load(repo_root)?
+        .ok_or_else(|| anyhow::anyhow!("no contract at {}", barq_harness::contract::CONTRACT_PATH))
+}
+
+fn print_verdict(verdict: &barq_harness::evidence::Verdict) {
+    let list = |ids: &[String]| {
+        if ids.is_empty() {
+            "-".to_string()
+        } else {
+            ids.join(", ")
+        }
+    };
+    println!("  passed:        {}", list(&verdict.passed));
+    println!("  failed:        {}", list(&verdict.failed));
+    println!("  not run:       {}", list(&verdict.not_run));
+    println!(
+        "  human pending: {} (Barq cannot record a sign-off yet)",
+        list(&verdict.human_pending)
+    );
+    if verdict.stale_evidence {
+        println!("  note: stored evidence was made against an earlier contract and was ignored");
+    }
+    println!(
+        "  complete:      {}",
+        if verdict.complete() { "yes" } else { "no" }
+    );
+}
+
+async fn handle_contract(repo_root: &Path, action: ContractAction) -> Result<()> {
+    use barq_harness::evidence::{Outcome, evaluate};
+    let contract = load_required_contract(repo_root)?;
+    match action {
+        ContractAction::Check { json } => {
+            let machine = contract
+                .acceptance_gates
+                .iter()
+                .filter(|gate| gate.kind == barq_harness::contract::GateKind::Machine)
+                .count();
+            let human = contract.acceptance_gates.len() - machine;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "requirement": contract.requirement,
+                        "title": contract.title,
+                        "hash": contract.hash(),
+                        "machine_gates": machine,
+                        "human_gates": human,
+                    })
+                );
+            } else {
+                println!("contract {}: {}", contract.requirement, contract.title);
+                println!("  {machine} machine gate(s), {human} human gate(s)");
+                println!("  hash {}", contract.hash());
+            }
+        }
+        ContractAction::Status { json } => {
+            let evidence = barq_bridge::contract_gates::load_evidence(repo_root)?;
+            let verdict = evaluate(&contract, evidence.as_ref());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "contract_hash": contract.hash(),
+                        "complete": verdict.complete(),
+                        "verdict": verdict,
+                        "ran_at": evidence.map(|found| found.ran_at),
+                    }))?
+                );
+            } else {
+                println!("contract {}: {}", contract.requirement, contract.title);
+                print_verdict(&verdict);
+            }
+        }
+        ContractAction::Run { gate, json } => {
+            let report =
+                barq_bridge::contract_gates::run_gates(repo_root, &contract, gate.as_deref())
+                    .await?;
+            let verdict = evaluate(&contract, Some(&report.evidence));
+            let all_passed = report.ran.iter().all(|run| run.outcome == Outcome::Passed);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "contract_hash": contract.hash(),
+                        "complete": verdict.complete(),
+                        "ran": report.ran,
+                        "verdict": verdict,
+                    }))?
+                );
+            } else {
+                for run in &report.ran {
+                    println!(
+                        "{} {:?} (exit {:?}, {} ms)",
+                        run.gate, run.outcome, run.exit_code, run.duration_ms
+                    );
+                }
+                print_verdict(&verdict);
+            }
+            for (gate_id, tail) in &report.tails {
+                let failed = report
+                    .ran
+                    .iter()
+                    .any(|run| &run.gate == gate_id && run.outcome != Outcome::Passed);
+                if failed && !tail.is_empty() {
+                    eprintln!("--- {gate_id} output (last lines) ---\n{tail}");
+                }
+            }
+            if !all_passed {
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_mizan_env_overrides(
@@ -584,6 +729,7 @@ async fn main() -> Result<()> {
                 std::process::exit(output.exit_code.unwrap_or(1));
             }
         }
+        Command::Contract { action } => handle_contract(&repo_root, action).await?,
         Command::CockpitStatus { json } => {
             let budget_breaker =
                 HardBudgetBreaker::from_caps(&load_bridge_config(&repo_root)?.budget)?;
