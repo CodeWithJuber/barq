@@ -292,9 +292,7 @@ fn current_verdict(
     evidence: Option<&barq_harness::evidence::Evidence>,
 ) -> Result<barq_harness::evidence::Verdict> {
     let data_dir = barq_bridge::contract_gates::data_dir()?;
-    let signoffs = barq_bridge::contract_gates::load_signoffs(repo_root, &data_dir)?;
-    Ok(barq_harness::evidence::evaluate(contract, evidence)
-        .with_signoffs(contract, signoffs.as_ref()))
+    barq_bridge::contract_gates::current_verdict(repo_root, Some(&data_dir), contract, evidence)
 }
 
 /// Not a security boundary: a script can allocate a terminal or write the file. It keeps an

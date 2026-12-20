@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, bail};
 use barq_harness::contract::{Contract, Gate, GateKind};
-use barq_harness::evidence::{Evidence, GateRun, Outcome, Signoffs};
+use barq_harness::evidence::{Evidence, GateRun, Outcome, Signoffs, Verdict, evaluate};
 use barq_sandbox::is_secret_env_name;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -216,6 +216,22 @@ pub fn signoffs_file(repo_root: &Path, data_dir: &Path) -> Result<PathBuf> {
 /// `Ok(None)` when nobody has signed. An unreadable file is an error, never "nobody signed".
 pub fn load_signoffs(repo_root: &Path, data_dir: &Path) -> Result<Option<Signoffs>> {
     load_record(&signoffs_file(repo_root, data_dir)?, "the sign-off record")
+}
+
+/// What the evidence and the sign-offs say about `contract` right now. `evidence` is passed in
+/// because `contract run` already holds fresh results. With no `data_dir` no sign-off can be found,
+/// so every human gate stays pending.
+pub fn current_verdict(
+    repo_root: &Path,
+    data_dir: Option<&Path>,
+    contract: &Contract,
+    evidence: Option<&Evidence>,
+) -> Result<Verdict> {
+    let signoffs = match data_dir {
+        Some(dir) => load_signoffs(repo_root, dir)?,
+        None => None,
+    };
+    Ok(evaluate(contract, evidence).with_signoffs(contract, signoffs.as_ref()))
 }
 
 /// True when the repo itself carries a sign-off file. It is ignored, and the caller should say so.
