@@ -273,6 +273,25 @@ pub fn barq_daemon_env(cx: &App) -> HashMap<String, String> {
             mode.as_str().to_string(),
         );
     }
+    if let Some(inject) = barq.harness_auto_inject {
+        env.insert("BARQ_HARNESS_INJECT".to_string(), inject.to_string());
+    }
+    // Only guards set below `block` are sent; the daemon needs nothing else.
+    let relaxed: std::collections::BTreeMap<&str, &str> = barq
+        .forgekit_guards
+        .iter()
+        .flatten()
+        .filter_map(|(id, mode)| match mode {
+            settings::BarqGuardMode::Block => None,
+            settings::BarqGuardMode::Warn => Some((id.as_str(), "warn")),
+            settings::BarqGuardMode::Off => Some((id.as_str(), "off")),
+        })
+        .collect();
+    if !relaxed.is_empty()
+        && let Ok(json) = serde_json::to_string(&relaxed)
+    {
+        env.insert("BARQ_GUARD_MODES".to_string(), json);
+    }
     if let Ok(caps) = barq_router::BudgetCaps::from_optional(
         barq.budget_task_usd.map(f64::from),
         barq.budget_daily_usd.map(f64::from),
@@ -2473,6 +2492,32 @@ mod tests {
             "invalid set must not reach the daemon"
         );
         assert!(!env.contains_key("BARQ_BUDGET_DAILY_USD"));
+    }
+
+    #[gpui::test]
+    async fn barq_daemon_env_carries_harness_and_only_relaxed_guards(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        set_barq_settings(cx, |barq| {
+            barq.harness_auto_inject = Some(false);
+            barq.forgekit_guards = Some(
+                [
+                    ("secret-redact".to_string(), settings::BarqGuardMode::Warn),
+                    ("doom-loop".to_string(), settings::BarqGuardMode::Off),
+                    ("protect-paths".to_string(), settings::BarqGuardMode::Block),
+                ]
+                .into(),
+            );
+        });
+        let env = cx.update(|cx| barq_daemon_env(cx));
+        assert_eq!(
+            env.get("BARQ_HARNESS_INJECT").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            env.get("BARQ_GUARD_MODES").map(String::as_str),
+            Some(r#"{"doom-loop":"off","secret-redact":"warn"}"#),
+            "block is the default and is not sent"
+        );
     }
 
     fn init_registry(

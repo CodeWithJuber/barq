@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod client;
 pub mod cortex;
 pub mod error;
+pub mod guard_policy;
 pub mod guards;
 pub mod onboarding;
 pub mod registry;
@@ -19,6 +20,10 @@ pub use cortex::{
     build_cortex_subprocess_spec, classify_cortex_tool_policy, probe_and_pin_cortex,
 };
 pub use error::ForgeError;
+pub use guard_policy::{
+    GuardMode, GuardPolicy, GuardRegistry, GuardSpec, HARD_GUARDS, RejectedOverride,
+    guard_id_for_kind,
+};
 pub use guards::{
     DoomLoopTracker, GuardCheckResult, GuardKind, GuardVerdict, run_impact_guard,
     run_local_guard_sweep, run_precommit_gate, run_preflight_guard, run_protect_paths,

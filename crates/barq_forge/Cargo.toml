@@ -14,6 +14,7 @@ path = "src/barq_forge.rs"
 [dependencies]
 barq_bridge.workspace = true
 hex.workspace = true
+log.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true

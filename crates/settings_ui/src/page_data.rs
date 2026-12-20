@@ -14,8 +14,8 @@ use crate::{
     SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
     pages::{
         open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
-        render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
-        render_skills_setup_page, render_tool_permissions_setup_page,
+        render_forge_guards_page, render_llm_providers_page, render_mcp_servers_page,
+        render_sandbox_settings_page, render_skills_setup_page, render_tool_permissions_setup_page,
     },
 };
 
@@ -305,6 +305,30 @@ fn barq_forgekit_page() -> SettingsPage {
                 metadata: None,
                 files: USER | PROJECT,
             }),
+            SettingsPageItem::SectionHeader("Coding harness"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Add ForgeKit Context Automatically",
+                description: "Put the ForgeKit handoff and memory recall in front of every coding turn without being asked. The added context shows in the Mizan workflow timeline.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.harness_auto_inject"),
+                    pick: |settings_content| {
+                        settings_content
+                            .barq
+                            .as_ref()?
+                            .harness_auto_inject
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .barq
+                            .get_or_insert_default()
+                            .harness_auto_inject = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
             SettingsPageItem::SectionHeader("Command palette"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Show Labs Commands",
@@ -328,6 +352,20 @@ fn barq_forgekit_page() -> SettingsPage {
                 }),
                 metadata: None,
                 files: USER,
+            }),
+            SettingsPageItem::SectionHeader("Guard modes"),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "Guards".into(),
+                r#type: Default::default(),
+                json_path: Some("barq.forgekit_guards"),
+                description: Some(
+                    "Set each ForgeKit guard to block, warn or off. The list comes from the bundled ForgeKit."
+                        .into(),
+                ),
+                search_aliases: &["guard", "protect paths", "secret", "dep gate", "doom loop", "hook"],
+                in_json: false,
+                files: USER,
+                render: render_forge_guards_page,
             }),
             SettingsPageItem::SectionHeader("Run ForgeKit"),
             SettingsPageItem::ActionLink(ActionLink {

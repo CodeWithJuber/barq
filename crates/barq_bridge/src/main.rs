@@ -265,6 +265,37 @@ fn apply_budget_env_overrides(
     Ok(())
 }
 
+/// A malformed value is an error for the same reason as a malformed cap: a silent fallback would
+/// make the settings page and the daemon disagree about what is enforced.
+fn apply_harness_env_overrides(
+    config: &mut BridgeConfig,
+    inject_raw: Option<&str>,
+    guard_modes_raw: Option<&str>,
+) -> Result<()> {
+    if let Some(raw) = inject_raw.map(str::trim).filter(|value| !value.is_empty()) {
+        config.harness.auto_inject = match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => anyhow::bail!("BARQ_HARNESS_INJECT must be true or false, got {raw:?}"),
+        };
+    }
+    if let Some(raw) = guard_modes_raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let modes: std::collections::BTreeMap<String, String> = serde_json::from_str(raw)
+            .map_err(|error| anyhow::anyhow!("BARQ_GUARD_MODES is not a JSON object: {error}"))?;
+        if let Some((id, mode)) = modes
+            .iter()
+            .find(|(_, mode)| !matches!(mode.as_str(), "warn" | "off"))
+        {
+            anyhow::bail!("BARQ_GUARD_MODES: {id} has mode {mode:?}; expected \"warn\" or \"off\"");
+        }
+        config.harness.guard_modes = modes;
+    }
+    Ok(())
+}
+
 fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
     let config_path = repo_root.join(".barq").join("bridge.json");
     let mut config = if config_path.is_file() {
@@ -284,6 +315,11 @@ fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
         std::env::var("BARQ_BUDGET_TASK_USD").ok().as_deref(),
         std::env::var("BARQ_BUDGET_DAILY_USD").ok().as_deref(),
         std::env::var("BARQ_BUDGET_ALERT_PERCENT").ok().as_deref(),
+    )?;
+    apply_harness_env_overrides(
+        &mut config,
+        std::env::var("BARQ_HARNESS_INJECT").ok().as_deref(),
+        std::env::var("BARQ_GUARD_MODES").ok().as_deref(),
     )?;
     Ok(config)
 }
@@ -905,6 +941,31 @@ mod tests {
                 cfg.budget, before,
                 "a rejected override must not change the caps"
             );
+        }
+    }
+
+    #[test]
+    fn harness_env_overrides_apply_and_reject_bad_values_without_changing_config() {
+        let mut cfg = BridgeConfig::default_for_repo("/tmp/barq-harness-env");
+        assert!(cfg.harness.auto_inject, "injection is on by default");
+
+        apply_harness_env_overrides(
+            &mut cfg,
+            Some("false"),
+            Some(r#"{"secret-redact":"warn","doom-loop":"off"}"#),
+        )
+        .expect("valid");
+        assert!(!cfg.harness.auto_inject);
+        assert_eq!(cfg.harness.guard_modes.len(), 2);
+
+        let before = cfg.harness.clone();
+        for (inject, modes) in [
+            (Some("maybe"), None),
+            (None, Some("not json")),
+            (None, Some(r#"{"protect-paths":"allow"}"#)),
+        ] {
+            assert!(apply_harness_env_overrides(&mut cfg, inject, modes).is_err());
+            assert_eq!(cfg.harness, before, "a rejected override changes nothing");
         }
     }
 

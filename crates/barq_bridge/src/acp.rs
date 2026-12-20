@@ -91,6 +91,7 @@ struct OutboundNotification<'a, T: Serialize> {
 struct AcpSessionState {
     cwd: PathBuf,
     session_start: Option<SessionStartContext>,
+    injection: crate::harness_context::InjectionState,
     pub pending_steers: Vec<String>,
     pub mode: MizanMode,
     pub last_attestation: Option<MizanAttestation>,
@@ -106,6 +107,7 @@ impl AcpSessionState {
         Self {
             cwd,
             session_start: None,
+            injection: crate::harness_context::InjectionState::default(),
             pending_steers: Vec::new(),
             mode,
             last_attestation: None,
@@ -861,6 +863,35 @@ impl AcpServer {
             (session.mode, steer, ctx_chars)
         };
 
+        // The harness, not the developer, puts ForgeKit and memory context in front of the turn.
+        let harness = &self.config.harness;
+        // Worked out on a copy: a turn the budget refuses or Mizan rejects must not count as
+        // having delivered the first-turn context.
+        let mut injection = self
+            .sessions
+            .get(session_key)
+            .map(|session| session.injection.clone())
+            .unwrap_or_default();
+        let turn_context = if harness.auto_inject {
+            let start = self
+                .sessions
+                .get(session_key)
+                .and_then(|session| session.session_start.clone());
+            crate::harness_context::build_turn_context(
+                &mut injection,
+                &crate::harness_context::HarnessInputs {
+                    repo_root,
+                    prompt: user_prompt,
+                    session_start: start.as_ref(),
+                    guard_modes: &harness.guard_modes,
+                },
+            )
+        } else {
+            None
+        };
+        let context_chars =
+            context_chars + turn_context.as_ref().map_or(0, |turn| turn.block.len());
+
         // P0-3: Pre-run cost estimate & deterministic hard cap BEFORE calling Mizan.
         let estimate = self.budget_breaker.estimate_pre_run(
             ProviderKind::OpenAi,
@@ -936,10 +967,22 @@ impl AcpServer {
         );
         self.persist_session_snapshot(session_key, repo_root);
 
+        if let Some(turn) = &turn_context {
+            self.record_workflow_step(
+                session_key,
+                MizanWorkflowStep {
+                    stage: MizanWorkflowStage::Task,
+                    label: "Harness context added".to_string(),
+                    detail: Some(turn.summary.clone()),
+                    status: "completed".to_string(),
+                },
+            );
+        }
         let content = match steer {
             Some(steer_text) => format!("[Operator steer]\n{steer_text}\n\n{user_prompt}"),
             None => user_prompt.to_string(),
         };
+        let content = crate::harness_context::with_context(turn_context.as_ref(), &content);
         let stream_req = MizanChatStreamRequest {
             session_id: session_key.to_string(),
             content,
@@ -950,6 +993,9 @@ impl AcpServer {
             Ok(stream) => stream,
             Err(err) => return self.write_mizan_rpc_error(writer, request_id, &err).await,
         };
+        if let Some(session) = self.sessions.get_mut(session_key) {
+            session.injection = injection;
+        }
 
         let mut line_buf = String::new();
         let mut stdin_eof = false;
@@ -3574,6 +3620,153 @@ mod tests {
         drop(client_lines2);
         ok_task.await.expect("ok server finishes");
         server_handle.await.expect("mock anthropic completes");
+    }
+
+    /// Runs two coding prompts through a mock Mizan and returns the `content` each one carried.
+    async fn mizan_request_contents(
+        repo: &Path,
+        mutate_config: impl FnOnce(&mut BridgeConfig),
+    ) -> Vec<String> {
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mizan");
+        let addr = listener.local_addr().expect("addr");
+        let contents = Arc::new(Mutex::new(Vec::<String>::new()));
+        let contents_srv = contents.clone();
+        let mock_server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let (_, _, request) = read_http_request(&mut socket).await;
+                contents_srv
+                    .lock()
+                    .await
+                    .push(request["content"].as_str().unwrap_or_default().to_string());
+                let sse = concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"delta\":\"ok\"}\n\n",
+                    "event: done\ndata: {\"stop_reason\":\"end_turn\"}\n\n"
+                );
+                socket.write_all(sse.as_bytes()).await.expect("write");
+                socket.shutdown().await.expect("shutdown");
+            }
+        });
+
+        let vault_dir = TempDir::new().expect("vault dir");
+        let vault = LocalVaultFallback::open(vault_dir.path().join("vault.json"), "pass");
+        let mut cred_store = VerifiedCredentialStore::new(vault.clone());
+        cred_store
+            .store_and_verify("barq", "mizan_api_key", "mizan-vault-key-001")
+            .expect("store mizan key");
+        let mut config = BridgeConfig::default_for_repo(repo);
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        config.mizan.enabled = true;
+        config.mizan.server_url = Some(format!("http://{addr}"));
+        mutate_config(&mut config);
+        let mut server = AcpServer::new(config)
+            .expect("acp server")
+            .with_local_vault(vault);
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let server_task = tokio::spawn(async move {
+            server
+                .serve(BufReader::new(server_read), server_write)
+                .await
+                .expect("server completes");
+        });
+        let mut lines = BufReader::new(client_read).lines();
+
+        let new_req = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "session/new",
+            "params": acp::NewSessionRequest::new(repo.to_path_buf()),
+        });
+        client_write
+            .write_all(format!("{new_req}\n").as_bytes())
+            .await
+            .expect("write new");
+        let new_resp: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                .expect("json");
+        let session_id: acp::SessionId =
+            serde_json::from_value(new_resp["result"]["sessionId"].clone()).expect("session id");
+
+        for (id, prompt) in [(2, "Refactor the parser"), (3, "Now add tests")] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+                "params": acp::PromptRequest::new(session_id.clone(), vec![prompt.into()]),
+            });
+            client_write
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .expect("write prompt");
+            loop {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                        .expect("json");
+                if parsed.get("method").is_none() {
+                    break;
+                }
+            }
+        }
+        client_write.shutdown().await.expect("shutdown");
+        drop(client_write);
+        server_task.await.expect("server task");
+        mock_server.await.expect("mock server");
+        let recorded = contents.lock().await.clone();
+        recorded
+    }
+
+    fn write_handoff(repo: &Path, goal: &str) {
+        BarqMemory::for_repo(repo)
+            .write_state_controlled(
+                &barq_memory::SessionHandoffState {
+                    goal: goal.to_string(),
+                    ..Default::default()
+                },
+                DEFAULT_STATE_MAX_BYTES,
+            )
+            .expect("write handoff");
+    }
+
+    #[tokio::test]
+    async fn mizan_turns_carry_the_forgekit_handoff_without_being_asked_and_do_not_repeat_it() {
+        let repo = TempDir::new().expect("repo");
+        write_handoff(repo.path(), "Land the harness injection slice");
+
+        let contents = mizan_request_contents(repo.path(), |_| {}).await;
+        assert_eq!(contents.len(), 2);
+        assert!(
+            contents[0].starts_with("<barq-harness-context>"),
+            "{}",
+            contents[0]
+        );
+        assert!(contents[0].contains("Land the harness injection slice"));
+        assert!(
+            contents[0].ends_with("Refactor the parser"),
+            "prompt stays last and verbatim"
+        );
+        assert_eq!(
+            contents[1], "Now add tests",
+            "turn two has nothing new to add"
+        );
+    }
+
+    #[tokio::test]
+    async fn mizan_turns_are_untouched_when_auto_inject_is_off() {
+        let repo = TempDir::new().expect("repo");
+        write_handoff(repo.path(), "Land the harness injection slice");
+
+        let contents = mizan_request_contents(repo.path(), |config| {
+            config.harness.auto_inject = false;
+        })
+        .await;
+        assert_eq!(contents, ["Refactor the parser", "Now add tests"]);
     }
 
     #[tokio::test]

@@ -387,6 +387,7 @@ while True:
             ..barq_bridge::MizanConfig::default()
         },
         budget: barq_router::BudgetCaps::default(),
+        harness: barq_bridge::HarnessConfig::default(),
     };
     std::fs::write(
         barq_dir.join("bridge.json"),
