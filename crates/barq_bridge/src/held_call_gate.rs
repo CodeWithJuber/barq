@@ -59,15 +59,19 @@ fn protected_reason(repo_root: &Path, path: &str) -> Option<String> {
         ));
     }
     // Resolves symlinks and `..`, then refuses anything outside the workspace or inside `.git`
-    // or the sandbox control plane.
+    // or the sandbox control plane. Any other failure (unresolvable `..` tail, missing workspace)
+    // also blocks: not being able to place the target is not evidence that it is safe.
     match HostFilesystemLocation::capture_write(repo_root, Path::new(path)) {
+        Ok(_) => None,
         Err(SandboxError::PathEscape { workspace, .. }) => Some(format!(
             "write target '{path}' resolves outside workspace '{workspace}'"
         )),
         Err(SandboxError::ReadOnlyProtectedPath(resolved)) => Some(format!(
             "write target '{path}' resolves into protected path '{resolved}'"
         )),
-        _ => None,
+        Err(other) => Some(format!(
+            "write target '{path}' could not be resolved safely ({other})"
+        )),
     }
 }
 
@@ -196,5 +200,33 @@ mod tests {
         assert!(
             matches!(verdict, HeldCallGate::Block(reason) if reason.contains("protected path"))
         );
+    }
+    #[test]
+    fn a_target_that_cannot_be_resolved_fails_closed() {
+        // capture_write answers Io for a path whose missing tail ends in `..`, so an error is not
+        // evidence the path is safe.
+        for path in ["nonexistent/../../escape.txt", "gone/../.."] {
+            let verdict = gate(json!({ "path": path }), &[]);
+            assert!(
+                matches!(verdict, HeldCallGate::Block(_)),
+                "{path} must be blocked, got {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unresolvable_workspace_blocks_instead_of_allowing() {
+        let verdict = gate_in(
+            Path::new("/barq-test-no-such-workspace"),
+            json!({"path": "src/main.rs"}),
+            &[],
+        );
+        assert!(matches!(verdict, HeldCallGate::Block(_)), "{verdict:?}");
+    }
+
+    #[test]
+    fn a_new_file_in_a_directory_that_does_not_exist_yet_is_still_allowed() {
+        let verdict = gate(json!({"path": "src/brand_new_dir/mod.rs"}), &[]);
+        assert_eq!(verdict, HeldCallGate::Allow);
     }
 }
