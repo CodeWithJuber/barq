@@ -8,8 +8,27 @@ use barq_memory::{BarqMemory, DEFAULT_STATE_MAX_BYTES, SessionStartContext};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-pub const FIRST_TURN_MAX_BYTES: usize = 8 * 1024;
-pub const LATER_TURN_MAX_BYTES: usize = 3 * 1024;
+/// Default cap on what the first turn may carry (`barq.forgekit_inject_token_cap`). The daemon
+/// clamps any setting into `MIN..=MAX` rather than refusing to start over a stray number.
+pub const DEFAULT_INJECT_CAP: u32 = 2048;
+pub const MIN_INJECT_CAP: u32 = 256;
+pub const MAX_INJECT_CAP: u32 = 16_384;
+/// A token is about four bytes of English; the cap is an estimate, not a tokenizer count.
+const BYTES_PER_TOKEN: usize = 4;
+/// Later turns carry only news (new recall), so they get 3/8 of the first-turn cap.
+const LATER_TURN_SHARE: (usize, usize) = (3, 8);
+
+pub fn clamp_inject_cap(cap: u32) -> u32 {
+    cap.clamp(MIN_INJECT_CAP, MAX_INJECT_CAP)
+}
+
+fn first_turn_max_bytes(cap: u32) -> usize {
+    clamp_inject_cap(cap) as usize * BYTES_PER_TOKEN
+}
+
+fn later_turn_max_bytes(cap: u32) -> usize {
+    first_turn_max_bytes(cap) * LATER_TURN_SHARE.0 / LATER_TURN_SHARE.1
+}
 const RECALL_PER_TURN: usize = 3;
 
 const TAG_NAME: &str = "barq-harness-context";
@@ -29,6 +48,9 @@ pub struct HarnessInputs<'a> {
     pub session_start: Option<&'a SessionStartContext>,
     /// Guards the developer set to anything but `block`, by id.
     pub guard_modes: &'a BTreeMap<String, String>,
+    /// `barq.forgekit_inject_token_cap`, already clamped by the daemon config; clamped again here
+    /// so a hand-built input can never exceed the ceiling.
+    pub cap: u32,
 }
 
 pub struct TurnContext {
@@ -86,9 +108,9 @@ pub fn build_turn_context(
     }
 
     let limit = if first_turn {
-        FIRST_TURN_MAX_BYTES
+        first_turn_max_bytes(inputs.cap)
     } else {
-        LATER_TURN_MAX_BYTES
+        later_turn_max_bytes(inputs.cap)
     };
     let body = truncate_utf8(&neutralize_tags(&sections.join("\n\n")), limit);
     let block = format!("{OPEN_TAG}\n{body}\n{CLOSE_TAG}");
@@ -98,7 +120,13 @@ pub fn build_turn_context(
         "this turn"
     };
     Some(TurnContext {
-        summary: format!("{turn}: {} ({} B)", labels.join(", "), block.len()),
+        summary: format!(
+            "{turn}: {} ({} B, ~{} tokens, cap {})",
+            labels.join(", "),
+            block.len(),
+            block.len().div_ceil(BYTES_PER_TOKEN),
+            clamp_inject_cap(inputs.cap)
+        ),
         block,
     })
 }
@@ -249,6 +277,7 @@ mod tests {
             prompt,
             session_start: start,
             guard_modes: modes,
+            cap: DEFAULT_INJECT_CAP,
         }
     }
 
@@ -333,14 +362,15 @@ mod tests {
         // The handoff store caps state at 4 KB, so the oversized input has to come from elsewhere.
         // A 3-byte char makes the 8192-byte cut land mid-character.
         let repo = TempDir::new().expect("repo");
-        let modes = BTreeMap::from([("€".repeat(FIRST_TURN_MAX_BYTES), "warn".to_string())]);
+        let first_turn_bytes = first_turn_max_bytes(DEFAULT_INJECT_CAP);
+        let modes = BTreeMap::from([("€".repeat(first_turn_bytes), "warn".to_string())]);
         let turn = build_turn_context(
             &mut InjectionState::default(),
             &inputs(repo.path(), "go", None, &modes),
         )
         .expect("injects");
         assert!(
-            turn.block.len() < FIRST_TURN_MAX_BYTES + 200,
+            turn.block.len() < first_turn_bytes + 200,
             "{}",
             turn.block.len()
         );
@@ -350,5 +380,41 @@ mod tests {
     #[test]
     fn with_context_leaves_the_prompt_alone_when_there_is_no_block() {
         assert_eq!(with_context(None, "hello"), "hello");
+    }
+    #[test]
+    fn the_token_cap_sets_both_turn_budgets_and_cannot_leave_its_range() {
+        assert_eq!(first_turn_max_bytes(DEFAULT_INJECT_CAP), 8 * 1024);
+        assert_eq!(later_turn_max_bytes(DEFAULT_INJECT_CAP), 3 * 1024);
+        assert_eq!(
+            first_turn_max_bytes(0),
+            MIN_INJECT_CAP as usize * BYTES_PER_TOKEN
+        );
+        assert_eq!(
+            first_turn_max_bytes(u32::MAX),
+            MAX_INJECT_CAP as usize * BYTES_PER_TOKEN
+        );
+    }
+
+    #[test]
+    fn a_small_cap_truncates_the_block_and_the_summary_reports_tokens_and_cap() {
+        let repo = TempDir::new().expect("repo");
+        let modes = BTreeMap::from([("x".repeat(5000), "warn".to_string())]);
+        let mut small = inputs(repo.path(), "go", None, &modes);
+        small.cap = MIN_INJECT_CAP;
+        let turn = build_turn_context(&mut InjectionState::default(), &small).expect("injects");
+        assert!(turn.block.len() < first_turn_max_bytes(MIN_INJECT_CAP) + 200);
+        assert!(turn.block.contains("[truncated"));
+        assert!(
+            turn.summary.contains("tokens, cap 256)"),
+            "{}",
+            turn.summary
+        );
+
+        let roomy = inputs(repo.path(), "go", None, &modes);
+        let default = build_turn_context(&mut InjectionState::default(), &roomy).expect("injects");
+        assert!(
+            default.block.len() > turn.block.len(),
+            "the default cap keeps more than the minimum"
+        );
     }
 }

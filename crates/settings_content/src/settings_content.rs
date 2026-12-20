@@ -144,6 +144,12 @@ pub struct BarqSettingsContent {
     ///
     /// Default: true
     pub harness_auto_inject: Option<bool>,
+    /// Ceiling, in estimated tokens (about 4 bytes each), on the context block the harness adds
+    /// to the first turn. Later turns carry only new recall and get 3/8 of it. Values outside
+    /// 256-16384 are clamped. The timeline step "Harness context added" shows the size.
+    ///
+    /// Default: 2048
+    pub forgekit_inject_token_cap: Option<u32>,
     /// Mode per ForgeKit guard id (see Settings > ForgeKit > Guards for the full list). Guards
     /// not listed stay on `block`. Turning a hard guard (protect-paths, dep-gate,
     /// completion-gate, cortex:plan-gate) down is reported in the status strip.

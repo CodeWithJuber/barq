@@ -161,10 +161,17 @@ pub struct HarnessConfig {
     /// Guards the developer set to anything but `block`, by id (`warn` or `off`).
     #[serde(default)]
     pub guard_modes: BTreeMap<String, String>,
+    /// Estimated-token ceiling for the first turn's injected block; later turns get 3/8 of it.
+    #[serde(default = "default_inject_cap")]
+    pub inject_cap: u32,
 }
 
 fn default_auto_inject() -> bool {
     true
+}
+
+fn default_inject_cap() -> u32 {
+    crate::harness_context::DEFAULT_INJECT_CAP
 }
 
 impl Default for HarnessConfig {
@@ -172,6 +179,7 @@ impl Default for HarnessConfig {
         Self {
             auto_inject: default_auto_inject(),
             guard_modes: BTreeMap::new(),
+            inject_cap: default_inject_cap(),
         }
     }
 }
