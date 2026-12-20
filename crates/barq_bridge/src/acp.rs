@@ -897,6 +897,7 @@ impl AcpServer {
                 .sessions
                 .get(session_key)
                 .and_then(|session| session.session_start.clone());
+            let signoffs_dir = crate::contract_gates::data_dir().ok();
             crate::harness_context::build_turn_context(
                 &mut injection,
                 &crate::harness_context::HarnessInputs {
@@ -904,6 +905,7 @@ impl AcpServer {
                     prompt: user_prompt,
                     session_start: start.as_ref(),
                     guard_modes: &harness.guard_modes,
+                    signoffs_dir: signoffs_dir.as_deref(),
                     cap: harness.inject_cap,
                 },
             )
