@@ -218,6 +218,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use tempfile::TempDir;
 
+    /// These tests write a script and run it straight away. If another test forks in between, the
+    /// forked child briefly holds the script's write handle and Linux refuses to run the file
+    /// ("Text file busy", ETXTBSY; seen on CI). The tests take turns so no fork overlaps a write.
+    static SCRIPT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A script written a moment ago can take seconds to start on a loaded macOS runner (the OS
     /// checks a new executable before its first run); two CI runs hit the 5 s default that way.
     /// These tests check what the client does with the script's output, not how fast it starts, so
@@ -230,6 +235,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_daemon_times_out_and_is_killed() {
+        let _turn = SCRIPT_TURN.lock().await;
         let temp_dir = TempDir::new().expect("create temp dir");
         let script_path = temp_dir.path().join("slow-daemon.sh");
         std::fs::write(&script_path, "#!/bin/sh\nsleep 5\n").expect("write script");
@@ -249,6 +255,7 @@ mod tests {
 
     #[tokio::test]
     async fn failing_daemon_reports_stderr() {
+        let _turn = SCRIPT_TURN.lock().await;
         let temp_dir = TempDir::new().expect("create temp dir");
         let script_path = temp_dir.path().join("failing-daemon.sh");
         std::fs::write(&script_path, "#!/bin/sh\necho boom >&2\nexit 3\n").expect("write script");
@@ -263,6 +270,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_cockpit_snapshot_parses_daemon_json_and_hydrates_state() {
+        let _turn = SCRIPT_TURN.lock().await;
         let temp_dir = TempDir::new().expect("create temp dir");
         let script_path = temp_dir.path().join("mock-barq-daemon.sh");
         let script = r#"#!/bin/sh
@@ -327,6 +335,7 @@ EOF
 
     #[tokio::test]
     async fn worktree_and_conflict_mutations_pass_exact_args_and_parse_json() {
+        let _turn = SCRIPT_TURN.lock().await;
         let temp_dir = TempDir::new().expect("create temp dir");
         let script_path = temp_dir.path().join("mock-barq-mutations.sh");
         let script = r#"#!/bin/sh
