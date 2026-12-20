@@ -164,11 +164,21 @@ impl AcpConnectionDefaults {
             return;
         };
 
-        self.set(
+        // Settings changes re-run this and would undo the connect-time strip in `custom.rs`,
+        // so Barq's remembered mode has to be dropped here too.
+        let default_mode = if agent_id.as_ref() == crate::BARQ_DAEMON_ID {
+            None
+        } else {
             agent_settings
                 .default_mode()
-                .map(acp_v2::SessionConfigValueId::new),
-            agent_settings.default_config_options().clone(),
+                .map(acp_v2::SessionConfigValueId::new)
+        };
+        self.set(
+            default_mode,
+            crate::custom::without_barq_mode_memory(
+                agent_id.as_ref(),
+                agent_settings.default_config_options().clone(),
+            ),
         );
     }
 
@@ -6811,6 +6821,54 @@ mod tests {
 
         assert_eq!(harness.connection.defaults.mode(), None);
         assert_eq!(harness.connection.defaults.config_option("mode"), None);
+    }
+
+    #[gpui::test]
+    async fn barq_settings_refresh_drops_a_stored_permission_mode(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            AllAgentServersSettings::override_global(
+                AllAgentServersSettings(HashMap::from_iter(["barq-daemon", "other-agent"].map(
+                    |id| {
+                        (
+                            id.to_string(),
+                            settings::CustomAgentServerSettings::Custom {
+                                path: PathBuf::from("agent"),
+                                args: Vec::new(),
+                                env: HashMap::default(),
+                                default_mode: Some("auto".to_string()),
+                                default_config_options: HashMap::from_iter([
+                                    ("mode".to_string(), AgentConfigOptionValue::from("auto")),
+                                    ("model".to_string(), AgentConfigOptionValue::from("large")),
+                                ]),
+                                favorite_config_option_values: HashMap::default(),
+                            }
+                            .into(),
+                        )
+                    },
+                ))),
+                cx,
+            );
+
+            let barq = AcpConnectionDefaults::new(None, HashMap::default());
+            barq.refresh_from_settings(&AgentId::new("barq-daemon"), cx);
+            assert_eq!(
+                barq.mode(),
+                None,
+                "a stored Auto must not reach Barq threads"
+            );
+            assert_eq!(barq.config_option("mode"), None);
+            assert!(barq.config_option("model").is_some());
+
+            let other = AcpConnectionDefaults::new(None, HashMap::default());
+            other.refresh_from_settings(&AgentId::new("other-agent"), cx);
+            assert_eq!(
+                other.mode(),
+                Some(acp_v2::SessionConfigValueId::new("auto"))
+            );
+            assert!(other.config_option("mode").is_some());
+        });
     }
 
     #[gpui::test]

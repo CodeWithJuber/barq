@@ -2,7 +2,7 @@ use crate::{AgentServer, AgentServerDelegate, load_proxy_env};
 use acp_thread::AgentConnection;
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Context as _, Result};
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use fs::Fs;
 use gpui::{App, AppContext as _, Entity, Task};
 use language_model::{ApiKey, EnvVar, GOOGLE_AI_API_URL};
@@ -19,6 +19,26 @@ pub const CLAUDE_AGENT_ID: &str = "claude-acp";
 pub const CODEX_ID: &str = "codex-acp";
 pub const CURSOR_ID: &str = "cursor";
 pub const BARQ_DAEMON_ID: &str = "barq-daemon";
+
+/// ACP config option id the Barq daemon uses for its permission mode.
+const BARQ_MODE_CONFIG_ID: &str = "mode";
+
+/// Barq's permission mode has one source of truth, `barq.mizan_default_mode`. Zed remembers the
+/// last-picked composer mode per agent, which let a single "Auto" pick become every new thread's
+/// default (Mizan #123), so for the Barq agent the remembered mode is neither written nor applied.
+fn is_barq_mode_memory(agent_id: &str, config_id: &str) -> bool {
+    agent_id == BARQ_DAEMON_ID && config_id == BARQ_MODE_CONFIG_ID
+}
+
+pub(crate) fn without_barq_mode_memory(
+    agent_id: &str,
+    mut options: HashMap<String, settings::AgentConfigOptionValue>,
+) -> HashMap<String, settings::AgentConfigOptionValue> {
+    if agent_id == BARQ_DAEMON_ID {
+        options.remove(BARQ_MODE_CONFIG_ID);
+    }
+    options
+}
 
 /// A generic agent server implementation for custom user-defined agents
 pub struct CustomAgentServer {
@@ -41,6 +61,9 @@ impl AgentServer for CustomAgentServer {
     }
 
     fn default_mode(&self, cx: &App) -> Option<acp_v2::SessionConfigValueId> {
+        if self.agent_id().0.as_ref() == BARQ_DAEMON_ID {
+            return None;
+        }
         let settings = cx.read_global(|settings: &SettingsStore, _| {
             settings
                 .get::<AllAgentServersSettings>(None)
@@ -132,6 +155,9 @@ impl AgentServer for CustomAgentServer {
         cx: &mut App,
     ) {
         let agent_id = self.agent_id();
+        if agent_id.0.as_ref() == BARQ_DAEMON_ID {
+            return;
+        }
         update_settings_file(fs, cx, move |settings, _cx| {
             let settings = settings
                 .agent_servers
@@ -169,6 +195,9 @@ impl AgentServer for CustomAgentServer {
         cx: &mut App,
     ) {
         let agent_id = self.agent_id();
+        if is_barq_mode_memory(agent_id.0.as_ref(), config_id) {
+            return;
+        }
         let config_id = config_id.to_string();
         update_settings_file(fs, cx, move |settings, _cx| {
             let settings = settings
@@ -221,6 +250,8 @@ impl AgentServer for CustomAgentServer {
                 })
                 .unwrap_or_default()
         });
+        let default_config_options =
+            without_barq_mode_memory(agent_id.0.as_ref(), default_config_options);
 
         if is_registry_agent {
             if let Some(registry_store) = project::AgentRegistryStore::try_global(cx) {
@@ -437,5 +468,38 @@ mod tests {
         cx.update(|cx| {
             assert!(is_registry_agent("agent-from-settings", cx));
         });
+    }
+
+    #[test]
+    fn barq_never_remembers_or_applies_a_picked_mode() {
+        let mut stored = HashMap::default();
+        stored.insert(
+            "mode".to_string(),
+            settings::AgentConfigOptionValue::ValueId("auto".to_string()),
+        );
+        stored.insert(
+            "other".to_string(),
+            settings::AgentConfigOptionValue::ValueId("x".to_string()),
+        );
+
+        let cleaned = without_barq_mode_memory(BARQ_DAEMON_ID, stored.clone());
+        assert!(
+            !cleaned.contains_key("mode"),
+            "stale persisted Auto must be ignored"
+        );
+        assert!(
+            cleaned.contains_key("other"),
+            "non-mode options are untouched"
+        );
+
+        let other_agent = without_barq_mode_memory("claude-acp", stored);
+        assert!(
+            other_agent.contains_key("mode"),
+            "other agents keep their remembered mode"
+        );
+
+        assert!(is_barq_mode_memory(BARQ_DAEMON_ID, "mode"));
+        assert!(!is_barq_mode_memory(BARQ_DAEMON_ID, "model"));
+        assert!(!is_barq_mode_memory("claude-acp", "mode"));
     }
 }
