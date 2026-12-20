@@ -3,13 +3,17 @@ pub mod config;
 pub mod digest;
 pub mod error;
 pub mod harness_context;
+pub mod held_call_gate;
 pub mod mcp;
 pub mod mizan;
 pub mod supervisor;
 pub mod tools;
 
 pub use acp::{AcpServer, CheckpointCardSnapshot};
-pub use barq_sandbox::{DestructiveGateResult, DestructiveRiskCategory, evaluate_destructive_gate};
+pub use barq_sandbox::{
+    DestructiveGateResult, DestructiveRiskCategory, evaluate_destructive_gate,
+    protected_segment_hit,
+};
 pub use config::{
     BridgeConfig, ConfiguredProvider, HarnessConfig, MizanConfig, MizanMode, ModelDispatchConfig,
     SubprocessKind, SubprocessSpec,
