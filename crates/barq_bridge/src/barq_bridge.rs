@@ -1,4 +1,5 @@
 pub mod acp;
+pub mod change_set;
 pub mod config;
 pub mod contract_gates;
 pub mod digest;
