@@ -33,7 +33,8 @@ pub use onboarding::{
     ForgeOnboardingStatus, apply_consented_onboarding, detect_workspace_onboarding,
 };
 pub use registry::{
-    ForgeCommandSpec, ForgeFlag, ForgeRegistry, PaletteMatch, runs_without_forge_dir,
+    CORE_COMMANDS, ForgeCommandSpec, ForgeFlag, ForgeRegistry, PaletteMatch, SkillProfile,
+    runs_without_forge_dir,
 };
 
 #[cfg(test)]
@@ -128,6 +129,23 @@ mod tests {
             .run(temp_repo.path(), "__nonexistent_forge_subcommand__", &[])
             .await;
         assert!(matches!(invalid, Err(ForgeError::CommandFailed { .. })));
+    }
+
+    #[tokio::test]
+    async fn every_core_command_exists_in_the_bundled_registry() {
+        let client = ForgeClient::discover_with_options(ForgeDiscoveryOptions {
+            explicit_node: Some(resolve_test_node()),
+            explicit_resource_dir: Some(repo_forgekit_dir()),
+            allow_path_lookup: false,
+        })
+        .expect("bundled forge client");
+        let registry = client.load_registry().await.expect("bundled registry");
+        for name in CORE_COMMANDS {
+            assert!(
+                registry.get(name).is_some_and(|spec| !spec.is_labs()),
+                "core command `{name}` is missing from the bundle; update CORE_COMMANDS"
+            );
+        }
     }
 
     #[tokio::test]

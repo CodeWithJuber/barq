@@ -416,7 +416,15 @@ fn apply_harness_env_overrides(
     config: &mut BridgeConfig,
     inject_raw: Option<&str>,
     guard_modes_raw: Option<&str>,
+    cap_raw: Option<&str>,
 ) -> Result<()> {
+    if let Some(raw) = cap_raw.map(str::trim).filter(|value| !value.is_empty()) {
+        let cap = raw.parse::<u32>().map_err(|_| {
+            anyhow::anyhow!("BARQ_HARNESS_INJECT_TOKEN_CAP is not a whole number: {raw:?}")
+        })?;
+        // A number outside the supported range is clamped, not refused: the settings page says so.
+        config.harness.inject_cap = barq_bridge::harness_context::clamp_inject_cap(cap);
+    }
     if let Some(raw) = inject_raw.map(str::trim).filter(|value| !value.is_empty()) {
         config.harness.auto_inject = match raw.to_ascii_lowercase().as_str() {
             "true" | "1" => true,
@@ -465,6 +473,9 @@ fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
         &mut config,
         std::env::var("BARQ_HARNESS_INJECT").ok().as_deref(),
         std::env::var("BARQ_GUARD_MODES").ok().as_deref(),
+        std::env::var("BARQ_HARNESS_INJECT_TOKEN_CAP")
+            .ok()
+            .as_deref(),
     )?;
     Ok(config)
 }
@@ -1099,20 +1110,43 @@ mod tests {
             &mut cfg,
             Some("false"),
             Some(r#"{"secret-redact":"warn","doom-loop":"off"}"#),
+            Some("4096"),
         )
         .expect("valid");
+        assert_eq!(cfg.harness.inject_cap, 4096);
         assert!(!cfg.harness.auto_inject);
         assert_eq!(cfg.harness.guard_modes.len(), 2);
 
         let before = cfg.harness.clone();
-        for (inject, modes) in [
-            (Some("maybe"), None),
-            (None, Some("not json")),
-            (None, Some(r#"{"protect-paths":"allow"}"#)),
+        for (inject, modes, cap) in [
+            (Some("maybe"), None, None),
+            (None, Some("not json"), None),
+            (None, Some(r#"{"protect-paths":"allow"}"#), None),
+            (None, None, Some("lots")),
+            (None, None, Some("-5")),
+            (None, None, Some("20.5")),
         ] {
-            assert!(apply_harness_env_overrides(&mut cfg, inject, modes).is_err());
+            assert!(apply_harness_env_overrides(&mut cfg, inject, modes, cap).is_err());
             assert_eq!(cfg.harness, before, "a rejected override changes nothing");
         }
+    }
+
+    #[test]
+    fn the_inject_token_cap_is_clamped_into_its_supported_range() {
+        use barq_bridge::harness_context::{DEFAULT_INJECT_CAP, MAX_INJECT_CAP, MIN_INJECT_CAP};
+        let mut cfg = BridgeConfig::default_for_repo("/tmp/barq-harness-cap");
+        assert_eq!(cfg.harness.inject_cap, DEFAULT_INJECT_CAP);
+        for (raw, expected) in [
+            ("0", MIN_INJECT_CAP),
+            ("1", MIN_INJECT_CAP),
+            ("99999999", MAX_INJECT_CAP),
+            (" 1024 ", 1024),
+        ] {
+            apply_harness_env_overrides(&mut cfg, None, None, Some(raw)).expect("a number");
+            assert_eq!(cfg.harness.inject_cap, expected, "{raw}");
+        }
+        apply_harness_env_overrides(&mut cfg, None, None, Some("  ")).expect("blank is unset");
+        assert_eq!(cfg.harness.inject_cap, 1024, "blank keeps the value");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use crate::error::ForgeError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Prints the registry as JSON. `path` is passed as an argument, never interpolated into code.
 pub const REGISTRY_DUMP_SCRIPT: &str = "import { pathToFileURL } from 'node:url';\n\
@@ -41,6 +42,42 @@ const READ_ONLY_BEFORE_INIT: &[&str] = &["catalog", "guides", "stack"];
 
 pub fn runs_without_forge_dir(name: &str, args: &[String]) -> bool {
     args.is_empty() && READ_ONLY_BEFORE_INIT.contains(&name)
+}
+
+/// The default command surface, from the owner's ForgeKit "core-10" rule (recall and remember share
+/// one slot). Everything else is opt-in through `SkillProfile`.
+pub const CORE_COMMANDS: &[&str] = &[
+    "preflight",
+    "impact",
+    "verify",
+    "precommit",
+    "recall",
+    "remember",
+    "handoff",
+    "decide",
+    "doctor",
+    "route",
+    "catalog",
+];
+
+/// Which non-Labs commands the palette lists. Labs stay behind their own switch.
+#[derive(Debug, Clone, Copy)]
+pub enum SkillProfile<'a> {
+    Core10,
+    All,
+    /// Core-10 plus per-command overrides: `true` lists a command, `false` hides one.
+    Custom(&'a BTreeMap<String, bool>),
+}
+
+impl SkillProfile<'_> {
+    fn lists(&self, name: &str) -> bool {
+        let core = CORE_COMMANDS.contains(&name);
+        match self {
+            Self::Core10 => core,
+            Self::All => true,
+            Self::Custom(overrides) => overrides.get(name).copied().unwrap_or(core),
+        }
+    }
 }
 
 const MAX_PALETTE_MATCHES: usize = 25;
@@ -124,12 +161,15 @@ impl ForgeRegistry {
 
     /// Palette entries for `query`. Typing `forge ledger query --json` matches `ledger` and passes
     /// `query --json` through as arguments, which is how flags are supplied for strict commands.
-    /// Labs commands only match when `labs_enabled`; `groups` (when non-empty) limits the groups.
+    /// Labs commands only match when `labs_enabled`; `groups` (when non-empty) limits the groups;
+    /// `profile` hides commands from search, but a command typed in full still matches so a hidden
+    /// one is never a dead end.
     pub fn palette_matches(
         &self,
         query: &str,
         labs_enabled: bool,
         groups: &[String],
+        profile: SkillProfile<'_>,
     ) -> Vec<PaletteMatch> {
         let lowered = query.trim().to_lowercase();
         let lowered = lowered
@@ -146,6 +186,7 @@ impl ForgeRegistry {
             .iter()
             .filter(|spec| labs_enabled || !spec.is_labs())
             .filter(|spec| groups.is_empty() || groups.contains(&spec.group))
+            .filter(|spec| spec.name == needle || profile.lists(&spec.name))
             .filter_map(|spec| {
                 let name = spec.name.as_str();
                 let rank = if name == needle {
@@ -286,7 +327,8 @@ mod tests {
     #[test]
     fn palette_ranks_exact_then_prefix_then_contains_and_passes_args_through() {
         let registry = ForgeRegistry::parse_json(SAMPLE).unwrap();
-        let hits = registry.palette_matches("forge ledger query --json", false, &[]);
+        let hits =
+            registry.palette_matches("forge ledger query --json", false, &[], SkillProfile::All);
         assert_eq!(hits.len(), 1);
         assert_eq!(
             (hits[0].name.as_str(), hits[0].args.clone()),
@@ -296,7 +338,7 @@ mod tests {
 
         let names = |query: &str| -> Vec<String> {
             registry
-                .palette_matches(query, false, &[])
+                .palette_matches(query, false, &[], SkillProfile::All)
                 .into_iter()
                 .map(|m| m.name)
                 .collect()
@@ -314,17 +356,83 @@ mod tests {
     #[test]
     fn labs_and_group_filters_apply_to_palette_matches() {
         let registry = ForgeRegistry::parse_json(SAMPLE).unwrap();
-        assert!(registry.palette_matches("dream", false, &[]).is_empty());
-        assert_eq!(registry.palette_matches("dream", true, &[]).len(), 1);
-        let only_core = vec!["Core".to_string()];
         assert!(
             registry
-                .palette_matches("ledger", false, &only_core)
+                .palette_matches("dream", false, &[], SkillProfile::All)
                 .is_empty()
         );
         assert_eq!(
-            registry.palette_matches("doctor", false, &only_core).len(),
+            registry
+                .palette_matches("dream", true, &[], SkillProfile::All)
+                .len(),
             1
+        );
+        let only_core = vec!["Core".to_string()];
+        assert!(
+            registry
+                .palette_matches("ledger", false, &only_core, SkillProfile::All)
+                .is_empty()
+        );
+        assert_eq!(
+            registry
+                .palette_matches("doctor", false, &only_core, SkillProfile::All)
+                .len(),
+            1
+        );
+    }
+
+    fn names(registry: &ForgeRegistry, query: &str, profile: SkillProfile<'_>) -> Vec<String> {
+        registry
+            .palette_matches(query, true, &[], profile)
+            .into_iter()
+            .map(|hit| hit.name)
+            .collect()
+    }
+
+    #[test]
+    fn core_profile_lists_only_core_commands_and_all_lists_the_rest() {
+        let registry = ForgeRegistry::parse_json(SAMPLE).unwrap();
+        let core = names(&registry, "doctor", SkillProfile::Core10);
+        assert_eq!(core, ["doctor"]);
+        assert!(names(&registry, "claims", SkillProfile::Core10).is_empty());
+        assert_eq!(names(&registry, "claims", SkillProfile::All), ["ledger"]);
+    }
+
+    #[test]
+    fn a_command_typed_in_full_still_matches_when_the_profile_hides_it() {
+        let registry = ForgeRegistry::parse_json(SAMPLE).unwrap();
+        assert!(names(&registry, "ledg", SkillProfile::Core10).is_empty());
+        assert_eq!(names(&registry, "ledger", SkillProfile::Core10), ["ledger"]);
+        assert_eq!(
+            names(&registry, "forge ledger query", SkillProfile::Core10),
+            ["ledger"]
+        );
+    }
+
+    #[test]
+    fn custom_profile_starts_from_core_and_applies_overrides_both_ways() {
+        let registry = ForgeRegistry::parse_json(SAMPLE).unwrap();
+        let none = BTreeMap::new();
+        assert_eq!(
+            names(&registry, "doctor", SkillProfile::Custom(&none)),
+            ["doctor"]
+        );
+        assert!(names(&registry, "ledg", SkillProfile::Custom(&none)).is_empty());
+
+        let overrides =
+            BTreeMap::from([("ledger".to_string(), true), ("doctor".to_string(), false)]);
+        let custom = SkillProfile::Custom(&overrides);
+        assert_eq!(names(&registry, "ledg", custom), ["ledger"]);
+        assert!(names(&registry, "doct", custom).is_empty());
+    }
+
+    #[test]
+    fn labs_stay_hidden_under_the_all_profile_without_the_labs_switch() {
+        let registry = ForgeRegistry::parse_json(SAMPLE).unwrap();
+        assert!(
+            registry
+                .palette_matches("dream", false, &[], SkillProfile::All)
+                .is_empty()
         );
     }
 

@@ -62,6 +62,35 @@ pub enum BarqGuardMode {
     Off,
 }
 
+/// Which ForgeKit commands the command palette lists (see `forgekit_skill_profile`).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum BarqSkillProfile {
+    /// The 11 everyday commands (preflight, impact, verify, precommit, recall, remember,
+    /// handoff, decide, doctor, route, catalog).
+    #[default]
+    #[serde(rename = "core-10")]
+    #[strum(serialize = "core-10")]
+    Core10,
+    /// Every non-Labs command.
+    All,
+    /// Core-10 plus the per-command overrides in `forgekit_skills_enabled`.
+    Custom,
+}
+
 /// Default permission mode used by Mizan AI inside Barq.
 #[derive(
     Clone,
@@ -139,11 +168,28 @@ pub struct BarqSettingsContent {
     ///
     /// Default: []
     pub forgekit_palette_groups: Option<Vec<String>>,
+    /// Which ForgeKit commands the command palette lists: "core-10" (default), "all" or
+    /// "custom". Commands outside the profile stay hidden from search, but a command typed in
+    /// full still runs. Labs commands also need `forgekit_labs_enabled`.
+    ///
+    /// Default: "core-10"
+    pub forgekit_skill_profile: Option<BarqSkillProfile>,
+    /// Per-command overrides used by the "custom" profile: `true` lists a command, `false`
+    /// hides one. Unlisted commands follow the core-10 set.
+    ///
+    /// Default: {}
+    pub forgekit_skills_enabled: Option<BTreeMap<String, bool>>,
     /// Put the ForgeKit handoff and Hikmah memory recall in front of every coding turn
     /// automatically. The added context is shown in the Mizan workflow timeline.
     ///
     /// Default: true
     pub harness_auto_inject: Option<bool>,
+    /// Ceiling, in estimated tokens (about 4 bytes each), on the context block the harness adds
+    /// to the first turn. Later turns carry only new recall and get 3/8 of it. Values outside
+    /// 256-16384 are clamped. The timeline step "Harness context added" shows the size.
+    ///
+    /// Default: 2048
+    pub forgekit_inject_token_cap: Option<u32>,
     /// Mode per ForgeKit guard id (see Settings > ForgeKit > Guards for the full list). Guards
     /// not listed stay on `block`. Turning a hard guard (protect-paths, dep-gate,
     /// completion-gate, cortex:plan-gate) down is reported in the status strip.
