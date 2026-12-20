@@ -116,6 +116,14 @@ enum Command {
         #[command(subcommand)]
         action: ContractAction,
     },
+    /// Rank what changed against a revision by review risk, riskiest first (information only).
+    Review {
+        /// Revision to compare the working tree against.
+        #[arg(long, default_value = "HEAD")]
+        base: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Emit a CockpitDaemonSnapshot JSON or status summary.
     CockpitStatus {
         #[arg(long)]
@@ -848,6 +856,15 @@ async fn main() -> Result<()> {
             }
         }
         Command::Contract { action } => handle_contract(&repo_root, action).await?,
+        Command::Review { base, json } => {
+            let changes = barq_bridge::change_set::collect(&repo_root, &base).await?;
+            let review = barq_harness::review::rank(changes);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&review)?);
+            } else {
+                print!("{}", barq_bridge::change_set::render(&base, &review));
+            }
+        }
         Command::CockpitStatus { json } => {
             let budget_breaker =
                 HardBudgetBreaker::from_caps(&load_bridge_config(&repo_root)?.budget)?;
