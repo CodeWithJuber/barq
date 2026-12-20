@@ -353,6 +353,29 @@ fn barq_forgekit_page() -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "ForgeKit Command Profile",
+                description: "Which ForgeKit commands the palette lists: core-10 (default), all, or custom. A command typed in full always runs. For custom, set per-command overrides in `barq.forgekit_skills_enabled`.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.forgekit_skill_profile"),
+                    pick: |settings_content| {
+                        settings_content
+                            .barq
+                            .as_ref()?
+                            .forgekit_skill_profile
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .barq
+                            .get_or_insert_default()
+                            .forgekit_skill_profile = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
             SettingsPageItem::SectionHeader("Guard modes"),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "Guards".into(),
