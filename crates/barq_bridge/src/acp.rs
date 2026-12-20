@@ -6,6 +6,7 @@ use crate::mizan::{
     MizanApprovalDecision, MizanAttestation, MizanChatStreamRequest, MizanClient, MizanError,
     MizanSseEvent, MizanWorkflowStage, MizanWorkflowStep, resolve_mizan_api_key,
 };
+use crate::spend_ledger;
 use crate::supervisor::SubprocessSupervisor;
 use crate::tools::{read_handoff_summary, run_forge_verify, run_verify_ledger};
 use agent_client_protocol::v1::schema as acp;
@@ -243,6 +244,7 @@ pub struct AcpServer {
     last_attestation: Option<MizanAttestation>,
     last_workflow_steps: Vec<MizanWorkflowStep>,
     budget_breaker: HardBudgetBreaker,
+    spend_ledger: Option<PathBuf>,
     cache_auditor: CacheAuditor,
     keychain: AsyncOsKeychain,
     local_vault: Option<LocalVaultFallback>,
@@ -252,7 +254,8 @@ impl AcpServer {
     pub fn new(config: BridgeConfig) -> Result<Self, BridgeError> {
         let pin_store = DigestPinStore::load(&config.pin_store_path)?;
         let supervisor = SubprocessSupervisor::from_config(&config);
-        let budget_breaker = HardBudgetBreaker::from_caps(&config.budget)?;
+        let spend_ledger = spend_ledger::default_path();
+        let budget_breaker = spend_ledger::seeded_breaker(&config.budget, spend_ledger.as_deref())?;
         Ok(Self {
             config,
             supervisor,
@@ -265,10 +268,31 @@ impl AcpServer {
             last_attestation: None,
             last_workflow_steps: Vec::new(),
             budget_breaker,
+            spend_ledger,
             cache_auditor: CacheAuditor::default(),
             keychain: AsyncOsKeychain::new(),
             local_vault: None,
         })
+    }
+
+    #[cfg(test)]
+    fn with_spend_ledger(mut self, path: Option<PathBuf>) -> Self {
+        self.spend_ledger = path;
+        self.refresh_daily_spend();
+        self
+    }
+
+    /// The ledger is the source of truth for today's spend: another window's daemon may have
+    /// charged since this one last looked, and the day may have rolled over. An unreadable ledger
+    /// leaves the figure this daemon already holds.
+    fn refresh_daily_spend(&mut self) {
+        let spent = self
+            .spend_ledger
+            .as_deref()
+            .and_then(|path| spend_ledger::daily_total(path, &spend_ledger::today()));
+        if let Some(spent) = spent {
+            self.budget_breaker.daily_spent_usd = spent;
+        }
     }
 
     pub fn with_os_keychain(mut self, keychain: AsyncOsKeychain) -> Self {
@@ -916,6 +940,7 @@ impl AcpServer {
             context_chars + turn_context.as_ref().map_or(0, |turn| turn.block.len());
 
         // P0-3: Pre-run cost estimate & deterministic hard cap BEFORE calling Mizan.
+        self.refresh_daily_spend();
         let estimate = self.budget_breaker.estimate_pre_run(
             ProviderKind::OpenAi,
             user_prompt.len(),
@@ -1068,6 +1093,7 @@ impl AcpServer {
                     return self.write_mizan_rpc_error(writer, request_id, &err).await;
                 }
                 EitherStreamOrInbound::Stream(Ok(None)) => {
+                    self.charge_mizan_turn(&estimate);
                     self.record_turn_provenance_and_persist(session_key, repo_root, mode);
                     return write_result(
                         writer,
@@ -1409,6 +1435,7 @@ impl AcpServer {
                             Some("cancelled") => acp::StopReason::Cancelled,
                             _ => acp::StopReason::EndTurn,
                         };
+                        self.charge_mizan_turn(&estimate);
                         if matches!(reason, acp::StopReason::EndTurn) {
                             self.record_turn_provenance_and_persist(session_key, repo_root, mode);
                         }
@@ -2384,6 +2411,19 @@ impl AcpServer {
             .collect();
         if let Err(err) = SessionSnapshotStore::for_repo(repo_root).save(&snapshot) {
             tracing::warn!(%err, "failed persisting session snapshot");
+        }
+    }
+
+    /// Mizan reports no usage yet, so a turn that ran to its end is charged at the pre-send
+    /// upper bound. shortcut: an estimate, not a bill; swap in real figures once `done` carries
+    /// them. Erring toward stopping is the safe direction for a spend cap.
+    fn charge_mizan_turn(&mut self, estimate: &barq_router::PreRunCostEstimate) {
+        self.budget_breaker.record_cost(estimate.max_usd);
+        let Some(path) = self.spend_ledger.as_deref() else {
+            return;
+        };
+        if let Err(error) = spend_ledger::append(path, &spend_ledger::today(), estimate.max_usd) {
+            tracing::warn!(%error, "could not record Mizan spend: the cockpit and the daily cap will not see this turn");
         }
     }
 
@@ -3815,6 +3855,187 @@ mod tests {
                 DEFAULT_STATE_MAX_BYTES,
             )
             .expect("write handoff");
+    }
+
+    /// A mock Mizan that answers every connection with `sse` and counts how many it saw.
+    /// It stops listening 1.5 s after the last connection, so a turn that must NOT dispatch
+    /// shows up as an extra hit.
+    async fn mock_mizan_answering(
+        sse: &'static str,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mizan");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let task = tokio::spawn(async move {
+            while let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(1500), listener.accept())
+                    .await
+            {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut socket).await;
+                let _ = socket.write_all(sse.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (url, hits, task)
+    }
+
+    fn mizan_server_for(repo: &Path, url: &str) -> AcpServer {
+        let vault = LocalVaultFallback::open(repo.join("vault.json"), "pw-test");
+        VerifiedCredentialStore::new(vault.clone())
+            .store_and_verify("barq", "mizan_api_key", "mzn_test_key")
+            .expect("store mock key");
+        let mut config = BridgeConfig::default_for_repo(repo);
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        config.mizan.enabled = true;
+        config.mizan.server_url = Some(url.to_string());
+        AcpServer::new(config)
+            .expect("acp server")
+            .with_local_vault(vault)
+    }
+
+    async fn send_mizan_prompt(server: &mut AcpServer, text: &str) -> String {
+        let request = format!(
+            "{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/prompt",
+                "params": acp::PromptRequest::new("s-spend", vec![text.into()]),
+            })
+        );
+        let mut out = Vec::new();
+        server
+            .serve(BufReader::new(request.as_bytes()), &mut out)
+            .await
+            .expect("serve");
+        String::from_utf8(out).expect("utf8")
+    }
+
+    const MIZAN_DONE_SSE: &str = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "data: {\"delta\":\"ok\"}\n\n",
+        "event: done\ndata: {\"stop_reason\":\"end_turn\"}\n\n"
+    );
+
+    #[tokio::test]
+    async fn a_finished_mizan_turn_is_charged_and_the_cap_then_stops_the_next_one() {
+        let repo = TempDir::new().expect("repo");
+        let (url, hits, mock) = mock_mizan_answering(MIZAN_DONE_SSE).await;
+        let mut server = mizan_server_for(repo.path(), &url);
+        assert_eq!(server.budget_breaker.task_spent_usd, 0.0);
+
+        send_mizan_prompt(&mut server, "first").await;
+        let spent = server.budget_breaker.task_spent_usd;
+        assert!(
+            spent > 0.0,
+            "a finished Mizan turn must reach the budget card"
+        );
+        assert_eq!(server.budget_breaker.daily_spent_usd, spent);
+        assert_eq!(server.budget_breaker.turns_recorded, 1);
+
+        // Room for one more estimate would need 2x; give it 1.5x so the second turn must be refused.
+        server.budget_breaker.per_task_limit_usd = spent * 1.5;
+        let second = send_mizan_prompt(&mut server, "second").await;
+        mock.await.expect("mock mizan done");
+        assert!(second.contains("budget_exceeded"), "{second}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            server.budget_breaker.task_spent_usd, spent,
+            "a refused turn costs nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_charge_survives_a_restart_and_a_new_daemon_starts_from_it() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let ledger = crate::spend_ledger::ledger_in(data.path());
+        let (url, _hits, mock) = mock_mizan_answering(MIZAN_DONE_SSE).await;
+        let mut first = mizan_server_for(repo.path(), &url).with_spend_ledger(Some(ledger.clone()));
+
+        send_mizan_prompt(&mut first, "first").await;
+        mock.await.expect("mock mizan done");
+        let spent = first.budget_breaker.daily_spent_usd;
+        assert!(spent > 0.0);
+
+        // A daemon started later (a restart, or another window) begins with today's spend.
+        let other_repo = TempDir::new().expect("repo");
+        let restarted = mizan_server_for(other_repo.path(), "http://127.0.0.1:9")
+            .with_spend_ledger(Some(ledger));
+        assert_eq!(restarted.budget_breaker.daily_spent_usd, spent);
+        assert_eq!(
+            restarted.budget_breaker.task_spent_usd, 0.0,
+            "task spend is per daemon"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_sees_another_daemons_charge_before_its_own_turn() {
+        let data = TempDir::new().expect("data");
+        let ledger = crate::spend_ledger::ledger_in(data.path());
+        let repo_a = TempDir::new().expect("repo");
+        let repo_b = TempDir::new().expect("repo");
+        let (url, _hits, mock) = mock_mizan_answering(MIZAN_DONE_SSE).await;
+        let mut a = mizan_server_for(repo_a.path(), &url).with_spend_ledger(Some(ledger.clone()));
+        // Window B opened first, so it started with nothing spent.
+        let (unused_url, b_hits, b_mock) = mock_mizan_answering(MIZAN_DONE_SSE).await;
+        let mut b = mizan_server_for(repo_b.path(), &unused_url).with_spend_ledger(Some(ledger));
+        assert_eq!(b.budget_breaker.daily_spent_usd, 0.0);
+
+        send_mizan_prompt(&mut a, "first").await;
+        mock.await.expect("mock mizan done");
+        let spent = a.budget_breaker.daily_spent_usd;
+        assert!(spent > 0.0);
+
+        // Room for 1.5 turns today: only A's charge, seen by B, makes the next estimate not fit.
+        b.budget_breaker.daily_limit_usd = spent * 1.5;
+        let refused = send_mizan_prompt(&mut b, "second").await;
+        b_mock.await.expect("mock mizan done");
+        assert!(refused.contains("budget_exceeded"), "{refused}");
+        assert_eq!(b_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_mizan_stream_that_closes_without_a_done_frame_is_still_charged() {
+        let repo = TempDir::new().expect("repo");
+        let (url, _hits, mock) = mock_mizan_answering(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"delta\":\"ok\"}\n\n"
+        ))
+        .await;
+        let mut server = mizan_server_for(repo.path(), &url);
+
+        send_mizan_prompt(&mut server, "first").await;
+        mock.await.expect("mock mizan done");
+        assert!(server.budget_breaker.task_spent_usd > 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_mizan_stream_that_errors_is_not_charged() {
+        let repo = TempDir::new().expect("repo");
+        let (url, hits, mock) = mock_mizan_answering(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "event: error\ndata: {\"message\":\"model unavailable\"}\n\n"
+        ))
+        .await;
+        let mut server = mizan_server_for(repo.path(), &url);
+
+        send_mizan_prompt(&mut server, "first").await;
+        mock.await.expect("mock mizan done");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server.budget_breaker.task_spent_usd, 0.0);
+        assert_eq!(server.budget_breaker.turns_recorded, 0);
     }
 
     #[tokio::test]

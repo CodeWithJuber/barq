@@ -617,6 +617,25 @@ mod tests {
     }
 
     #[test]
+    fn recorded_cost_counts_against_both_caps_and_blocks_the_next_estimate() {
+        let mut breaker = HardBudgetBreaker::new(1.0, 5.0).expect("valid caps");
+        let estimate = breaker.estimate_pre_run(ProviderKind::OpenAi, 4000, 0, 2048);
+        assert!(breaker.check_pre_run_estimate(&estimate).is_ok());
+
+        // Leaves less room than one more upper-bound estimate needs.
+        let spent = 1.0 - estimate.max_usd / 2.0;
+        breaker.record_cost(spent);
+        assert_eq!(
+            (breaker.task_spent_usd, breaker.daily_spent_usd),
+            (spent, spent)
+        );
+        assert_eq!(breaker.turns_recorded, 1);
+
+        let next = breaker.estimate_pre_run(ProviderKind::OpenAi, 4000, 0, 2048);
+        assert!(breaker.check_pre_run_estimate(&next).is_err());
+    }
+
+    #[test]
     fn budget_caps_fill_unset_values_from_defaults() {
         let caps = BudgetCaps::from_optional(Some(1.0), None, None).expect("1/25 is valid");
         assert_eq!((caps.task_usd, caps.daily_usd), (1.0, 25.0));

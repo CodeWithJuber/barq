@@ -9,7 +9,7 @@ use barq_bridge::{
 use barq_codegraph::{CodeGraph, CompressionLevel};
 use barq_harness::contract::flat;
 use barq_memory::{BarqMemory, DEFAULT_STATE_MAX_BYTES};
-use barq_router::{AsyncOsKeychain, CacheAuditor, HardBudgetBreaker, RouterError};
+use barq_router::{AsyncOsKeychain, CacheAuditor, RouterError};
 use barq_sandbox::{HostFilesystemLocation, SandboxPolicy, probe_sandbox_support, run_sandboxed};
 use barq_worktree::ParallelWorktreeManager;
 use clap::{Parser, Subcommand};
@@ -899,8 +899,10 @@ async fn main() -> Result<()> {
             }
         }
         Command::CockpitStatus { json } => {
-            let budget_breaker =
-                HardBudgetBreaker::from_caps(&load_bridge_config(&repo_root)?.budget)?;
+            let budget_breaker = barq_bridge::spend_ledger::seeded_breaker(
+                &load_bridge_config(&repo_root)?.budget,
+                barq_bridge::spend_ledger::default_path().as_deref(),
+            )?;
             let cache_auditor = CacheAuditor::default();
             let snapshot =
                 build_cockpit_snapshot(&repo_root, &budget_breaker, &cache_auditor, Vec::new())

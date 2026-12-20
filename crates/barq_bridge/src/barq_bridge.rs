@@ -8,6 +8,7 @@ pub mod harness_context;
 pub mod held_call_gate;
 pub mod mcp;
 pub mod mizan;
+pub mod spend_ledger;
 pub mod supervisor;
 pub mod tools;
 
