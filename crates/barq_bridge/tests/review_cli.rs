@@ -149,3 +149,89 @@ async fn outside_a_git_repo_it_fails_with_the_git_message() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("git diff failed"));
 }
+
+const BUNDLE_CONTRACT: &str = "requirement: R-7
+title: Tighten login
+acceptance_gates:
+  - {id: G-1, type: machine, check: exit 0}
+  - {id: G-2, type: human, owner: reviewer, question: Is the risk acceptable?}
+";
+
+async fn contract_cmd(repo: &Path, state: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .arg("--repo")
+        .arg(repo)
+        .arg("contract")
+        .args(args)
+        // Sign-offs live in the per-user data dir; never the developer's real one.
+        .env("BARQ_DATA_DIR", state)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .expect("run barq-daemon")
+}
+
+#[tokio::test]
+async fn the_bundle_joins_gate_evidence_with_the_ranked_changes() {
+    let repo = repo_with_history().await;
+    let state = TempDir::new().expect("state");
+    fs::create_dir_all(repo.path().join(".barq")).expect("dir");
+    fs::write(repo.path().join(".barq/contract.yaml"), BUNDLE_CONTRACT).expect("contract");
+    fs::write(
+        repo.path().join("src/auth.rs"),
+        "fn login() {}\nfn logout() {}\n",
+    )
+    .expect("edit");
+
+    let run = contract_cmd(repo.path(), state.path(), &["run"]).await;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let output = contract_cmd(repo.path(), state.path(), &["bundle"]).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let page = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        page.contains("# Review bundle: `R-7` `Tighten login`"),
+        "{page}"
+    );
+    assert!(
+        page.contains("**Not complete**: 1 machine gates passed"),
+        "{page}"
+    );
+    assert!(
+        page.contains("| `G-1` | machine | passed | `exit 0`; exit 0,"),
+        "{page}"
+    );
+    assert!(
+        page.contains("| `G-2` | human | pending | `reviewer`: `Is the risk acceptable?` |"),
+        "{page}"
+    );
+    assert!(page.contains("| high | +1 -0 | `src/auth.rs` |"), "{page}");
+    assert!(
+        !repo.path().join("bundle.md").exists(),
+        "it writes nothing itself"
+    );
+}
+
+#[tokio::test]
+async fn the_bundle_needs_a_git_repo_and_prints_no_partial_page() {
+    let not_a_repo = TempDir::new().expect("dir");
+    let state = TempDir::new().expect("state");
+    fs::create_dir_all(not_a_repo.path().join(".barq")).expect("dir");
+    fs::write(
+        not_a_repo.path().join(".barq/contract.yaml"),
+        BUNDLE_CONTRACT,
+    )
+    .expect("contract");
+    let output = contract_cmd(not_a_repo.path(), state.path(), &["bundle"]).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "no half-written report");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("git diff failed"));
+}
