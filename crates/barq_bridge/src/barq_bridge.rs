@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod config;
+pub mod contract_gates;
 pub mod digest;
 pub mod error;
 pub mod harness_context;
