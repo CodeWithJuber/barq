@@ -95,6 +95,11 @@ When running `barq-daemon serve`, `session/prompt` dispatches the following slas
 - `compute_tools_digest` canonicalizes each tool's `name`, `description`, and sorted `inputSchema` JSON keys, sorts tools by name, and computes a SHA-256 digest.
 - `DigestPinStore` persists server digests to `.barq/mcp-pins.json`. On first probe, a server receives `PinVerdict::PinnedNew`; on subsequent probes, any silent tool-definition mutation (rug-pull) triggers `PinVerdict::Tampered` and `ManagedServerStatus::Tampered` / `BridgeError::ToolTamperingDetected`.
 
+### ForgeKit command profile (`barq_forge`, command palette)
+- `barq.forgekit_skill_profile` picks what the palette lists: `core-10` (default: preflight, impact, verify, precommit, recall, remember, handoff, decide, doctor, route, catalog), `all` (every non-Labs command) or `custom` (core-10 plus `barq.forgekit_skills_enabled` overrides, e.g. `{ "ledger": true, "doctor": false }`). Labs commands still need `barq.forgekit_labs_enabled`.
+- A command outside the profile is hidden from search, but typing its full name (`forge ledger query`) still lists and runs it, so a hidden command is never a dead end.
+- The core list is `CORE_COMMANDS` in `registry.rs`; a test fails if the bundled ForgeKit drops or renames one. The per-command override map is JSON-only for now (UI toggles arrive with the settings codegen, P1-6). Not built here: the skill browser panel and running a skill or crew preset, which need live Mizan turns.
+
 ## `barq-v*` Release Flow
 
 Barq release tags use the `barq-v*` prefix (rather than `v*`) so they do not collide with upstream Zed `v0.*` / `v1.*` tags.

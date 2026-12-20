@@ -3,11 +3,12 @@
 //! Typing `forge`, a command name or part of its summary lists matching commands; text after the
 //! name is passed to the command as arguments (that is how flags are given to strict commands).
 
-use barq_forge::{ForgeRegistry, GuardMode, GuardPolicy, GuardRegistry};
+use barq_forge::{ForgeRegistry, GuardMode, GuardPolicy, GuardRegistry, SkillProfile};
 use command_palette_hooks::{CommandInterceptItem, GlobalCommandPaletteExtras};
 use gpui::{Action, App, Global};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Run a bundled ForgeKit command by name; arguments are passed through unchanged.
@@ -44,9 +45,19 @@ pub fn install_forge_palette(registry: ForgeRegistry, cx: &mut App) {
             return Vec::new();
         };
         let registry = loaded.0.clone();
-        let (labs_enabled, groups) = palette_settings(cx);
+        let PaletteSettings {
+            labs_enabled,
+            groups,
+            profile,
+            overrides,
+        } = palette_settings(cx);
+        let profile = match profile {
+            settings::BarqSkillProfile::Core10 => SkillProfile::Core10,
+            settings::BarqSkillProfile::All => SkillProfile::All,
+            settings::BarqSkillProfile::Custom => SkillProfile::Custom(&overrides),
+        };
         registry
-            .palette_matches(query, labs_enabled, &groups)
+            .palette_matches(query, labs_enabled, &groups, profile)
             .into_iter()
             .map(|hit| {
                 let action = if hit.args.is_empty() {
@@ -107,23 +118,39 @@ pub fn sync_guard_policy(cx: &mut App) {
     .detach();
 }
 
-fn palette_settings(cx: &App) -> (bool, Vec<String>) {
+#[derive(Default)]
+struct PaletteSettings {
+    labs_enabled: bool,
+    groups: Vec<String>,
+    profile: settings::BarqSkillProfile,
+    overrides: BTreeMap<String, bool>,
+}
+
+fn palette_settings(cx: &App) -> PaletteSettings {
     let Some(store) = cx.try_global::<settings::SettingsStore>() else {
-        return (false, Vec::new());
+        return PaletteSettings::default();
     };
     let user = store
         .raw_user_settings()
         .and_then(|user| user.content.barq.as_ref());
     let defaults = store.raw_default_settings().barq.as_ref();
-    let labs = user
-        .and_then(|barq| barq.forgekit_labs_enabled)
-        .or_else(|| defaults.and_then(|barq| barq.forgekit_labs_enabled))
-        .unwrap_or(false);
-    let groups = user
-        .and_then(|barq| barq.forgekit_palette_groups.clone())
-        .or_else(|| defaults.and_then(|barq| barq.forgekit_palette_groups.clone()))
-        .unwrap_or_default();
-    (labs, groups)
+    PaletteSettings {
+        labs_enabled: user
+            .and_then(|barq| barq.forgekit_labs_enabled)
+            .or_else(|| defaults.and_then(|barq| barq.forgekit_labs_enabled))
+            .unwrap_or(false),
+        groups: user
+            .and_then(|barq| barq.forgekit_palette_groups.clone())
+            .or_else(|| defaults.and_then(|barq| barq.forgekit_palette_groups.clone()))
+            .unwrap_or_default(),
+        profile: user
+            .and_then(|barq| barq.forgekit_skill_profile)
+            .or_else(|| defaults.and_then(|barq| barq.forgekit_skill_profile))
+            .unwrap_or_default(),
+        overrides: user
+            .and_then(|barq| barq.forgekit_skills_enabled.clone())
+            .unwrap_or_default(),
+    }
 }
 
 #[cfg(test)]
