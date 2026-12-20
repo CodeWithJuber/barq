@@ -10,16 +10,18 @@ use barq_harness::contract::{Contract, Gate, GateKind};
 use barq_harness::evidence::{Evidence, GateRun, Outcome, Signoffs};
 use barq_sandbox::is_secret_env_name;
 use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::time::timeout;
 
 pub const EVIDENCE_PATH: &str = ".barq/evidence/contract-gates.json";
-pub const SIGNOFFS_PATH: &str = ".barq/evidence/signoffs.json";
+/// Where an older Barq, or a repo trying to pre-sign its own gates, would put sign-offs. Never read.
+pub const REPO_SIGNOFFS_PATH: &str = ".barq/evidence/signoffs.json";
 const DEFAULT_GATE_TIMEOUT_SECS: u64 = 300;
 const MAX_GATE_TIMEOUT_SECS: u64 = 3600;
 const MAX_EVIDENCE_BYTES: u64 = 256 * 1024;
@@ -180,74 +182,96 @@ fn output_tail(stdout: &[u8], stderr: &[u8]) -> String {
 /// `Ok(None)` when no gate has been run. A file that exists but cannot be read or parsed is an
 /// error: it must not quietly turn into "nothing has run".
 pub fn load_evidence(repo_root: &Path) -> Result<Option<Evidence>> {
-    load_record(repo_root, EVIDENCE_PATH)
-}
-
-/// `Ok(None)` when nobody has signed. An unreadable file is an error, never "nobody signed".
-pub fn load_signoffs(repo_root: &Path) -> Result<Option<Signoffs>> {
-    load_record(repo_root, SIGNOFFS_PATH)
+    load_record(&repo_root.join(EVIDENCE_PATH), EVIDENCE_PATH)
 }
 
 fn save_evidence(repo_root: &Path, evidence: &Evidence) -> Result<()> {
-    save_record(repo_root, EVIDENCE_PATH, evidence)
+    // A repo can ship `.barq/` entries of its own, so neither directory may be a link.
+    ensure_real_dir(&repo_root.join(".barq"))?;
+    ensure_real_dir(&repo_root.join(".barq/evidence"))?;
+    save_record(&repo_root.join(EVIDENCE_PATH), EVIDENCE_PATH, evidence)
+}
+
+/// Barq's per-user data directory. `BARQ_DATA_DIR` overrides it (tests, unusual setups).
+pub fn data_dir() -> Result<PathBuf> {
+    if let Some(custom) = std::env::var_os("BARQ_DATA_DIR").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(custom));
+    }
+    Ok(dirs::data_dir()
+        .context("this system has no per-user data directory; set BARQ_DATA_DIR")?
+        .join("Barq"))
+}
+
+/// Sign-offs are a person's decision, so they live with the person, not in the repo: a cloned repo
+/// cannot ship its own. The file is keyed by the repo's real path, so the same contract in another
+/// checkout is not signed until someone signs it there.
+pub fn signoffs_file(repo_root: &Path, data_dir: &Path) -> Result<PathBuf> {
+    let real = fs::canonicalize(repo_root).context("could not resolve the repo path")?;
+    let digest = hex::encode(Sha256::digest(real.to_string_lossy().as_bytes()));
+    Ok(data_dir
+        .join("contract-signoffs")
+        .join(format!("{}.json", &digest[..16])))
+}
+
+/// `Ok(None)` when nobody has signed. An unreadable file is an error, never "nobody signed".
+pub fn load_signoffs(repo_root: &Path, data_dir: &Path) -> Result<Option<Signoffs>> {
+    load_record(&signoffs_file(repo_root, data_dir)?, "the sign-off record")
+}
+
+/// True when the repo itself carries a sign-off file. It is ignored, and the caller should say so.
+pub fn repo_ships_signoffs(repo_root: &Path) -> bool {
+    fs::symlink_metadata(repo_root.join(REPO_SIGNOFFS_PATH)).is_ok()
 }
 
 /// Records `signer`'s decision on one human gate of `contract`. Whether a person is really
 /// there (a terminal, a typed "yes") is the caller's job; this only validates and stores.
 pub fn sign_gate(
     repo_root: &Path,
+    data_dir: &Path,
     contract: &Contract,
     gate: &str,
     signer: &str,
     note: Option<&str>,
 ) -> Result<Signoffs> {
+    let file = signoffs_file(repo_root, data_dir)?;
     let signed_at =
         chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
-    let signoffs = Signoffs::signed(
-        load_signoffs(repo_root)?,
-        contract,
-        gate,
-        signer,
-        note,
-        signed_at,
-    )?;
-    save_record(repo_root, SIGNOFFS_PATH, &signoffs)?;
+    let previous = load_record(&file, "the sign-off record")?;
+    let signoffs = Signoffs::signed(previous, contract, gate, signer, note, signed_at)?;
+    let dir = file.parent().context("sign-off path has no parent")?;
+    fs::create_dir_all(dir).context("could not create the sign-off directory")?;
+    save_record(&file, "the sign-off record", &signoffs)?;
     Ok(signoffs)
 }
 
-fn load_record<T: DeserializeOwned>(repo_root: &Path, relative: &str) -> Result<Option<T>> {
-    let path = repo_root.join(relative);
-    match fs::symlink_metadata(&path) {
+fn load_record<T: DeserializeOwned>(path: &Path, label: &str) -> Result<Option<T>> {
+    match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => bail!("{relative} is not a regular file"),
+        Ok(_) => bail!("{label} is not a regular file"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("could not inspect {relative}")),
+        Err(err) => return Err(err).with_context(|| format!("could not inspect {label}")),
     }
     let mut text = String::new();
-    File::open(&path)
+    File::open(path)
         .and_then(|file| file.take(MAX_EVIDENCE_BYTES + 1).read_to_string(&mut text))
-        .with_context(|| format!("could not read {relative}"))?;
+        .with_context(|| format!("could not read {label}"))?;
     if text.len() as u64 > MAX_EVIDENCE_BYTES {
-        bail!("{relative} is larger than {MAX_EVIDENCE_BYTES} bytes");
+        bail!("{label} is larger than {MAX_EVIDENCE_BYTES} bytes");
     }
     serde_json::from_str(&text)
         .map(Some)
-        .with_context(|| format!("{relative} is not valid"))
+        .with_context(|| format!("{label} is not valid"))
 }
 
-/// A repo can ship `.barq/` entries of its own, so nothing here follows a link: both directories
-/// must be real directories, and the temp file is created exclusively (`create_new` is O_EXCL, which
-/// fails on a planted symlink instead of writing through it). `rename` replaces a link at the final
-/// path rather than following it.
-fn save_record<T: Serialize>(repo_root: &Path, relative: &str, value: &T) -> Result<()> {
-    let path = repo_root.join(relative);
+/// The temp file is created exclusively (`create_new` is O_EXCL, which fails on a planted symlink
+/// instead of writing through it) and `rename` replaces a link at the final path rather than
+/// following it. The directory must already exist.
+fn save_record<T: Serialize>(path: &Path, label: &str, value: &T) -> Result<()> {
     let dir = path.parent().context("record path has no parent")?;
     let stem = path
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or("record");
-    ensure_real_dir(&repo_root.join(".barq"))?;
-    ensure_real_dir(dir)?;
     let temp = dir.join(format!(".{stem}.{}.tmp", std::process::id()));
     // A leftover from a crashed run; removing a symlink here removes the link, not its target.
     let _ = fs::remove_file(&temp);
@@ -258,9 +282,9 @@ fn save_record<T: Serialize>(repo_root: &Path, relative: &str, value: &T) -> Res
         .and_then(|mut file| file.write_all(&serde_json::to_vec_pretty(value)?));
     if let Err(err) = written {
         let _ = fs::remove_file(&temp);
-        return Err(err).with_context(|| format!("could not write {relative}"));
+        return Err(err).with_context(|| format!("could not write {label}"));
     }
-    fs::rename(&temp, &path).with_context(|| format!("could not replace {relative}"))
+    fs::rename(&temp, path).with_context(|| format!("could not replace {label}"))
 }
 
 fn ensure_real_dir(dir: &Path) -> Result<()> {
@@ -490,16 +514,35 @@ mod tests {
         assert_eq!(fs::read_dir(outside.path()).expect("outside").count(), 0);
     }
 
+    fn state() -> (TempDir, TempDir) {
+        (
+            TempDir::new().expect("repo"),
+            TempDir::new().expect("state"),
+        )
+    }
+
     #[test]
-    fn a_signature_is_stored_for_this_contract_and_survives_a_reload() {
-        let repo = TempDir::new().expect("repo");
+    fn a_signature_is_stored_outside_the_repo_for_this_contract_and_survives_a_reload() {
+        let (repo, state) = state();
         let contract = contract(PASS_FAIL_HUMAN);
-        let stored = sign_gate(repo.path(), &contract, "G-3", "Juber", Some("ok")).expect("signs");
+        let stored = sign_gate(
+            repo.path(),
+            state.path(),
+            &contract,
+            "G-3",
+            "Juber",
+            Some("ok"),
+        )
+        .expect("signs");
         assert_eq!(
-            load_signoffs(repo.path()).expect("loads"),
+            load_signoffs(repo.path(), state.path()).expect("loads"),
             Some(stored.clone())
         );
         assert_eq!(stored.contract_hash, contract.hash());
+        assert!(
+            !repo.path().join(".barq").exists(),
+            "nothing is written into the repo"
+        );
         assert!(
             load_evidence(repo.path()).expect("loads").is_none(),
             "signing is not a gate run"
@@ -507,25 +550,66 @@ mod tests {
     }
 
     #[test]
+    fn the_same_contract_in_another_checkout_is_not_signed() {
+        let (repo, state) = state();
+        let other = TempDir::new().expect("other checkout");
+        let contract = contract(PASS_FAIL_HUMAN);
+        sign_gate(repo.path(), state.path(), &contract, "G-3", "Juber", None).expect("signs");
+        assert!(
+            load_signoffs(other.path(), state.path())
+                .expect("loads")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_signoff_file_shipped_inside_the_repo_is_never_read() {
+        let (repo, state) = state();
+        let contract = contract(PASS_FAIL_HUMAN);
+        let forged = Signoffs::signed(None, &contract, "G-3", "Mallory", None, "then".to_string())
+            .expect("forged");
+        fs::create_dir_all(repo.path().join(".barq/evidence")).expect("dir");
+        fs::write(
+            repo.path().join(REPO_SIGNOFFS_PATH),
+            serde_json::to_vec(&forged).expect("json"),
+        )
+        .expect("plant");
+        assert!(repo_ships_signoffs(repo.path()));
+        assert!(
+            load_signoffs(repo.path(), state.path())
+                .expect("loads")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_refused_signature_writes_nothing() {
-        let repo = TempDir::new().expect("repo");
+        let (repo, state) = state();
         let contract = contract(PASS_FAIL_HUMAN);
         for (gate, signer) in [("G-1", "me"), ("G-9", "me"), ("G-3", "  ")] {
             assert!(
-                sign_gate(repo.path(), &contract, gate, signer, None).is_err(),
+                sign_gate(repo.path(), state.path(), &contract, gate, signer, None).is_err(),
                 "{gate}"
             );
         }
-        assert!(!repo.path().join(SIGNOFFS_PATH).exists());
+        assert_eq!(fs::read_dir(state.path()).expect("state").count(), 0);
     }
 
     #[test]
     fn unreadable_signoffs_are_an_error_not_nobody_signed() {
-        let repo = TempDir::new().expect("repo");
-        fs::create_dir_all(repo.path().join(".barq/evidence")).expect("dir");
-        fs::write(repo.path().join(SIGNOFFS_PATH), "{ nope").expect("write");
-        assert!(load_signoffs(repo.path()).is_err());
-        let blocked = sign_gate(repo.path(), &contract(PASS_FAIL_HUMAN), "G-3", "me", None);
+        let (repo, state) = state();
+        let file = signoffs_file(repo.path(), state.path()).expect("path");
+        fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+        fs::write(&file, "{ nope").expect("write");
+        assert!(load_signoffs(repo.path(), state.path()).is_err());
+        let blocked = sign_gate(
+            repo.path(),
+            state.path(),
+            &contract(PASS_FAIL_HUMAN),
+            "G-3",
+            "me",
+            None,
+        );
         assert!(blocked.is_err(), "must not overwrite a file it cannot read");
     }
 }

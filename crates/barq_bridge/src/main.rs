@@ -291,7 +291,8 @@ fn current_verdict(
     contract: &barq_harness::contract::Contract,
     evidence: Option<&barq_harness::evidence::Evidence>,
 ) -> Result<barq_harness::evidence::Verdict> {
-    let signoffs = barq_bridge::contract_gates::load_signoffs(repo_root)?;
+    let data_dir = barq_bridge::contract_gates::data_dir()?;
+    let signoffs = barq_bridge::contract_gates::load_signoffs(repo_root, &data_dir)?;
     Ok(barq_harness::evidence::evaluate(contract, evidence)
         .with_signoffs(contract, signoffs.as_ref()))
 }
@@ -344,8 +345,10 @@ fn handle_contract_sign(
     if let Some(gate) = human_gate {
         confirm_sign_off(contract, gate, signer)?;
     }
-    let signoffs =
-        barq_bridge::contract_gates::sign_gate(repo_root, contract, gate_id, signer, note)?;
+    let data_dir = barq_bridge::contract_gates::data_dir()?;
+    let signoffs = barq_bridge::contract_gates::sign_gate(
+        repo_root, &data_dir, contract, gate_id, signer, note,
+    )?;
     if json {
         println!(
             "{}",
@@ -404,6 +407,7 @@ async fn handle_contract(repo_root: &Path, action: ContractAction) -> Result<()>
                         "complete": verdict.complete(),
                         "verdict": verdict,
                         "ran_at": evidence.map(|found| found.ran_at),
+                        "repo_signoffs_ignored": barq_bridge::contract_gates::repo_ships_signoffs(repo_root),
                     }))?
                 );
             } else {
@@ -413,6 +417,12 @@ async fn handle_contract(repo_root: &Path, action: ContractAction) -> Result<()>
                     flat(&contract.title)
                 );
                 print_verdict(&verdict);
+                if barq_bridge::contract_gates::repo_ships_signoffs(repo_root) {
+                    println!(
+                        "  note: {} is in this repo and was ignored; sign-offs are only read from your own data directory",
+                        barq_bridge::contract_gates::REPO_SIGNOFFS_PATH
+                    );
+                }
             }
         }
         ContractAction::Sign {

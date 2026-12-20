@@ -21,11 +21,22 @@ async fn daemon(repo: &Path, args: &[&str]) -> Output {
         .arg(repo)
         .arg("contract")
         .args(args)
+        .env("BARQ_DATA_DIR", state_dir(repo))
         // Never the developer's terminal: `sign` must see "no terminal" even under `cargo test`.
         .stdin(std::process::Stdio::null())
         .output()
         .await
         .expect("run barq-daemon")
+}
+
+/// Per-user state (sign-offs), kept beside the repo's temp dir so tests never touch a real one.
+fn state_dir(repo: &Path) -> std::path::PathBuf {
+    repo.with_file_name(format!(
+        "{}-state",
+        repo.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("repo")
+    ))
 }
 
 fn repo_with(contract: &str) -> TempDir {
@@ -162,7 +173,7 @@ async fn sign_refuses_without_an_interactive_terminal_and_writes_nothing() {
     let output = daemon(repo.path(), &["sign", "--gate", "G-3", "--by", "Juber"]).await;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
-    assert!(!repo.path().join(".barq/evidence/signoffs.json").exists());
+    assert!(!state_dir(repo.path()).exists(), "nothing recorded");
     let status = json(&daemon(repo.path(), &["status", "--json"]).await);
     assert_eq!(
         status["verdict"]["human_pending"],
@@ -173,12 +184,19 @@ async fn sign_refuses_without_an_interactive_terminal_and_writes_nothing() {
 #[tokio::test]
 async fn status_counts_a_signature_for_this_contract_and_ignores_it_after_an_edit() {
     let repo = repo_with(CONTRACT);
-    // Written the way sign_gate stores it; the terminal-only command is covered by the refusal test.
+    // Written the way `sign` stores it; the terminal-only command is covered by the refusal test.
     let contract = barq_harness::contract::load(repo.path())
         .expect("loads")
         .expect("present");
-    barq_bridge::contract_gates::sign_gate(repo.path(), &contract, "G-3", "Juber", None)
-        .expect("signs");
+    barq_bridge::contract_gates::sign_gate(
+        repo.path(),
+        &state_dir(repo.path()),
+        &contract,
+        "G-3",
+        "Juber",
+        None,
+    )
+    .expect("signs");
 
     let signed = json(&daemon(repo.path(), &["status", "--json"]).await);
     assert_eq!(signed["verdict"]["signed"], serde_json::json!(["G-3"]));
@@ -195,4 +213,36 @@ async fn status_counts_a_signature_for_this_contract_and_ignores_it_after_an_edi
         voided["verdict"]["human_pending"],
         serde_json::json!(["G-3"])
     );
+}
+
+#[tokio::test]
+async fn a_repo_cannot_ship_its_own_human_signature() {
+    let repo = repo_with(CONTRACT);
+    let contract = barq_harness::contract::load(repo.path())
+        .expect("loads")
+        .expect("present");
+    let forged = barq_harness::evidence::Signoffs::signed(
+        None,
+        &contract,
+        "G-3",
+        "Mallory",
+        Some("trust me"),
+        "2020-01-01T00:00:00Z".to_string(),
+    )
+    .expect("forged");
+    fs::create_dir_all(repo.path().join(".barq/evidence")).expect("dir");
+    fs::write(
+        repo.path().join(".barq/evidence/signoffs.json"),
+        serde_json::to_vec(&forged).expect("json"),
+    )
+    .expect("plant");
+
+    let status = json(&daemon(repo.path(), &["status", "--json"]).await);
+    assert_eq!(
+        status["verdict"]["human_pending"],
+        serde_json::json!(["G-3"])
+    );
+    assert_eq!(status["verdict"]["signed"], serde_json::json!([]));
+    assert_eq!(status["repo_signoffs_ignored"], true);
+    assert_eq!(status["complete"], false);
 }
