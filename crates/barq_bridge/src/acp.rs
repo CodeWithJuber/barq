@@ -6,6 +6,7 @@ use crate::mizan::{
     MizanApprovalDecision, MizanAttestation, MizanChatStreamRequest, MizanClient, MizanError,
     MizanSseEvent, MizanWorkflowStage, MizanWorkflowStep, resolve_mizan_api_key,
 };
+use crate::spend_ledger;
 use crate::supervisor::SubprocessSupervisor;
 use crate::tools::{read_handoff_summary, run_forge_verify, run_verify_ledger};
 use agent_client_protocol::v1::schema as acp;
@@ -243,6 +244,7 @@ pub struct AcpServer {
     last_attestation: Option<MizanAttestation>,
     last_workflow_steps: Vec<MizanWorkflowStep>,
     budget_breaker: HardBudgetBreaker,
+    spend_ledger: Option<PathBuf>,
     cache_auditor: CacheAuditor,
     keychain: AsyncOsKeychain,
     local_vault: Option<LocalVaultFallback>,
@@ -252,7 +254,8 @@ impl AcpServer {
     pub fn new(config: BridgeConfig) -> Result<Self, BridgeError> {
         let pin_store = DigestPinStore::load(&config.pin_store_path)?;
         let supervisor = SubprocessSupervisor::from_config(&config);
-        let budget_breaker = HardBudgetBreaker::from_caps(&config.budget)?;
+        let spend_ledger = spend_ledger::default_path();
+        let budget_breaker = spend_ledger::seeded_breaker(&config.budget, spend_ledger.as_deref())?;
         Ok(Self {
             config,
             supervisor,
@@ -265,10 +268,31 @@ impl AcpServer {
             last_attestation: None,
             last_workflow_steps: Vec::new(),
             budget_breaker,
+            spend_ledger,
             cache_auditor: CacheAuditor::default(),
             keychain: AsyncOsKeychain::new(),
             local_vault: None,
         })
+    }
+
+    #[cfg(test)]
+    fn with_spend_ledger(mut self, path: Option<PathBuf>) -> Self {
+        self.spend_ledger = path;
+        self.refresh_daily_spend();
+        self
+    }
+
+    /// The ledger is the source of truth for today's spend: another window's daemon may have
+    /// charged since this one last looked, and the day may have rolled over. An unreadable ledger
+    /// leaves the figure this daemon already holds.
+    fn refresh_daily_spend(&mut self) {
+        let spent = self
+            .spend_ledger
+            .as_deref()
+            .and_then(|path| spend_ledger::daily_total(path, &spend_ledger::today()));
+        if let Some(spent) = spent {
+            self.budget_breaker.daily_spent_usd = spent;
+        }
     }
 
     pub fn with_os_keychain(mut self, keychain: AsyncOsKeychain) -> Self {
@@ -916,6 +940,7 @@ impl AcpServer {
             context_chars + turn_context.as_ref().map_or(0, |turn| turn.block.len());
 
         // P0-3: Pre-run cost estimate & deterministic hard cap BEFORE calling Mizan.
+        self.refresh_daily_spend();
         let estimate = self.budget_breaker.estimate_pre_run(
             ProviderKind::OpenAi,
             user_prompt.len(),
@@ -2394,6 +2419,12 @@ impl AcpServer {
     /// them. Erring toward stopping is the safe direction for a spend cap.
     fn charge_mizan_turn(&mut self, estimate: &barq_router::PreRunCostEstimate) {
         self.budget_breaker.record_cost(estimate.max_usd);
+        let Some(path) = self.spend_ledger.as_deref() else {
+            return;
+        };
+        if let Err(error) = spend_ledger::append(path, &spend_ledger::today(), estimate.max_usd) {
+            tracing::warn!(%error, "could not record Mizan spend: the cockpit and the daily cap will not see this turn");
+        }
     }
 
     fn record_turn_provenance_and_persist(
@@ -3923,6 +3954,56 @@ mod tests {
             server.budget_breaker.task_spent_usd, spent,
             "a refused turn costs nothing"
         );
+    }
+
+    #[tokio::test]
+    async fn a_charge_survives_a_restart_and_a_new_daemon_starts_from_it() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let ledger = crate::spend_ledger::ledger_in(data.path());
+        let (url, _hits, mock) = mock_mizan_answering(MIZAN_DONE_SSE).await;
+        let mut first = mizan_server_for(repo.path(), &url).with_spend_ledger(Some(ledger.clone()));
+
+        send_mizan_prompt(&mut first, "first").await;
+        mock.await.expect("mock mizan done");
+        let spent = first.budget_breaker.daily_spent_usd;
+        assert!(spent > 0.0);
+
+        // A daemon started later (a restart, or another window) begins with today's spend.
+        let other_repo = TempDir::new().expect("repo");
+        let restarted = mizan_server_for(other_repo.path(), "http://127.0.0.1:9")
+            .with_spend_ledger(Some(ledger));
+        assert_eq!(restarted.budget_breaker.daily_spent_usd, spent);
+        assert_eq!(
+            restarted.budget_breaker.task_spent_usd, 0.0,
+            "task spend is per daemon"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_sees_another_daemons_charge_before_its_own_turn() {
+        let data = TempDir::new().expect("data");
+        let ledger = crate::spend_ledger::ledger_in(data.path());
+        let repo_a = TempDir::new().expect("repo");
+        let repo_b = TempDir::new().expect("repo");
+        let (url, _hits, mock) = mock_mizan_answering(MIZAN_DONE_SSE).await;
+        let mut a = mizan_server_for(repo_a.path(), &url).with_spend_ledger(Some(ledger.clone()));
+        // Window B opened first, so it started with nothing spent.
+        let (unused_url, b_hits, b_mock) = mock_mizan_answering(MIZAN_DONE_SSE).await;
+        let mut b = mizan_server_for(repo_b.path(), &unused_url).with_spend_ledger(Some(ledger));
+        assert_eq!(b.budget_breaker.daily_spent_usd, 0.0);
+
+        send_mizan_prompt(&mut a, "first").await;
+        mock.await.expect("mock mizan done");
+        let spent = a.budget_breaker.daily_spent_usd;
+        assert!(spent > 0.0);
+
+        // Room for 1.5 turns today: only A's charge, seen by B, makes the next estimate not fit.
+        b.budget_breaker.daily_limit_usd = spent * 1.5;
+        let refused = send_mizan_prompt(&mut b, "second").await;
+        b_mock.await.expect("mock mizan done");
+        assert!(refused.contains("budget_exceeded"), "{refused}");
+        assert_eq!(b_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

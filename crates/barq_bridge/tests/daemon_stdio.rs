@@ -301,6 +301,30 @@ async fn barq_daemon_cli_cockpit_status_and_keychain_check_return_valid_json() {
     assert_eq!(keychain_json["read_only_probe"], true);
 }
 
+// The Cockpit refreshes by running this command as a fresh process, so the figure it shows has to
+// come from disk: a counter inside another process's memory can never reach it.
+#[tokio::test]
+async fn barq_daemon_cli_cockpit_status_reports_the_daily_spend_recorded_on_disk() {
+    let repo = TempDir::new().expect("create temp repo");
+    let data = TempDir::new().expect("create temp data dir");
+    let ledger = barq_bridge::spend_ledger::ledger_in(data.path());
+    let today = barq_bridge::spend_ledger::today();
+    barq_bridge::spend_ledger::append(&ledger, &today, 0.5).expect("first charge");
+    barq_bridge::spend_ledger::append(&ledger, "1999-01-01", 7.0).expect("another day");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
+        .args(["--repo", repo.path().to_str().expect("utf-8 path")])
+        .args(["cockpit-status", "--json"])
+        .env("BARQ_DATA_DIR", data.path())
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run cockpit-status");
+    assert_eq!(output.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("cockpit JSON");
+    assert_eq!(json["daily_spent_usd"], serde_json::json!(0.5), "{json}");
+}
+
 #[tokio::test]
 async fn barq_daemon_probe_mcp_pins_digest_and_blocks_tool_tampering() {
     let temp_dir = TempDir::new().expect("create temp repo");

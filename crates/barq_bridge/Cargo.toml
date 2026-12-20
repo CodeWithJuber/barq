@@ -24,7 +24,7 @@ barq_memory.workspace = true
 barq_router.workspace = true
 barq_sandbox.workspace = true
 barq_worktree.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 clap.workspace = true
 dirs.workspace = true
 futures.workspace = true
