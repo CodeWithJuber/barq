@@ -10,9 +10,7 @@ impl PlanDefinitions {
             .child(ListBulletItem::new(
                 "Mizan AI agent (auto, auto_edits, ask, plan)",
             ))
-            .child(ListBulletItem::new(
-                "Bundled ForgeKit v2.7.0 guards & cortex MCP",
-            ))
+            .child(ListBulletItem::new("Bundled ForgeKit guards & cortex MCP"))
             .child(ListBulletItem::new("BYO-key providers & local models"))
     }
 

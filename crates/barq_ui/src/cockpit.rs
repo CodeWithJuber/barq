@@ -836,10 +836,6 @@ impl BarqCockpitView {
             let _ = this.update(cx, |view, cx| {
                 match result {
                     Ok(report) => {
-                        let ver = report
-                            .forgekit_version
-                            .clone()
-                            .unwrap_or_else(|| "2.7.0".to_string());
                         let ok_count = report
                             .results
                             .iter()
@@ -854,7 +850,7 @@ impl BarqCockpitView {
                             .state
                             .forge_onboarding
                             .get_or_insert_with(ForgeOnboardingCardState::default);
-                        card.forgekit_version = Some(ver);
+                        card.forgekit_version = report.forgekit_version;
                         card.node_version = report.node_version;
                         card.overall_ok = Some(report.overall_ok);
                         card.doctor_summary = Some(summary.clone());
@@ -1604,7 +1600,14 @@ impl Render for BarqCockpitView {
         }
 
         if let Some(forge_card) = &self.state.forge_onboarding {
-            let version_text = forge_card.forgekit_version.as_deref().unwrap_or("2.7.0");
+            let forgekit_label = match forge_card
+                .forgekit_version
+                .clone()
+                .or_else(barq_forge::bundled_forgekit_version)
+            {
+                Some(version) => format!("ForgeKit v{version}"),
+                None => "ForgeKit (version unknown)".to_string(),
+            };
             let node_text = forge_card
                 .node_version
                 .as_deref()
@@ -1631,9 +1634,7 @@ impl Render for BarqCockpitView {
                 .p(px(8.0))
                 .rounded(px(6.0))
                 .bg(rgb(0x1f242c))
-                .child(format!(
-                    "ForgeKit v{version_text} | {node_text} | {cortex_text}"
-                ))
+                .child(format!("{forgekit_label} | {node_text} | {cortex_text}"))
                 .child(doctor_text);
 
             for warning in &forge_card.shadow_warnings {
