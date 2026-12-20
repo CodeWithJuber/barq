@@ -1,3 +1,4 @@
+pub mod bundle;
 pub mod contract;
 pub mod diagnostics;
 pub mod edit_router;

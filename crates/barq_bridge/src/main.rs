@@ -239,6 +239,12 @@ enum ContractAction {
         #[arg(long)]
         json: bool,
     },
+    /// Print one markdown page for a reviewer: gates, sign-offs and the risk-ranked changes
+    /// against a revision. Needs a git repo. Runs nothing and writes nothing.
+    Bundle {
+        #[arg(long, default_value = "HEAD")]
+        base: String,
+    },
     /// Run the contract's machine gates (all, or one with --gate) and store the evidence.
     /// Each gate is a shell command from the contract file, run in the repo root as you.
     /// Exits non-zero when any gate that ran did not pass.
@@ -292,6 +298,32 @@ fn print_verdict(verdict: &barq_harness::evidence::Verdict) {
         "  complete:      {}",
         if verdict.complete() { "yes" } else { "no" }
     );
+}
+
+async fn handle_contract_bundle(
+    repo_root: &Path,
+    contract: &barq_harness::contract::Contract,
+    base: &str,
+) -> Result<()> {
+    let evidence = barq_bridge::contract_gates::load_evidence(repo_root)?;
+    let data_dir = barq_bridge::contract_gates::data_dir()?;
+    let signoffs = barq_bridge::contract_gates::load_signoffs(repo_root, &data_dir)?;
+    let verdict = barq_harness::evidence::evaluate(contract, evidence.as_ref())
+        .with_signoffs(contract, signoffs.as_ref());
+    let review =
+        barq_harness::review::rank(barq_bridge::change_set::collect(repo_root, base).await?);
+    print!(
+        "{}",
+        barq_harness::bundle::render(&barq_harness::bundle::Inputs {
+            contract,
+            verdict: &verdict,
+            evidence: evidence.as_ref(),
+            signoffs: signoffs.as_ref(),
+            review: &review,
+            base,
+        })
+    );
+    Ok(())
 }
 
 fn current_verdict(
@@ -430,6 +462,9 @@ async fn handle_contract(repo_root: &Path, action: ContractAction) -> Result<()>
                     );
                 }
             }
+        }
+        ContractAction::Bundle { base } => {
+            handle_contract_bundle(repo_root, &contract, &base).await?
         }
         ContractAction::Sign {
             gate,
