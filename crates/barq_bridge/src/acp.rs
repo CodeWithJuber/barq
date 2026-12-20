@@ -1,6 +1,7 @@
 use crate::config::{BridgeConfig, ConfiguredProvider, MizanMode};
 use crate::digest::DigestPinStore;
 use crate::error::BridgeError;
+use crate::held_call_gate::{HeldCallGate, protect_paths_gate};
 use crate::mizan::{
     MizanApprovalDecision, MizanAttestation, MizanChatStreamRequest, MizanClient, MizanError,
     MizanSseEvent, MizanWorkflowStage, MizanWorkflowStep, resolve_mizan_api_key,
@@ -704,6 +705,25 @@ impl AcpServer {
         }
     }
 
+    fn record_guard_step(
+        &mut self,
+        session_key: &str,
+        label: &str,
+        tool_name: &str,
+        reason: &str,
+        status: &str,
+    ) {
+        self.record_workflow_step(
+            session_key,
+            MizanWorkflowStep {
+                stage: MizanWorkflowStage::Guards,
+                label: format!("{label}: {tool_name}"),
+                detail: Some(reason.to_string()),
+                status: status.to_string(),
+            },
+        );
+    }
+
     fn record_workflow_step(&mut self, session_key: &str, step: MizanWorkflowStep) {
         let session_steps = &mut self
             .sessions
@@ -1150,7 +1170,67 @@ impl AcpServer {
                         } else {
                             title
                         };
+                        let gate = protect_paths_gate(
+                            repo_root,
+                            arguments.as_ref().unwrap_or(&serde_json::Value::Null),
+                            &self.config.harness.guard_modes,
+                        );
+                        let effective_title = match &gate {
+                            HeldCallGate::Warn(reason) => {
+                                self.record_guard_step(
+                                    session_key,
+                                    "Guard warning",
+                                    &tool_name,
+                                    reason,
+                                    "warned",
+                                );
+                                format!(
+                                    "[GUARD WARNING: protect-paths] {effective_title} — {reason}"
+                                )
+                            }
+                            _ => effective_title,
+                        };
                         let call_id = acp::ToolCallId::new(tool_call_id);
+                        if let HeldCallGate::Block(reason) = gate {
+                            // Refused without asking: the guard is `block` and the developer
+                            // never sees a prompt for a write ForgeKit forbids.
+                            let decision = MizanApprovalDecision {
+                                approval_id,
+                                session_id: session_key.to_string(),
+                                approved: false,
+                                option_id: "guard_blocked".to_string(),
+                                decision_path,
+                            };
+                            if let Err(err) = client.submit_approval(&decision).await {
+                                return self.write_mizan_rpc_error(writer, request_id, &err).await;
+                            }
+                            self.record_guard_step(
+                                session_key,
+                                "Guard blocked",
+                                &tool_name,
+                                &reason,
+                                "blocked",
+                            );
+                            let blocked_update = acp::ToolCallUpdate::new(
+                                call_id,
+                                acp::ToolCallUpdateFields::new()
+                                    .title(format!(
+                                        "[BLOCKED by protect-paths] {effective_title} — {reason}"
+                                    ))
+                                    .name(tool_name.clone())
+                                    .status(acp::ToolCallStatus::Failed)
+                                    .raw_input(arguments),
+                            );
+                            let mut blocked_notif = acp::SessionNotification::new(
+                                acp_session_id.clone(),
+                                acp::SessionUpdate::ToolCallUpdate(blocked_update),
+                            );
+                            if let Some(meta) = attestation.to_acp_meta() {
+                                blocked_notif = blocked_notif.meta(meta);
+                            }
+                            write_notification(writer, "session/update", blocked_notif).await?;
+                            continue;
+                        }
                         let pending_update = acp::ToolCallUpdate::new(
                             call_id.clone(),
                             acp::ToolCallUpdateFields::new()
@@ -4937,5 +5017,230 @@ mod tests {
         assert_eq!(summary.chars().count(), 123);
         assert!(summary.ends_with("..."));
         assert_eq!(truncate_prompt_summary("short  prompt"), "short prompt");
+    }
+    struct HeldWriteOutcome {
+        permission_titles: Vec<String>,
+        tool_updates: Vec<(String, String)>,
+        decisions: Vec<String>,
+        stop_reason: String,
+    }
+
+    /// One Mizan turn whose only tool call is a held write to `target_path`, run through the
+    /// real ACP server with the given `barq.forgekit_guards` modes.
+    async fn run_held_write(guard_modes: &[(&str, &str)], target_path: &str) -> HeldWriteOutcome {
+        use std::sync::Arc;
+        use tokio::sync::{Mutex, Notify};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mizan");
+        let addr = listener.local_addr().expect("addr");
+        let decisions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let decided = Arc::new(Notify::new());
+        let (decisions_srv, decided_srv) = (decisions.clone(), decided.clone());
+        let held_frame = format!(
+            "event: approval_held\ndata: {}\n\n",
+            serde_json::json!({
+                "approval_id": "apr-guard",
+                "tool_call_id": "tc-guard",
+                "tool_name": "tadbir_write",
+                "title": "Write file",
+                "arguments": {"path": target_path},
+            })
+        );
+        let mock_server = tokio::spawn(async move {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let (decisions, decided) = (decisions_srv.clone(), decided_srv.clone());
+                let held_frame = held_frame.clone();
+                handlers.push(tokio::spawn(async move {
+                    let (first_line, _headers, parsed) = read_http_request(&mut socket).await;
+                    if first_line.starts_with("POST /api/chat/approvals/") {
+                        let decision = parsed["decision"].as_str().expect("decision").to_string();
+                        decisions.lock().await.push(decision);
+                        decided.notify_one();
+                        let ack = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        socket.write_all(ack.as_bytes()).await.expect("write ack");
+                        socket.shutdown().await.expect("shutdown ack");
+                    } else {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                        socket.write_all(head.as_bytes()).await.expect("write head");
+                        socket.write_all(held_frame.as_bytes()).await.expect("write held");
+                        socket.flush().await.expect("flush held");
+                        decided.notified().await;
+                        let tail = "data: {\"delta\":\"after\"}\n\nevent: done\ndata: {\"stop_reason\":\"end_turn\"}\n\n";
+                        socket.write_all(tail.as_bytes()).await.expect("write done");
+                        socket.shutdown().await.expect("shutdown sse");
+                    }
+                }));
+            }
+            for handler in handlers {
+                handler.await.expect("mock connection finishes");
+            }
+        });
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let vault = LocalVaultFallback::open(temp_dir.path().join("vault.json"), "pass");
+        let mut cred_store = VerifiedCredentialStore::new(vault.clone());
+        cred_store
+            .store_and_verify("barq", "mizan_api_key", "mizan-guard-secret")
+            .expect("store key");
+        let mut config = BridgeConfig::default_for_repo(temp_dir.path());
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        config.harness.auto_inject = false;
+        config.harness.guard_modes = guard_modes
+            .iter()
+            .map(|(id, mode)| (id.to_string(), mode.to_string()))
+            .collect();
+        config.mizan.enabled = true;
+        config.mizan.server_url = Some(format!("http://{addr}"));
+        let mut server = AcpServer::new(config)
+            .expect("acp server")
+            .with_local_vault(vault);
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let server_task = tokio::spawn(async move {
+            server
+                .serve(BufReader::new(server_read), server_write)
+                .await
+                .expect("server completes");
+        });
+        let mut lines = BufReader::new(client_read).lines();
+
+        let new_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": acp::NewSessionRequest::new(temp_dir.path().to_path_buf()),
+        });
+        client_write
+            .write_all(format!("{new_req}\n").as_bytes())
+            .await
+            .expect("write new");
+        let new_resp: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                .expect("json");
+        let session_id: acp::SessionId =
+            serde_json::from_value(new_resp["result"]["sessionId"].clone()).expect("session id");
+        let prompt = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": acp::PromptRequest::new(session_id, vec!["write it".into()]),
+        });
+        client_write
+            .write_all(format!("{prompt}\n").as_bytes())
+            .await
+            .expect("write prompt");
+
+        let mut permission_titles = Vec::new();
+        let mut tool_updates = Vec::new();
+        let response: serde_json::Value = loop {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
+                    .expect("json");
+            match parsed.get("method").and_then(|v| v.as_str()) {
+                Some("session/request_permission") => {
+                    permission_titles.push(
+                        parsed["params"]["toolCall"]["title"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    let reply = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": parsed["id"].clone(),
+                        "result": acp::RequestPermissionResponse::new(
+                            acp::RequestPermissionOutcome::Selected(
+                                acp::SelectedPermissionOutcome::new("allow_once")
+                            )
+                        ),
+                    });
+                    client_write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .expect("write allow_once");
+                }
+                Some("session/update") => {
+                    let update = &parsed["params"]["update"];
+                    if update["sessionUpdate"] == "tool_call_update" {
+                        tool_updates.push((
+                            update["status"].as_str().unwrap_or_default().to_string(),
+                            update["title"].as_str().unwrap_or_default().to_string(),
+                        ));
+                    }
+                }
+                _ => break parsed,
+            }
+        };
+        client_write.shutdown().await.expect("shutdown");
+        drop(client_write);
+        drop(lines);
+        server_task.await.expect("server task");
+        mock_server.await.expect("mock server");
+        let decisions = decisions.lock().await.clone();
+        HeldWriteOutcome {
+            permission_titles,
+            tool_updates,
+            decisions,
+            stop_reason: response["result"]["stopReason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_write_into_git_hooks_is_denied_without_asking_by_default() {
+        let outcome = run_held_write(&[], ".git/hooks/pre-commit").await;
+        assert!(
+            outcome.permission_titles.is_empty(),
+            "the developer must not be prompted for a blocked write: {:?}",
+            outcome.permission_titles
+        );
+        assert_eq!(outcome.decisions, vec!["deny"]);
+        assert!(
+            outcome
+                .tool_updates
+                .iter()
+                .any(|(status, title)| status == "failed"
+                    && title.contains("BLOCKED by protect-paths")),
+            "tool updates: {:?}",
+            outcome.tool_updates
+        );
+        assert_eq!(outcome.stop_reason, "end_turn");
+    }
+
+    #[tokio::test]
+    async fn warn_mode_still_asks_and_names_the_guard_in_the_prompt() {
+        let outcome = run_held_write(&[("protect-paths", "warn")], ".git/hooks/pre-commit").await;
+        assert_eq!(outcome.permission_titles.len(), 1);
+        assert!(
+            outcome.permission_titles[0].contains("GUARD WARNING: protect-paths"),
+            "prompt title: {}",
+            outcome.permission_titles[0]
+        );
+        assert_eq!(outcome.decisions, vec!["allow"]);
+    }
+
+    #[tokio::test]
+    async fn off_mode_asks_with_no_guard_text_and_an_ordinary_write_is_never_gated() {
+        for (modes, path) in [
+            (vec![("protect-paths", "off")], ".git/hooks/pre-commit"),
+            (vec![], "src/lib.rs"),
+        ] {
+            let outcome = run_held_write(&modes, path).await;
+            assert_eq!(outcome.permission_titles.len(), 1, "{path}");
+            assert!(
+                !outcome.permission_titles[0].contains("GUARD"),
+                "{path}: {}",
+                outcome.permission_titles[0]
+            );
+            assert_eq!(outcome.decisions, vec!["allow"], "{path}");
+        }
     }
 }
