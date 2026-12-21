@@ -4,7 +4,8 @@ use crate::error::BridgeError;
 use crate::held_call_gate::{HeldCallGate, protect_paths_gate};
 use crate::mizan::{
     MizanApprovalDecision, MizanAttestation, MizanChatStreamRequest, MizanClient, MizanError,
-    MizanSseEvent, MizanWorkflowStage, MizanWorkflowStep, resolve_mizan_api_key,
+    MizanModelChoice, MizanModelChoices, MizanSseEvent, MizanWorkflowStage, MizanWorkflowStep,
+    resolve_mizan_api_key,
 };
 use crate::spend_ledger;
 use crate::supervisor::SubprocessSupervisor;
@@ -96,6 +97,8 @@ struct AcpSessionState {
     injection: crate::harness_context::InjectionState,
     pub pending_steers: Vec<String>,
     pub mode: MizanMode,
+    /// A model picked for this session; `None` means the server's default.
+    pub model: Option<String>,
     pub last_attestation: Option<MizanAttestation>,
     pub workflow_steps: Vec<MizanWorkflowStep>,
     pub active_goal: Option<String>,
@@ -112,6 +115,7 @@ impl AcpSessionState {
             injection: crate::harness_context::InjectionState::default(),
             pending_steers: Vec::new(),
             mode,
+            model: None,
             last_attestation: None,
             workflow_steps: Vec::new(),
             active_goal: None,
@@ -245,6 +249,11 @@ pub struct AcpServer {
     last_workflow_steps: Vec<MizanWorkflowStep>,
     budget_breaker: HardBudgetBreaker,
     spend_ledger: Option<PathBuf>,
+    /// The models this person may pick, fetched once per daemon; `None` hides the picker.
+    model_choices: Option<MizanModelChoices>,
+    /// Off under test, like the spend ledger: the scripted mock servers count connections, and
+    /// the model list is one more. The tests that cover it switch it on.
+    fetch_models: bool,
     cache_auditor: CacheAuditor,
     keychain: AsyncOsKeychain,
     local_vault: Option<LocalVaultFallback>,
@@ -269,10 +278,18 @@ impl AcpServer {
             last_workflow_steps: Vec::new(),
             budget_breaker,
             spend_ledger,
+            model_choices: None,
+            fetch_models: !cfg!(test),
             cache_auditor: CacheAuditor::default(),
             keychain: AsyncOsKeychain::new(),
             local_vault: None,
         })
+    }
+
+    #[cfg(test)]
+    fn with_model_fetch(mut self) -> Self {
+        self.fetch_models = true;
+        self
     }
 
     #[cfg(test)]
@@ -441,11 +458,12 @@ impl AcpServer {
                     }
                     self.sessions.insert(session_id.clone(), state);
                     let mut response =
-                        acp::NewSessionResponse::new(acp::SessionId::new(session_id));
+                        acp::NewSessionResponse::new(acp::SessionId::new(session_id.clone()));
                     if self.config.mizan.enabled {
+                        self.ensure_model_choices().await;
                         response = response
                             .modes(mizan_session_mode_state(default_mode))
-                            .config_options(mizan_session_config_options(default_mode));
+                            .config_options(self.session_config_options(&session_id));
                     }
                     write_result(writer, request_id, response).await
                 }
@@ -547,49 +565,7 @@ impl AcpServer {
             }
             "session/set_config_option" => {
                 match serde_json::from_value::<acp::SetSessionConfigOptionRequest>(params) {
-                    Ok(request) => {
-                        if request.config_id.0.as_ref() != "mode" {
-                            return write_error(
-                                writer,
-                                request_id,
-                                -32602,
-                                format!("unsupported config option '{}'", request.config_id.0),
-                            )
-                            .await;
-                        }
-                        let raw_mode = match request.value {
-                            acp::SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
-                            _ => {
-                                return write_error(
-                                    writer,
-                                    request_id,
-                                    -32602,
-                                    "mode config option requires a string value".to_string(),
-                                )
-                                .await;
-                            }
-                        };
-                        let session_key = request.session_id.0.to_string();
-                        match self
-                            .apply_session_mode_change(&session_key, &raw_mode, writer)
-                            .await
-                        {
-                            Ok(mode) => {
-                                write_result(
-                                    writer,
-                                    request_id,
-                                    acp::SetSessionConfigOptionResponse::new(
-                                        mizan_session_config_options(mode),
-                                    ),
-                                )
-                                .await
-                            }
-                            Err(mizan_err) => {
-                                self.write_mizan_rpc_error(writer, request_id, &mizan_err)
-                                    .await
-                            }
-                        }
-                    }
+                    Ok(request) => self.set_config_option(request_id, request, writer).await,
                     Err(error) => {
                         write_error(
                             writer,
@@ -826,6 +802,108 @@ impl AcpServer {
         write_error_with_data(writer, request_id, code, message, Some(data)).await
     }
 
+    /// `mode` and `model` are the two options Barq offers; anything else is refused.
+    async fn set_config_option<W: AsyncWrite + Unpin>(
+        &mut self,
+        request_id: &serde_json::Value,
+        request: acp::SetSessionConfigOptionRequest,
+        writer: &mut W,
+    ) -> Result<(), BridgeError> {
+        let config_id = request.config_id.0.to_string();
+        if config_id != "mode" && config_id != "model" {
+            let message = format!("unsupported config option '{config_id}'");
+            return write_error(writer, request_id, -32602, message).await;
+        }
+        let raw_value = match request.value {
+            acp::SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
+            _ => {
+                let message = format!("{config_id} config option requires a string value");
+                return write_error(writer, request_id, -32602, message).await;
+            }
+        };
+        let session_key = request.session_id.0.to_string();
+        let applied = if config_id == "model" {
+            self.apply_session_model_change(&session_key, &raw_value)
+        } else {
+            self.apply_session_mode_change(&session_key, &raw_value, writer)
+                .await
+                .map(|_| ())
+        };
+        match applied {
+            // Both options come back every time: the panel replaces its list with this one.
+            Ok(()) => {
+                let options = self.session_config_options(&session_key);
+                write_result(
+                    writer,
+                    request_id,
+                    acp::SetSessionConfigOptionResponse::new(options),
+                )
+                .await
+            }
+            Err(mizan_err) => {
+                self.write_mizan_rpc_error(writer, request_id, &mizan_err)
+                    .await
+            }
+        }
+    }
+
+    /// Picking the server's own default clears the override, so the request names no model.
+    fn apply_session_model_change(
+        &mut self,
+        session_key: &str,
+        model_id: &str,
+    ) -> Result<(), MizanError> {
+        let choices = self.model_choices.as_ref();
+        let known = choices.is_some_and(|choices| {
+            choices.default == model_id || choices.models.iter().any(|model| model.id == model_id)
+        });
+        if !known {
+            return Err(MizanError::UnsupportedModel {
+                model: model_id.to_string(),
+            });
+        }
+        let is_default = choices.is_some_and(|choices| choices.default == model_id);
+        let default_mode = self.config.mizan.default_mode;
+        let repo_root = self.config.repo_root.clone();
+        let session = self
+            .sessions
+            .entry(session_key.to_string())
+            .or_insert_with(|| AcpSessionState::new(repo_root, default_mode));
+        session.model = (!is_default).then(|| model_id.to_string());
+        Ok(())
+    }
+
+    /// Fetches the models this person may pick, once per daemon. A failure only hides the
+    /// picker: it must never keep a session from opening.
+    async fn ensure_model_choices(&mut self) {
+        if !self.fetch_models || self.model_choices.is_some() || !self.config.mizan.enabled {
+            return;
+        }
+        let fetched = async {
+            let api_key = resolve_mizan_api_key(
+                &self.config.mizan,
+                &self.keychain,
+                self.local_vault.as_ref(),
+            )
+            .await?;
+            MizanClient::from_config(&self.config.mizan, api_key)?
+                .list_models()
+                .await
+        }
+        .await;
+        match fetched {
+            Ok(choices) => self.model_choices = Some(choices),
+            Err(err) => tracing::warn!(%err, "model list unavailable, the model picker is hidden"),
+        }
+    }
+
+    fn session_config_options(&self, session_key: &str) -> Vec<acp::SessionConfigOption> {
+        let session = self.sessions.get(session_key);
+        let mode = session.map_or(self.config.mizan.default_mode, |session| session.mode);
+        let picked = session.and_then(|session| session.model.as_deref());
+        mizan_session_config_options(mode, self.model_choices.as_ref(), picked)
+    }
+
     async fn apply_session_mode_change<W: AsyncWrite + Unpin>(
         &mut self,
         session_key: &str,
@@ -885,7 +963,7 @@ impl AcpServer {
             Err(err) => return self.write_mizan_rpc_error(writer, request_id, &err).await,
         };
 
-        let (mode, steer, context_chars) = {
+        let (mode, model, steer, context_chars) = {
             let session = self
                 .sessions
                 .entry(session_key.to_string())
@@ -904,7 +982,7 @@ impl AcpServer {
                 .as_ref()
                 .map(|ctx| ctx.rendered_prompt_block.len())
                 .unwrap_or(0);
-            (session.mode, steer, ctx_chars)
+            (session.mode, session.model.clone(), steer, ctx_chars)
         };
 
         // The harness, not the developer, puts ForgeKit and memory context in front of the turn.
@@ -1035,6 +1113,7 @@ impl AcpServer {
             session_id: session_key.to_string(),
             content,
             permission_mode: Some(mode),
+            model_override: model,
         };
 
         let mut stream = match client.open_chat_stream(&stream_req).await {
@@ -2802,7 +2881,11 @@ fn mizan_session_mode_state(current_mode: MizanMode) -> acp::SessionModeState {
     acp::SessionModeState::new(current_mode.as_str(), available)
 }
 
-fn mizan_session_config_options(current_mode: MizanMode) -> Vec<acp::SessionConfigOption> {
+fn mizan_session_config_options(
+    current_mode: MizanMode,
+    models: Option<&MizanModelChoices>,
+    picked_model: Option<&str>,
+) -> Vec<acp::SessionConfigOption> {
     let options = MizanMode::all()
         .into_iter()
         .map(|mode| {
@@ -2810,11 +2893,64 @@ fn mizan_session_config_options(current_mode: MizanMode) -> Vec<acp::SessionConf
                 .description(mode.description().to_string())
         })
         .collect::<Vec<_>>();
-    vec![
+    let mut config = vec![
         acp::SessionConfigOption::select("mode", "Mode", current_mode.as_str(), options)
             .description("Mizan harness execution mode (auto, auto_edits, ask, plan)")
             .category(acp::SessionConfigOptionCategory::Mode),
-    ]
+    ];
+    config.extend(
+        models
+            .filter(|choices| !choices.models.is_empty())
+            .map(|choices| mizan_model_config_option(choices, picked_model)),
+    );
+    config
+}
+
+fn mizan_model_config_option(
+    choices: &MizanModelChoices,
+    picked_model: Option<&str>,
+) -> acp::SessionConfigOption {
+    let mut options = choices
+        .models
+        .iter()
+        .map(|model| {
+            let name = if model.name.is_empty() {
+                model.id.as_str()
+            } else {
+                model.name.as_str()
+            };
+            acp::SessionConfigSelectOption::new(model.id.clone(), name)
+                .description(model_description(model))
+        })
+        .collect::<Vec<_>>();
+    // The server's default may sit beyond the one page of models; the selector needs it listed.
+    let default_listed = choices
+        .models
+        .iter()
+        .any(|model| model.id == choices.default);
+    if !choices.default.is_empty() && !default_listed {
+        options.insert(
+            0,
+            acp::SessionConfigSelectOption::new(choices.default.clone(), choices.default.as_str())
+                .description("The server's default model".to_string()),
+        );
+    }
+    let current = picked_model.unwrap_or(choices.default.as_str()).to_string();
+    acp::SessionConfigOption::select("model", "Model", current, options)
+        .description("Model Mizan uses for your next message; the default is the server's own")
+        .category(acp::SessionConfigOptionCategory::Model)
+}
+
+/// Provider and the server's per-million-token prices. A price the server did not give is
+/// left out, not guessed.
+fn model_description(model: &MizanModelChoice) -> String {
+    match (model.input_per_million, model.output_per_million) {
+        (Some(input), Some(output)) => format!(
+            "{} · ${input:.2} in / ${output:.2} out per 1M tokens",
+            model.provider_name
+        ),
+        _ => model.provider_name.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -3376,9 +3512,13 @@ mod tests {
             buf.extend_from_slice(&tmp[..n]);
         }
 
-        let body_json: serde_json::Value =
+        // A GET has no body.
+        let body_json: serde_json::Value = if content_length == 0 {
+            serde_json::Value::Null
+        } else {
             serde_json::from_slice(&buf[header_end + 4..header_end + 4 + content_length])
-                .expect("valid request JSON");
+                .expect("valid request JSON")
+        };
         (first_line, header_str, body_json)
     }
 
@@ -3953,6 +4093,246 @@ mod tests {
         assert_eq!(
             server.budget_breaker.task_spent_usd, spent,
             "a refused turn costs nothing"
+        );
+    }
+
+    const MODELS_OK: &str = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+        r#"{"default":"m-default","total":2,"limit":200,"offset":0,"models":["#,
+        r#"{"id":"m-default","name":"Default One","provider":"p","provider_name":"Prov","input_per_million":1.5,"output_per_million":6.0,"context":1,"vision":false,"default":true},"#,
+        r#"{"id":"m-cheap","name":"Cheap","provider":"p","provider_name":"Prov","input_per_million":null,"output_per_million":null,"context":1,"vision":false,"default":false}"#,
+        r#"]}"#
+    );
+    const MODELS_BROKEN: &str =
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    /// A mock Mizan that serves `models_http` for the models list and a finished turn for a
+    /// chat, and keeps the body of every chat request it was sent.
+    async fn mock_mizan_with_models(
+        models_http: &'static str,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mizan");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let chats = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let chats_srv = chats.clone();
+        let task = tokio::spawn(async move {
+            while let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(1500), listener.accept())
+                    .await
+            {
+                let (first_line, _, body) = read_http_request(&mut socket).await;
+                let reply = if first_line.starts_with("GET /api/models") {
+                    models_http
+                } else {
+                    chats_srv.lock().expect("chats").push(body);
+                    MIZAN_DONE_SSE
+                };
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (url, chats, task)
+    }
+
+    /// Runs one JSON-RPC request through `server` and returns its response.
+    async fn rpc(
+        server: &mut AcpServer,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let request = format!(
+            "{}\n",
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        );
+        let mut out = Vec::new();
+        server
+            .serve(BufReader::new(request.as_bytes()), &mut out)
+            .await
+            .expect("serve");
+        String::from_utf8(out)
+            .expect("utf8")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|value| value["id"] == id)
+            .unwrap_or_else(|| panic!("no response to {method}"))
+    }
+
+    async fn new_session(
+        server: &mut AcpServer,
+        repo: &Path,
+    ) -> (String, Vec<acp::SessionConfigOption>) {
+        let params = serde_json::json!(acp::NewSessionRequest::new(repo.to_path_buf()));
+        let response = rpc(server, 1, "session/new", params).await;
+        let parsed: acp::NewSessionResponse =
+            serde_json::from_value(response["result"].clone()).expect("NewSessionResponse");
+        (
+            parsed.session_id.0.to_string(),
+            parsed.config_options.unwrap_or_default(),
+        )
+    }
+
+    async fn pick(
+        server: &mut AcpServer,
+        session: &str,
+        config: &str,
+        value: &str,
+    ) -> serde_json::Value {
+        let params = serde_json::json!({
+            "sessionId": session, "configId": config, "value": value,
+        });
+        rpc(server, 2, "session/set_config_option", params).await
+    }
+
+    fn option<'a>(
+        options: &'a [acp::SessionConfigOption],
+        id: &str,
+    ) -> Option<&'a acp::SessionConfigOption> {
+        options.iter().find(|option| option.id.0.as_ref() == id)
+    }
+
+    fn current_value(option: &acp::SessionConfigOption) -> String {
+        match &option.kind {
+            acp::SessionConfigKind::Select(select) => select.current_value.0.to_string(),
+            other => panic!("not a select: {other:?}"),
+        }
+    }
+
+    fn choices(option: &acp::SessionConfigOption) -> Vec<acp::SessionConfigSelectOption> {
+        match &option.kind {
+            acp::SessionConfigKind::Select(select) => match &select.options {
+                acp::SessionConfigSelectOptions::Ungrouped(list) => list.clone(),
+                other => panic!("grouped: {other:?}"),
+            },
+            other => panic!("not a select: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_session_offers_the_servers_models_with_its_default_selected() {
+        let repo = TempDir::new().expect("repo");
+        let (url, _chats, mock) = mock_mizan_with_models(MODELS_OK).await;
+        let mut server = mizan_server_for(repo.path(), &url).with_model_fetch();
+
+        let (_, options) = new_session(&mut server, repo.path()).await;
+        mock.await.expect("mock mizan done");
+
+        let model = option(&options, "model").expect("a model option");
+        assert_eq!(
+            model.category,
+            Some(acp::SessionConfigOptionCategory::Model)
+        );
+        assert_eq!(current_value(model), "m-default");
+        let listed = choices(model);
+        let ids: Vec<_> = listed
+            .iter()
+            .map(|choice| choice.value.0.as_ref())
+            .collect();
+        assert_eq!(ids, ["m-default", "m-cheap"]);
+        let describe = |index: usize| listed[index].description.clone().unwrap_or_default();
+        assert!(describe(0).contains("$1.50"), "{}", describe(0));
+        assert!(
+            !describe(1).contains('$'),
+            "an unknown price must stay unknown: {}",
+            describe(1)
+        );
+        assert!(option(&options, "mode").is_some(), "the mode option stays");
+    }
+
+    #[test]
+    fn the_default_model_is_listed_even_when_it_is_beyond_the_page_the_server_returned() {
+        let page = MizanModelChoices {
+            default: "m-off-page".to_string(),
+            models: vec![MizanModelChoice {
+                id: "m-1".to_string(),
+                name: "One".to_string(),
+                provider_name: "Prov".to_string(),
+                input_per_million: None,
+                output_per_million: None,
+                default: false,
+            }],
+        };
+        let option = mizan_model_config_option(&page, None);
+        assert_eq!(current_value(&option), "m-off-page");
+        let listed: Vec<_> = choices(&option)
+            .iter()
+            .map(|choice| choice.value.0.to_string())
+            .collect();
+        assert_eq!(listed, ["m-off-page", "m-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_session_still_opens_when_the_models_route_fails() {
+        let repo = TempDir::new().expect("repo");
+        let (url, _chats, mock) = mock_mizan_with_models(MODELS_BROKEN).await;
+        let mut server = mizan_server_for(repo.path(), &url).with_model_fetch();
+
+        let (_, options) = new_session(&mut server, repo.path()).await;
+        mock.await.expect("mock mizan done");
+
+        assert!(option(&options, "model").is_none());
+        assert!(option(&options, "mode").is_some());
+    }
+
+    #[tokio::test]
+    async fn the_model_pick_reaches_the_next_chat_request_and_the_default_clears_it() {
+        let repo = TempDir::new().expect("repo");
+        let (url, chats, mock) = mock_mizan_with_models(MODELS_OK).await;
+        let mut server = mizan_server_for(repo.path(), &url).with_model_fetch();
+        let (session, _) = new_session(&mut server, repo.path()).await;
+        let prompt = |text: &str| {
+            serde_json::json!(acp::PromptRequest::new(session.clone(), vec![text.into()]))
+        };
+
+        rpc(&mut server, 3, "session/prompt", prompt("before any pick")).await;
+        let picked = pick(&mut server, &session, "model", "m-cheap").await;
+        rpc(&mut server, 4, "session/prompt", prompt("after the pick")).await;
+        pick(&mut server, &session, "model", "m-default").await;
+        rpc(
+            &mut server,
+            5,
+            "session/prompt",
+            prompt("back on the default"),
+        )
+        .await;
+        mock.await.expect("mock mizan done");
+
+        let reply: acp::SetSessionConfigOptionResponse =
+            serde_json::from_value(picked["result"].clone()).expect("response");
+        let model = option(&reply.config_options, "model").expect("the model option comes back");
+        assert_eq!(current_value(model), "m-cheap");
+        assert!(option(&reply.config_options, "mode").is_some());
+
+        let bodies = chats.lock().expect("chats");
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[0].get("model_override").is_none(), "{}", bodies[0]);
+        assert_eq!(bodies[1]["model_override"], "m-cheap");
+        assert!(bodies[2].get("model_override").is_none(), "{}", bodies[2]);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_model_is_refused_and_changing_the_mode_keeps_the_model_option() {
+        let repo = TempDir::new().expect("repo");
+        let (url, _chats, mock) = mock_mizan_with_models(MODELS_OK).await;
+        let mut server = mizan_server_for(repo.path(), &url).with_model_fetch();
+        let (session, _) = new_session(&mut server, repo.path()).await;
+
+        let refused = pick(&mut server, &session, "model", "not-a-model").await;
+        let mode_change = pick(&mut server, &session, "mode", "plan").await;
+        mock.await.expect("mock mizan done");
+
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+        let reply: acp::SetSessionConfigOptionResponse =
+            serde_json::from_value(mode_change["result"].clone()).expect("response");
+        assert!(
+            option(&reply.config_options, "model").is_some(),
+            "a mode change must not drop the model picker"
         );
     }
 

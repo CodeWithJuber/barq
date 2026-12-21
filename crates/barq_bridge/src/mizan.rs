@@ -50,6 +50,9 @@ pub enum MizanError {
     #[error("unsupported Mizan session mode '{mode}' (expected auto, auto_edits, ask, or plan)")]
     UnsupportedMode { mode: String },
 
+    #[error("unknown Mizan model '{model}': pick one the server lists")]
+    UnsupportedModel { model: String },
+
     #[error("Mizan prompt cancelled")]
     Cancelled,
 }
@@ -67,6 +70,7 @@ impl MizanError {
             Self::HttpStatus { .. } => (-32047, "mizan_http_error"),
             Self::StreamProtocol { .. } => (-32048, "mizan_stream_error"),
             Self::UnsupportedMode { .. } => (-32602, "unsupported_mode"),
+            Self::UnsupportedModel { .. } => (-32602, "unsupported_model"),
             Self::Cancelled => (-32800, "mizan_cancelled"),
         }
     }
@@ -142,6 +146,35 @@ pub struct MizanChatStreamRequest {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<MizanMode>,
+    /// A model the person picked for this chat; absent means the server's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+}
+
+/// One row of `GET /api/models`: a model this person may pick for a chat. A price the server
+/// does not know stays `None`; it is never filled in from a local table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MizanModelChoice {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub provider_name: String,
+    #[serde(default)]
+    pub input_per_million: Option<f64>,
+    #[serde(default)]
+    pub output_per_million: Option<f64>,
+    #[serde(default)]
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MizanModelChoices {
+    /// Id of the model the server uses when a chat names none.
+    #[serde(default)]
+    pub default: String,
+    #[serde(default)]
+    pub models: Vec<MizanModelChoice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -554,6 +587,15 @@ impl MizanClient {
     pub async fn auth_me(&self) -> Result<serde_json::Value, MizanError> {
         let endpoint = format!("{}/api/auth/me", self.base_url);
         self.get_json(&endpoint, self.health_timeout).await
+    }
+
+    /// The models this person may pick, in one page of the server's maximum size.
+    pub async fn list_models(&self) -> Result<MizanModelChoices, MizanError> {
+        let endpoint = format!("{}/api/models?limit=200", self.base_url);
+        let value = self.get_json(&endpoint, self.health_timeout).await?;
+        serde_json::from_value(value).map_err(|err| MizanError::StreamProtocol {
+            detail: format!("endpoint '{endpoint}' returned an unexpected shape: {err}"),
+        })
     }
 
     pub async fn list_approvals(&self) -> Result<serde_json::Value, MizanError> {
@@ -1339,6 +1381,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chat_request_carries_a_model_override_only_when_one_was_picked() {
+        let request = |model_override: Option<&str>| MizanChatStreamRequest {
+            session_id: "s".to_string(),
+            content: "hi".to_string(),
+            permission_mode: None,
+            model_override: model_override.map(str::to_string),
+        };
+        let unpicked = serde_json::to_value(request(None)).expect("serialize");
+        assert!(unpicked.get("model_override").is_none(), "{unpicked}");
+        let picked = serde_json::to_value(request(Some("m-1"))).expect("serialize");
+        assert_eq!(picked["model_override"], "m-1");
+    }
+
+    #[test]
+    fn model_choices_keep_an_unknown_price_unknown() {
+        let choices: MizanModelChoices = serde_json::from_value(serde_json::json!({
+            "default": "m-default", "total": 2, "limit": 200, "offset": 0,
+            "models": [
+                {"id": "m-default", "name": "Default One", "provider": "p", "provider_name": "Prov",
+                 "input_per_million": 1.5, "output_per_million": 6.0, "context": 1, "vision": false, "default": true},
+                {"id": "m-cheap", "name": "Cheap", "provider": "p", "provider_name": "Prov",
+                 "input_per_million": null, "output_per_million": null, "context": 1, "vision": false, "default": false}
+            ]
+        }))
+        .expect("parse");
+        assert_eq!(choices.default, "m-default");
+        assert_eq!(choices.models[0].input_per_million, Some(1.5));
+        assert_eq!(choices.models[1].input_per_million, None);
+        assert!(choices.models[0].default && !choices.models[1].default);
+    }
+
+    #[tokio::test]
+    async fn list_models_asks_for_one_big_page_of_the_models_route() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock models");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let n = socket.read(&mut buf).await.expect("read");
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"default":"m-1","total":1,"limit":200,"offset":0,"models":[{"id":"m-1","name":"One","provider":"p","provider_name":"P","input_per_million":null,"output_per_million":null,"context":1,"vision":false,"default":true}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            socket.shutdown().await.expect("shutdown");
+            request
+        });
+
+        let mut cfg = MizanConfig::default();
+        cfg.enabled = true;
+        cfg.server_url = Some(format!("http://{addr}"));
+        let client = MizanClient::from_config(&cfg, "mzn_test_key".to_string()).expect("client");
+        let choices = client.list_models().await.expect("models");
+        assert_eq!(choices.models.len(), 1);
+        let request = server.await.expect("mock done");
+        assert!(
+            request.starts_with("GET /api/models?limit=200 "),
+            "unexpected request line: {request}"
+        );
+    }
+
     #[tokio::test]
     async fn health_probe_prefers_api_health_json_and_rejects_html_spa_fallback() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1596,6 +1706,7 @@ mod tests {
                 session_id: "barq_live_plan_check".to_string(),
                 content: "Reply with exactly: BARQ_OK".to_string(),
                 permission_mode: Some(MizanMode::Plan),
+                model_override: None,
             })
             .await
             .expect("live POST /api/chat/stream (plan mode)");
