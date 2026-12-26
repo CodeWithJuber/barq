@@ -153,6 +153,27 @@ pub struct MizanChatStreamRequest {
     /// A model the person picked for this chat; absent means the server's own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_override: Option<String>,
+    /// Tools Barq runs itself, on the project open in the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_tools: Vec<MizanClientTool>,
+    /// Sent with the tools: Mizan then keeps its own server-side file tools out of this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<MizanClientWorkspace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MizanClientTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    /// Mizan runs a read-only tool without asking, in every mode.
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MizanClientWorkspace {
+    /// The project folder's name, never its path.
+    pub name: String,
 }
 
 /// One row of `GET /api/models`: a model this person may pick for a chat. A price the server
@@ -325,6 +346,12 @@ pub enum MizanSseEvent {
         /// Mizan asks about this call every time, so "Always allow" would be a false promise.
         always_asks: bool,
         attestation: MizanAttestation,
+    },
+    /// Mizan's model uses one of the tools Barq declared; the run waits for the answer.
+    ClientToolCall {
+        call_id: String,
+        name: String,
+        input: serde_json::Value,
     },
     ModeChanged {
         mode: MizanMode,
@@ -669,6 +696,18 @@ impl MizanClient {
         let body = serde_json::json!({
             "decision": decision_str,
         });
+        self.post_json(&endpoint, &body, self.request_timeout).await
+    }
+
+    /// Gives Mizan the result of a tool call it sent to Barq. Each call takes one answer.
+    pub async fn answer_client_tool(
+        &self,
+        call_id: &str,
+        output: &str,
+        is_error: bool,
+    ) -> Result<(), MizanError> {
+        let endpoint = format!("{}/api/chat/client-tools/{call_id}", self.base_url);
+        let body = serde_json::json!({"output": output, "is_error": is_error});
         self.post_json(&endpoint, &body, self.request_timeout).await
     }
 
@@ -1196,6 +1235,19 @@ fn parse_sse_frame(raw_frame: &str) -> Result<Option<MizanSseEvent>, MizanError>
                 status: "active".to_string(),
             })))
         }
+        "client_tool_call" => {
+            let text = |key: &str| value.get(key).and_then(|val| val.as_str());
+            let call_id = text("call_id")
+                .filter(|id| is_plain_id(id))
+                .ok_or_else(|| MizanError::StreamProtocol {
+                    detail: "client_tool_call frame has no usable call_id".to_string(),
+                })?;
+            Ok(Some(MizanSseEvent::ClientToolCall {
+                call_id: call_id.to_string(),
+                name: text("name").unwrap_or_default().to_string(),
+                input: value.get("input").cloned().unwrap_or_default(),
+            }))
+        }
         "tool_start" | "tool_result" => {
             let tool_name = value
                 .get("tool")
@@ -1541,6 +1593,8 @@ mod tests {
             content: "hi".to_string(),
             permission_mode: None,
             model_override: model_override.map(str::to_string),
+            client_tools: Vec::new(),
+            workspace: None,
         };
         let unpicked = serde_json::to_value(request(None)).expect("serialize");
         assert!(unpicked.get("model_override").is_none(), "{unpicked}");
@@ -1718,6 +1772,24 @@ mod tests {
         }
         for id in ["", "..", "../x", "a/b", "a?b", "a%2fb"] {
             assert!(!is_plain_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_client_tool_call_carries_its_id_name_and_input() {
+        let parse = |data: &str| parse_sse_frame(&format!("event: client_tool_call\ndata: {data}"));
+        let call = parse(r#"{"call_id":"0af9","name":"read_file","input":{"path":"a.txt"}}"#);
+        assert_eq!(
+            call.expect("parse"),
+            Some(MizanSseEvent::ClientToolCall {
+                call_id: "0af9".to_string(),
+                name: "read_file".to_string(),
+                input: serde_json::json!({"path": "a.txt"}),
+            })
+        );
+        // The id goes into a URL.
+        for data in [r#"{"name":"x"}"#, r#"{"call_id":"../stop","name":"x"}"#] {
+            assert!(parse(data).is_err(), "{data}");
         }
     }
 
@@ -2092,6 +2164,8 @@ mod tests {
                 content: "Reply with exactly: BARQ_OK".to_string(),
                 permission_mode: Some(MizanMode::Plan),
                 model_override: None,
+                client_tools: Vec::new(),
+                workspace: None,
             })
             .await
             .expect("live POST /api/chat/stream (plan mode)");

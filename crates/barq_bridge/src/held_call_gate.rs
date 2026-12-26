@@ -1,7 +1,8 @@
 //! Guard modes applied to tool calls Mizan holds for approval.
 //!
-//! The bridge never sees a tool call it is not asked about, so this is a gate only for held
-//! calls. Calls Mizan runs without holding them (`auto` mode) are out of its reach.
+//! The bridge never sees a server-side tool call it is not asked about, so this is a gate only for
+//! held calls. Calls Mizan runs without holding them (`auto` mode) are out of its reach. The tools
+//! Barq runs itself (`client_tools`) pass through it on every call.
 
 use barq_sandbox::{
     HostFilesystemLocation, SandboxError, protected_segment_hit, write_target_paths,

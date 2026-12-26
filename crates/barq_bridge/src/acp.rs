@@ -1,11 +1,12 @@
+use crate::client_tools::{self, ProjectAction, ProjectCall};
 use crate::config::{BridgeConfig, ConfiguredProvider, MizanMode};
 use crate::digest::DigestPinStore;
 use crate::error::BridgeError;
 use crate::held_call_gate::{HeldCallGate, protect_paths_gate};
 use crate::mizan::{
-    MizanApprovalDecision, MizanAttestation, MizanChatStreamRequest, MizanClient, MizanError,
-    MizanModelChoice, MizanModelChoices, MizanSseEvent, MizanTurnUsage, MizanWorkflowStage,
-    MizanWorkflowStep, resolve_mizan_api_key,
+    MizanApprovalDecision, MizanAttestation, MizanChatStreamRequest, MizanClient,
+    MizanClientWorkspace, MizanError, MizanModelChoice, MizanModelChoices, MizanSseEvent,
+    MizanTurnUsage, MizanWorkflowStage, MizanWorkflowStep, resolve_mizan_api_key,
 };
 use crate::spend_ledger;
 use crate::supervisor::SubprocessSupervisor;
@@ -283,6 +284,8 @@ pub struct AcpServer {
     /// Off under test, like the spend ledger: the scripted mock servers count connections, and
     /// the model list is one more. The tests that cover it switch it on.
     fetch_models: bool,
+    /// The app reads and writes project files for its agent, so Mizan may be offered file tools.
+    app_edits_files: bool,
     cache_auditor: CacheAuditor,
     keychain: AsyncOsKeychain,
     local_vault: Option<LocalVaultFallback>,
@@ -309,6 +312,7 @@ impl AcpServer {
             spend_ledger,
             model_choices: None,
             fetch_models: !cfg!(test),
+            app_edits_files: false,
             cache_auditor: CacheAuditor::default(),
             keychain: AsyncOsKeychain::new(),
             local_vault: None,
@@ -435,6 +439,8 @@ impl AcpServer {
         match method {
             "initialize" => match serde_json::from_value::<acp::InitializeRequest>(params) {
                 Ok(request) => {
+                    let files = &request.client_capabilities.fs;
+                    self.app_edits_files = files.read_text_file && files.write_text_file;
                     let response = acp::InitializeResponse::new(request.protocol_version)
                         .agent_capabilities(
                             acp::AgentCapabilities::default()
@@ -1159,11 +1165,21 @@ impl AcpServer {
             None => user_prompt.to_string(),
         };
         let content = crate::harness_context::with_context(turn_context.as_ref(), &content);
+        let project = match self.app_edits_files {
+            true => client_tools::project_label(repo_root),
+            false => None,
+        };
+        let project_open = project.is_some();
         let stream_req = MizanChatStreamRequest {
             session_id: session_key.to_string(),
             content,
             permission_mode: Some(mode),
             model_override: model,
+            client_tools: match project_open {
+                true => client_tools::declared_tools(),
+                false => Vec::new(),
+            },
+            workspace: project.map(|name| MizanClientWorkspace { name }),
         };
 
         let mut stream = match client.open_chat_stream(&stream_req).await {
@@ -1562,6 +1578,102 @@ impl AcpServer {
                             }
                         }
                     }
+                    MizanSseEvent::ClientToolCall {
+                        call_id,
+                        name,
+                        input,
+                    } => {
+                        let current_mode = self
+                            .sessions
+                            .get(session_key)
+                            .map_or(mode, |session| session.mode);
+                        let planned = match project_open {
+                            true => client_tools::plan_call(
+                                repo_root,
+                                current_mode,
+                                &self.config.harness.guard_modes,
+                                &name,
+                                &input,
+                            ),
+                            false => Err("no project is open in Barq".to_string()),
+                        };
+                        let tool_call_id = acp::ToolCallId::new(call_id.clone());
+                        write_notification(
+                            writer,
+                            "session/update",
+                            acp::SessionNotification::new(
+                                acp_session_id.clone(),
+                                acp::SessionUpdate::ToolCall(project_call_card(
+                                    tool_call_id.clone(),
+                                    &name,
+                                    planned.as_ref().ok(),
+                                )),
+                            ),
+                        )
+                        .await?;
+                        let result = match planned {
+                            Ok(call) => {
+                                self.run_project_call(
+                                    &call,
+                                    session_key,
+                                    &acp_session_id,
+                                    reader,
+                                    writer,
+                                )
+                                .await?
+                            }
+                            Err(reason) => {
+                                self.record_guard_step(
+                                    session_key,
+                                    "Tool call refused",
+                                    &name,
+                                    &reason,
+                                    "blocked",
+                                );
+                                Err(ProjectCallStop::Failed(reason))
+                            }
+                        };
+                        let (output, is_error) = match result {
+                            Ok(output) => (output, false),
+                            Err(ProjectCallStop::Failed(reason)) => (reason, true),
+                            Err(ProjectCallStop::Cancelled) => {
+                                if let Err(err) = client.stop_session(session_key).await {
+                                    tracing::warn!(%err, "failed stopping Mizan session after a cancel during a file call");
+                                }
+                                return write_result(
+                                    writer,
+                                    request_id,
+                                    acp::PromptResponse::new(acp::StopReason::Cancelled),
+                                )
+                                .await;
+                            }
+                        };
+                        // Not the end of the turn: Mizan ends the wait by itself and says so.
+                        if let Err(err) =
+                            client.answer_client_tool(&call_id, &output, is_error).await
+                        {
+                            tracing::warn!(%err, "Mizan did not take the answer to a file call");
+                        }
+                        let mut fields = acp::ToolCallUpdateFields::new();
+                        fields = match is_error {
+                            true => fields
+                                .status(acp::ToolCallStatus::Failed)
+                                .content(vec![output.into()]),
+                            false => fields.status(acp::ToolCallStatus::Completed),
+                        };
+                        write_notification(
+                            writer,
+                            "session/update",
+                            acp::SessionNotification::new(
+                                acp_session_id.clone(),
+                                acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                                    tool_call_id,
+                                    fields,
+                                )),
+                            ),
+                        )
+                        .await?;
+                    }
                     MizanSseEvent::Error { message, .. } => {
                         let err = MizanError::Reported { message };
                         return self.write_mizan_rpc_error(writer, request_id, &err).await;
@@ -1628,14 +1740,30 @@ impl AcpServer {
         timeout: std::time::Duration,
         reader: &mut R,
     ) -> Result<PermissionWaitOutcome, MizanError> {
+        let answer = self
+            .wait_for_client_message(timeout, reader, |msg| {
+                try_match_permission_message(msg, perm_req_id, session_key)
+            })
+            .await?;
+        Ok(answer.unwrap_or(PermissionWaitOutcome::Unanswered))
+    }
+
+    /// Reads messages from the app until `pick` takes one; the others are kept for later. `None`
+    /// means the time ran out.
+    async fn wait_for_client_message<R: AsyncBufRead + Unpin, T>(
+        &mut self,
+        timeout: std::time::Duration,
+        reader: &mut R,
+        pick: impl Fn(&InboundMessage) -> Result<Option<T>, MizanError>,
+    ) -> Result<Option<T>, MizanError> {
         let mut deferred = VecDeque::new();
         while let Some(msg) = self.pending_inbound.pop_front() {
-            if let Some(outcome) = try_match_permission_message(&msg, perm_req_id, session_key)? {
+            if let Some(outcome) = pick(&msg)? {
                 while let Some(rem) = self.pending_inbound.pop_front() {
                     deferred.push_back(rem);
                 }
                 self.pending_inbound = deferred;
-                return Ok(outcome);
+                return Ok(Some(outcome));
             }
             deferred.push_back(msg);
         }
@@ -1647,21 +1775,21 @@ impl AcpServer {
             line.clear();
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Ok(PermissionWaitOutcome::Unanswered);
+                return Ok(None);
             }
             let remaining = deadline - now;
             let bytes = match tokio::time::timeout(remaining, reader.read_line(&mut line)).await {
                 Ok(Ok(bytes)) => bytes,
                 Ok(Err(err)) => {
                     return Err(MizanError::StreamProtocol {
-                        detail: format!("stdin read failed awaiting permission: {err}"),
+                        detail: format!("stdin read failed awaiting the app's answer: {err}"),
                     });
                 }
-                Err(_) => return Ok(PermissionWaitOutcome::Unanswered),
+                Err(_) => return Ok(None),
             };
             if bytes == 0 {
                 return Err(MizanError::StreamProtocol {
-                    detail: "client closed stream before answering permission request".to_string(),
+                    detail: "client closed stream before answering a request".to_string(),
                 });
             }
             let trimmed = line.trim();
@@ -1671,11 +1799,103 @@ impl AcpServer {
             let Ok(msg) = serde_json::from_str::<InboundMessage>(trimmed) else {
                 continue;
             };
-            if let Some(outcome) = try_match_permission_message(&msg, perm_req_id, session_key)? {
-                return Ok(outcome);
+            if let Some(outcome) = pick(&msg)? {
+                return Ok(Some(outcome));
             }
             self.pending_inbound.push_back(msg);
         }
+    }
+
+    /// Runs a checked call. Files are read and written by the app, so that open editors, unsaved
+    /// text and the review of agent edits all see them.
+    async fn run_project_call<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+        &mut self,
+        call: &ProjectCall,
+        session_key: &str,
+        acp_session_id: &acp::SessionId,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<Result<String, ProjectCallStop>, BridgeError> {
+        let read = |first_line: Option<u32>, limit: Option<u32>| {
+            let mut request =
+                acp::ReadTextFileRequest::new(acp_session_id.clone(), call.app_path.clone());
+            request.line = first_line;
+            request.limit = limit;
+            request
+        };
+        let new_text = match &call.action {
+            ProjectAction::List => {
+                let listing = client_tools::list_folder(&call.on_disk);
+                return Ok(listing.map_err(ProjectCallStop::Failed));
+            }
+            ProjectAction::Read { first_line } => {
+                // One line more than is shown, to know whether the file goes on.
+                let request = read(Some(*first_line), Some(client_tools::READ_LINES + 1));
+                let text = self
+                    .ask_app("fs/read_text_file", request, session_key, reader, writer)
+                    .await?
+                    .and_then(|result| file_text(&result));
+                return Ok(text.map(|text| client_tools::read_output(&text, *first_line)));
+            }
+            ProjectAction::Write { content } => content.clone(),
+            ProjectAction::Edit { old_text, new_text } => {
+                let edited = self
+                    .ask_app(
+                        "fs/read_text_file",
+                        read(None, None),
+                        session_key,
+                        reader,
+                        writer,
+                    )
+                    .await?
+                    .and_then(|result| file_text(&result))
+                    .and_then(|text| {
+                        client_tools::edited(&text, old_text, new_text)
+                            .map_err(ProjectCallStop::Failed)
+                    });
+                match edited {
+                    Ok(text) => text,
+                    Err(stop) => return Ok(Err(stop)),
+                }
+            }
+        };
+        let request =
+            acp::WriteTextFileRequest::new(acp_session_id.clone(), call.app_path.clone(), new_text);
+        let written = self
+            .ask_app("fs/write_text_file", request, session_key, reader, writer)
+            .await?;
+        Ok(written.map(|_| format!("Saved {}", call.shown)))
+    }
+
+    /// One request to the app and its answer.
+    async fn ask_app<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+        session_key: &str,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<Result<serde_json::Value, ProjectCallStop>, BridgeError> {
+        let id = serde_json::json!(format!("barq-fs-{}", self.next_outbound_request_seq));
+        self.next_outbound_request_seq += 1;
+        write_request(writer, id.clone(), method, params).await?;
+        let answer = self
+            .wait_for_client_message(APP_FILE_WAIT, reader, |msg| {
+                Ok(try_match_app_answer(msg, &id, session_key))
+            })
+            .await;
+        Ok(match answer {
+            Ok(Some(answer)) => answer,
+            Ok(None) => Err(ProjectCallStop::Failed(
+                "the editor did not answer in time; the file may have changed, so read it before \
+                 trying again"
+                    .to_string(),
+            )),
+            Err(err) => {
+                tracing::warn!(%err, "the app went away during a file call");
+                Err(ProjectCallStop::Cancelled)
+            }
+        })
     }
 
     async fn resolve_provider_api_key(
@@ -3002,15 +3222,76 @@ async fn give_up_approval(
     }
 }
 
+/// How long the app may take to read or save a file. Well under the 120 s Mizan waits, because an
+/// edit is a read and a save.
+const APP_FILE_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
+
+enum ProjectCallStop {
+    /// Said to the person and the model; the turn goes on.
+    Failed(String),
+    /// The person stopped the turn, or the app is gone.
+    Cancelled,
+}
+
+fn file_text(result: &serde_json::Value) -> Result<String, ProjectCallStop> {
+    result
+        .get("content")
+        .and_then(|content| content.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| ProjectCallStop::Failed("the editor sent no text".to_string()))
+}
+
+fn project_call_card(id: acp::ToolCallId, name: &str, call: Option<&ProjectCall>) -> acp::ToolCall {
+    let card = acp::ToolCall::new(
+        id,
+        call.map_or_else(|| format!("Refused: {name}"), ProjectCall::title),
+    )
+    .name(name.to_string())
+    .status(acp::ToolCallStatus::InProgress);
+    let Some(call) = call else {
+        return card;
+    };
+    card.kind(match call.action {
+        ProjectAction::List => acp::ToolKind::Search,
+        ProjectAction::Read { .. } => acp::ToolKind::Read,
+        ProjectAction::Write { .. } | ProjectAction::Edit { .. } => acp::ToolKind::Edit,
+    })
+    .locations(vec![acp::ToolCallLocation::new(call.app_path.clone())])
+}
+
+fn try_match_app_answer(
+    msg: &InboundMessage,
+    id: &serde_json::Value,
+    session_key: &str,
+) -> Option<Result<serde_json::Value, ProjectCallStop>> {
+    if is_cancel_of(msg, session_key) {
+        return Some(Err(ProjectCallStop::Cancelled));
+    }
+    if msg.method.is_some() || msg.id.as_ref() != Some(id) {
+        return None;
+    }
+    let Some(error) = msg.error.as_ref() else {
+        return Some(Ok(msg.result.clone().unwrap_or_default()));
+    };
+    let part = |key: &str| error.get(key).and_then(|val| val.as_str());
+    let reason = part("data").or(part("message")).unwrap_or("unknown error");
+    Some(Err(ProjectCallStop::Failed(format!(
+        "the editor could not do it: {reason}"
+    ))))
+}
+
+fn is_cancel_of(msg: &InboundMessage, session_key: &str) -> bool {
+    msg.method.as_deref() == Some("session/cancel")
+        && serde_json::from_value::<acp::CancelNotification>(msg.params.clone())
+            .is_ok_and(|cancel| cancel.session_id.0.as_ref() == session_key)
+}
+
 fn try_match_permission_message(
     msg: &InboundMessage,
     perm_req_id: &serde_json::Value,
     session_key: &str,
 ) -> Result<Option<PermissionWaitOutcome>, MizanError> {
-    if msg.method.as_deref() == Some("session/cancel")
-        && let Ok(cancel) = serde_json::from_value::<acp::CancelNotification>(msg.params.clone())
-        && cancel.session_id.0.as_ref() == session_key
-    {
+    if is_cancel_of(msg, session_key) {
         return Ok(Some(PermissionWaitOutcome::Cancelled));
     }
 
@@ -6111,6 +6392,393 @@ mod tests {
         assert!(summary.ends_with("..."));
         assert_eq!(truncate_prompt_summary("short  prompt"), "short prompt");
     }
+    /// How the app behaves in a turn with one file call.
+    #[derive(Clone, Copy, PartialEq)]
+    enum MockApp {
+        /// Reads and saves files under the project, as the real one does.
+        Works,
+        Refuses,
+        /// The person presses stop while the file call waits.
+        Stops,
+        /// An app that does not handle files for its agent.
+        NoFiles,
+    }
+
+    struct FileCallOutcome {
+        /// The body of the message that started the turn.
+        sent: serde_json::Value,
+        /// What Mizan was told about the call: output, is_error.
+        answers: Vec<(String, bool)>,
+        /// Requests the app got, in order.
+        app_requests: Vec<String>,
+        /// Status and title of every tool call frame.
+        cards: Vec<(String, String)>,
+        stopped_on_server: bool,
+        stop_reason: String,
+    }
+
+    /// One turn in which Mizan's model calls one of Barq's tools, through the real ACP server.
+    async fn run_file_call(
+        project: &Path,
+        mode: MizanMode,
+        app: MockApp,
+        answer_status: &'static str,
+        name: &str,
+        input: serde_json::Value,
+    ) -> FileCallOutcome {
+        use std::sync::Arc;
+        use tokio::sync::{Mutex, Notify};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mizan");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let answered = Arc::new(Notify::new());
+        let frame = serde_json::json!({"call_id": "0af9", "name": name, "input": input});
+        let (seen, answered_srv) = (requests.clone(), answered.clone());
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let (seen, answered) = (seen.clone(), answered_srv.clone());
+                let frame = frame.clone();
+                tokio::spawn(async move {
+                    let (first_line, _headers, body) = read_http_request(&mut socket).await;
+                    let is_stream = first_line.contains("/api/chat/stream ");
+                    let is_answer = first_line.contains("/api/chat/client-tools/0af9 ");
+                    seen.lock().await.push((first_line, body));
+                    if is_stream {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: client_tool_call\ndata: {frame}\n\n"
+                        );
+                        socket.write_all(head.as_bytes()).await.expect("write call");
+                        answered.notified().await;
+                        let tail = "event: done\ndata: {\"stop_reason\":\"end_turn\"}\n\n";
+                        socket.write_all(tail.as_bytes()).await.expect("write done");
+                    } else {
+                        let status = if is_answer { answer_status } else { "200 OK" };
+                        let ack = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                        );
+                        socket.write_all(ack.as_bytes()).await.expect("write ack");
+                        answered.notify_one();
+                    }
+                    socket.shutdown().await.expect("shutdown");
+                });
+            }
+        });
+
+        let private = TempDir::new().expect("temp dir");
+        let vault = LocalVaultFallback::open(private.path().join("vault.json"), "pass");
+        VerifiedCredentialStore::new(vault.clone())
+            .store_and_verify("barq", "mizan_api_key", "mizan-file-secret")
+            .expect("store key");
+        let mut config = BridgeConfig::default_for_repo(project);
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        config.harness.auto_inject = false;
+        config.mizan.enabled = true;
+        config.mizan.default_mode = mode;
+        config.mizan.server_url = Some(format!("http://{addr}"));
+        let mut server = AcpServer::new(config)
+            .expect("acp server")
+            .with_local_vault(vault);
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let server_task = tokio::spawn(async move {
+            server
+                .serve(BufReader::new(server_read), server_write)
+                .await
+                .expect("server completes");
+        });
+        let mut lines = BufReader::new(client_read).lines();
+        let files = acp::FileSystemCapabilities::new()
+            .read_text_file(app != MockApp::NoFiles)
+            .write_text_file(app != MockApp::NoFiles);
+        let initialize =
+            acp::InitializeRequest::new(agent_client_protocol::schema::ProtocolVersion::V1)
+                .client_capabilities(acp::ClientCapabilities::new().fs(files));
+        let session_id = acp::SessionId::new("barq-session-1");
+        for (id, method, params) in [
+            (1, "initialize", serde_json::to_value(initialize)),
+            (
+                2,
+                "session/new",
+                serde_json::to_value(acp::NewSessionRequest::new(project.to_path_buf())),
+            ),
+            (
+                3,
+                "session/prompt",
+                serde_json::to_value(acp::PromptRequest::new(
+                    session_id.clone(),
+                    vec!["do it".into()],
+                )),
+            ),
+        ] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": method, "params": params.expect("params"),
+            });
+            client_write
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .expect("write request");
+        }
+
+        let (mut app_requests, mut cards) = (Vec::new(), Vec::new());
+        let response: serde_json::Value = loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(20), lines.next_line())
+                .await
+                .expect("the turn does not hang")
+                .expect("read")
+                .expect("line");
+            let parsed: serde_json::Value = serde_json::from_str(&line).expect("json");
+            match parsed["method"].as_str() {
+                Some("session/update") => {
+                    let update = &parsed["params"]["update"];
+                    let text = |key: &str| update[key].as_str().unwrap_or_default().to_string();
+                    if text("sessionUpdate").starts_with("tool_call") {
+                        cards.push((text("status"), text("title")));
+                    }
+                }
+                Some(method) => {
+                    app_requests.push(method.to_string());
+                    let path = PathBuf::from(parsed["params"]["path"].as_str().expect("path"));
+                    let mut reply = serde_json::json!({"jsonrpc": "2.0", "id": parsed["id"]});
+                    match (app, method) {
+                        (MockApp::Stops, _) => {
+                            reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/cancel",
+                                "params": acp::CancelNotification::new(session_id.clone()),
+                            });
+                        }
+                        (MockApp::Refuses, _) => {
+                            reply["error"] = serde_json::json!({
+                                "code": -32603, "message": "Internal error", "data": "disk full",
+                            });
+                        }
+                        (_, "fs/read_text_file") => {
+                            let content = std::fs::read_to_string(&path).expect("read");
+                            reply["result"] = serde_json::json!({"content": content});
+                        }
+                        (_, "fs/write_text_file") => {
+                            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+                            let content = parsed["params"]["content"].as_str().expect("content");
+                            std::fs::write(&path, content).expect("write");
+                            reply["result"] = serde_json::json!({});
+                        }
+                        (_, other) => panic!("unexpected request {other}"),
+                    }
+                    client_write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .expect("write reply");
+                }
+                None if parsed["id"] == 3 => break parsed,
+                None => {}
+            }
+        };
+        client_write.shutdown().await.expect("shutdown");
+        drop(client_write);
+        drop(lines);
+        server_task.await.expect("server task");
+        mock_server.abort();
+        let requests = requests.lock().await.clone();
+        FileCallOutcome {
+            sent: requests[0].1.clone(),
+            answers: requests
+                .iter()
+                .filter(|(line, _)| line.contains("/client-tools/"))
+                .map(|(_, body)| {
+                    (
+                        body["output"].as_str().expect("output").to_string(),
+                        body["is_error"].as_bool().expect("is_error"),
+                    )
+                })
+                .collect(),
+            app_requests,
+            cards,
+            stopped_on_server: requests.iter().any(|(line, _)| line.contains("/stop ")),
+            stop_reason: response["result"]["stopReason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mizan_creates_a_file_in_the_open_project() {
+        let project = TempDir::new().expect("project");
+        let input = serde_json::json!({"path": "notes/hello.txt", "content": "hi\n"});
+        let outcome = run_file_call(
+            project.path(),
+            MizanMode::Auto,
+            MockApp::Works,
+            "200 OK",
+            "write_file",
+            input,
+        )
+        .await;
+        let written = std::fs::read_to_string(project.path().join("notes/hello.txt"));
+        assert_eq!(written.expect("the file is there"), "hi\n");
+        assert_eq!(outcome.app_requests, ["fs/write_text_file"]);
+        assert_eq!(outcome.answers.len(), 1);
+        assert!(!outcome.answers[0].1, "{:?}", outcome.answers);
+        let statuses: Vec<_> = outcome.cards.iter().map(|card| card.0.as_str()).collect();
+        assert_eq!(statuses, ["in_progress", "completed"]);
+        assert!(outcome.cards[0].1.starts_with("Write "));
+        assert_eq!(outcome.stop_reason, "end_turn");
+
+        let folder = project.path().file_name().expect("name").to_string_lossy();
+        assert_eq!(outcome.sent["workspace"]["name"], folder.as_ref());
+        let names: Vec<_> = outcome.sent["client_tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["list_files", "read_file", "write_file", "edit_file"]
+        );
+    }
+
+    #[tokio::test]
+    async fn mizan_reads_lists_and_edits_the_open_project() {
+        let project = TempDir::new().expect("project");
+        std::fs::write(project.path().join("a.txt"), "one\ntwo\n").expect("write");
+        let call = |name: &'static str, input| {
+            run_file_call(
+                project.path(),
+                MizanMode::Ask,
+                MockApp::Works,
+                "200 OK",
+                name,
+                input,
+            )
+        };
+        let read = call("read_file", serde_json::json!({"path": "a.txt"})).await;
+        assert_eq!(read.answers, [("one\ntwo\n".to_string(), false)]);
+        let list = call("list_files", serde_json::json!({})).await;
+        assert!(list.answers[0].0.lines().any(|name| name == "a.txt"));
+        assert!(list.app_requests.is_empty());
+        let edit = serde_json::json!({"path": "a.txt", "old_text": "two", "new_text": "2"});
+        let edit = call("edit_file", edit).await;
+        assert_eq!(
+            edit.app_requests,
+            ["fs/read_text_file", "fs/write_text_file"]
+        );
+        let edited = std::fs::read_to_string(project.path().join("a.txt")).expect("read");
+        assert_eq!(edited, "one\n2\n");
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_call_never_reaches_the_app_and_is_answered() {
+        let project = TempDir::new().expect("project");
+        std::fs::write(project.path().join(".env"), "KEY=1").expect("write");
+        let write = |path: &str, content: &str| {
+            (
+                "write_file",
+                serde_json::json!({"path": path, "content": content}),
+            )
+        };
+        let cut = format!("{}…", "x".repeat(2_000));
+        for (name, input) in [
+            write("../out.txt", "x"),
+            write(".git/hooks/pre-commit", "x"),
+            write(".barq/contract.yaml", "x"),
+            write("a.txt", &cut),
+            write("a.txt", "key = [redacted:api_key]"),
+            ("write_file", serde_json::json!("{\"path\": \"a.txt\"…")),
+            ("read_file", serde_json::json!({"path": ".env"})),
+            ("run_command", serde_json::json!({"command": "ls"})),
+        ] {
+            let outcome = run_file_call(
+                project.path(),
+                MizanMode::Auto,
+                MockApp::Works,
+                "200 OK",
+                name,
+                input.clone(),
+            )
+            .await;
+            assert!(outcome.app_requests.is_empty(), "{input}");
+            assert_eq!(outcome.answers.len(), 1, "{input}");
+            assert!(outcome.answers[0].1, "{input} is an error");
+            assert_eq!(outcome.cards.last().expect("card").0, "failed", "{input}");
+            assert_eq!(outcome.stop_reason, "end_turn", "{input}");
+        }
+        assert!(!project.path().join("a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn plan_mode_and_an_app_without_files_change_nothing() {
+        let project = TempDir::new().expect("project");
+        let input = serde_json::json!({"path": "a.txt", "content": "x"});
+        for (mode, app) in [
+            (MizanMode::Plan, MockApp::Works),
+            (MizanMode::Auto, MockApp::NoFiles),
+        ] {
+            let outcome = run_file_call(
+                project.path(),
+                mode,
+                app,
+                "200 OK",
+                "write_file",
+                input.clone(),
+            )
+            .await;
+            assert!(outcome.app_requests.is_empty());
+            assert!(outcome.answers[0].1);
+            let offered = app != MockApp::NoFiles;
+            assert_eq!(outcome.sent.get("client_tools").is_some(), offered);
+            assert_eq!(outcome.sent.get("workspace").is_some(), offered);
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_during_a_file_call_ends_the_turn_on_both_sides() {
+        let project = TempDir::new().expect("project");
+        let input = serde_json::json!({"path": "a.txt", "content": "x"});
+        let outcome = run_file_call(
+            project.path(),
+            MizanMode::Auto,
+            MockApp::Stops,
+            "200 OK",
+            "write_file",
+            input,
+        )
+        .await;
+        assert_eq!(outcome.stop_reason, "cancelled");
+        assert!(outcome.stopped_on_server);
+    }
+
+    #[tokio::test]
+    async fn an_app_error_or_a_late_answer_does_not_end_the_turn() {
+        let project = TempDir::new().expect("project");
+        let input = serde_json::json!({"path": "a.txt", "content": "x"});
+        let call = |app, status| {
+            run_file_call(
+                project.path(),
+                MizanMode::Auto,
+                app,
+                status,
+                "write_file",
+                input.clone(),
+            )
+        };
+        let refused = call(MockApp::Refuses, "200 OK").await;
+        assert!(refused.answers[0].1 && refused.answers[0].0.contains("disk full"));
+        assert_eq!(refused.cards.last().expect("card").0, "failed");
+        assert_eq!(refused.stop_reason, "end_turn");
+        for status in ["409 Conflict", "404 Not Found"] {
+            let late = call(MockApp::Works, status).await;
+            assert_eq!(late.stop_reason, "end_turn", "{status}");
+        }
+    }
+
     struct HeldWriteOutcome {
         permission_titles: Vec<String>,
         permission_options: Vec<String>,
