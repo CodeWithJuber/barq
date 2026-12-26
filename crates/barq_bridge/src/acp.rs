@@ -1295,6 +1295,8 @@ impl AcpServer {
                         title,
                         arguments,
                         decision_path,
+                        answer_within,
+                        always_asks,
                         attestation,
                     } => {
                         self.record_attestation(session_key, &attestation);
@@ -1362,7 +1364,7 @@ impl AcpServer {
                                 option_id: "guard_blocked".to_string(),
                                 decision_path,
                             };
-                            if let Err(err) = client.submit_approval(&decision).await {
+                            if let Err(err) = answer_approval(&client, &decision).await {
                                 return self.write_mizan_rpc_error(writer, request_id, &err).await;
                             }
                             self.record_guard_step(
@@ -1372,19 +1374,16 @@ impl AcpServer {
                                 &reason,
                                 "blocked",
                             );
-                            let blocked_update = acp::ToolCallUpdate::new(
+                            let blocked_call = acp::ToolCall::new(
                                 call_id,
-                                acp::ToolCallUpdateFields::new()
-                                    .title(format!(
-                                        "[BLOCKED by protect-paths] {effective_title} — {reason}"
-                                    ))
-                                    .name(tool_name.clone())
-                                    .status(acp::ToolCallStatus::Failed)
-                                    .raw_input(arguments),
-                            );
+                                format!("[BLOCKED by protect-paths] {effective_title} — {reason}"),
+                            )
+                            .name(tool_name.clone())
+                            .status(acp::ToolCallStatus::Failed)
+                            .raw_input(arguments);
                             let mut blocked_notif = acp::SessionNotification::new(
                                 acp_session_id.clone(),
-                                acp::SessionUpdate::ToolCallUpdate(blocked_update),
+                                acp::SessionUpdate::ToolCall(blocked_call),
                             );
                             if let Some(meta) = attestation.to_acp_meta() {
                                 blocked_notif = blocked_notif.meta(meta);
@@ -1392,18 +1391,16 @@ impl AcpServer {
                             write_notification(writer, "session/update", blocked_notif).await?;
                             continue;
                         }
-                        let pending_update = acp::ToolCallUpdate::new(
-                            call_id.clone(),
-                            acp::ToolCallUpdateFields::new()
-                                .title(effective_title)
-                                .name(tool_name.clone())
-                                .status(acp::ToolCallStatus::Pending)
-                                .raw_input(arguments),
-                        );
+                        let pending_call = acp::ToolCall::new(call_id.clone(), effective_title)
+                            .name(tool_name.clone())
+                            .status(acp::ToolCallStatus::Pending)
+                            .raw_input(arguments);
 
+                        // Announced as a new call: the app drops an update for a call it has
+                        // not heard of and shows "Tool call not found" in its place.
                         let mut tool_notif = acp::SessionNotification::new(
                             acp_session_id.clone(),
-                            acp::SessionUpdate::ToolCallUpdate(pending_update.clone()),
+                            acp::SessionUpdate::ToolCall(pending_call.clone()),
                         );
                         if let Some(meta) = attestation.to_acp_meta() {
                             tool_notif = tool_notif.meta(meta);
@@ -1421,7 +1418,7 @@ impl AcpServer {
                             "Allow once",
                             acp::PermissionOptionKind::AllowOnce,
                         )];
-                        if !destructive.blocked {
+                        if !destructive.blocked && !always_asks {
                             perm_options.push(acp::PermissionOption::new(
                                 "allow_always",
                                 "Always allow",
@@ -1440,7 +1437,7 @@ impl AcpServer {
                         ));
                         let perm_req = acp::RequestPermissionRequest::new(
                             acp_session_id.clone(),
-                            pending_update,
+                            pending_call.into(),
                             perm_options,
                         );
                         write_request(
@@ -1455,7 +1452,7 @@ impl AcpServer {
                             .wait_for_permission_response(
                                 &perm_req_id,
                                 session_key,
-                                client.request_timeout(),
+                                answer_within,
                                 reader,
                             )
                             .await
@@ -1471,15 +1468,18 @@ impl AcpServer {
                                     option_id,
                                     decision_path,
                                 };
-                                if let Err(err) = client.submit_approval(&decision).await {
-                                    return self
-                                        .write_mizan_rpc_error(writer, request_id, &err)
-                                        .await;
-                                }
-                                let next_status = if approved {
-                                    acp::ToolCallStatus::Completed
-                                } else {
-                                    acp::ToolCallStatus::Failed
+                                let delivered = match answer_approval(&client, &decision).await {
+                                    Ok(delivered) => delivered,
+                                    Err(err) => {
+                                        return self
+                                            .write_mizan_rpc_error(writer, request_id, &err)
+                                            .await;
+                                    }
+                                };
+                                let (next_status, outcome) = match (delivered, approved) {
+                                    (false, _) => (acp::ToolCallStatus::Failed, "expired"),
+                                    (true, true) => (acp::ToolCallStatus::Completed, "completed"),
+                                    (true, false) => (acp::ToolCallStatus::Failed, "denied"),
                                 };
                                 self.record_workflow_step(
                                     session_key,
@@ -1487,8 +1487,7 @@ impl AcpServer {
                                         stage: MizanWorkflowStage::Izn,
                                         label: format!("Approval resolved: {tool_name}"),
                                         detail: None,
-                                        status: if approved { "completed" } else { "denied" }
-                                            .to_string(),
+                                        status: outcome.to_string(),
                                     },
                                 );
                                 let resolved_update = acp::ToolCallUpdate::new(
@@ -1501,6 +1500,33 @@ impl AcpServer {
                                     acp::SessionNotification::new(
                                         acp_session_id.clone(),
                                         acp::SessionUpdate::ToolCallUpdate(resolved_update),
+                                    ),
+                                )
+                                .await?;
+                            }
+                            Ok(PermissionWaitOutcome::Unanswered) => {
+                                withdraw_approval(&client, &approval_id).await;
+                                self.record_workflow_step(
+                                    session_key,
+                                    MizanWorkflowStep {
+                                        stage: MizanWorkflowStage::Izn,
+                                        label: format!("Approval not answered: {tool_name}"),
+                                        detail: None,
+                                        status: "expired".to_string(),
+                                    },
+                                );
+                                // A finished call also takes its buttons off the screen.
+                                let expired_update = acp::ToolCallUpdate::new(
+                                    call_id,
+                                    acp::ToolCallUpdateFields::new()
+                                        .status(acp::ToolCallStatus::Failed),
+                                );
+                                write_notification(
+                                    writer,
+                                    "session/update",
+                                    acp::SessionNotification::new(
+                                        acp_session_id.clone(),
+                                        acp::SessionUpdate::ToolCallUpdate(expired_update),
                                     ),
                                 )
                                 .await?;
@@ -1527,12 +1553,13 @@ impl AcpServer {
                                 .await;
                             }
                             Err(err) => {
+                                withdraw_approval(&client, &approval_id).await;
                                 return self.write_mizan_rpc_error(writer, request_id, &err).await;
                             }
                         }
                     }
                     MizanSseEvent::Error { message, .. } => {
-                        let err = MizanError::StreamProtocol { detail: message };
+                        let err = MizanError::Reported { message };
                         return self.write_mizan_rpc_error(writer, request_id, &err).await;
                     }
                     MizanSseEvent::Done {
@@ -1616,10 +1643,7 @@ impl AcpServer {
             line.clear();
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Err(MizanError::Timeout {
-                    endpoint: "session/request_permission".to_string(),
-                    timeout_ms: timeout.as_millis() as u64,
-                });
+                return Ok(PermissionWaitOutcome::Unanswered);
             }
             let remaining = deadline - now;
             let bytes = match tokio::time::timeout(remaining, reader.read_line(&mut line)).await {
@@ -1629,12 +1653,7 @@ impl AcpServer {
                         detail: format!("stdin read failed awaiting permission: {err}"),
                     });
                 }
-                Err(_) => {
-                    return Err(MizanError::Timeout {
-                        endpoint: "session/request_permission".to_string(),
-                        timeout_ms: timeout.as_millis() as u64,
-                    });
-                }
+                Err(_) => return Ok(PermissionWaitOutcome::Unanswered),
             };
             if bytes == 0 {
                 return Err(MizanError::StreamProtocol {
@@ -2930,8 +2949,34 @@ enum EitherStreamOrInbound {
 }
 
 enum PermissionWaitOutcome {
-    Decided { approved: bool, option_id: String },
+    Decided {
+        approved: bool,
+        option_id: String,
+    },
     Cancelled,
+    /// The time Mizan gave ran out.
+    Unanswered,
+}
+
+/// Posts the person's answer. `false` when Mizan no longer waits for one: it expired, or was
+/// answered in another window.
+async fn answer_approval(
+    client: &MizanClient,
+    decision: &MizanApprovalDecision,
+) -> Result<bool, MizanError> {
+    match client.submit_approval(decision).await {
+        Ok(()) => Ok(true),
+        Err(MizanError::HttpStatus { status: 404, .. }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Best effort: Mizan ends the wait by itself a little later if this does not arrive.
+async fn withdraw_approval(client: &MizanClient, approval_id: &str) {
+    match client.withdraw_approval(approval_id).await {
+        Ok(()) | Err(MizanError::HttpStatus { status: 404, .. }) => {}
+        Err(err) => tracing::warn!(%err, "failed giving up an unanswered Mizan approval"),
+    }
 }
 
 fn try_match_permission_message(
@@ -6045,14 +6090,42 @@ mod tests {
     }
     struct HeldWriteOutcome {
         permission_titles: Vec<String>,
+        permission_options: Vec<String>,
+        /// `sessionUpdate`, status and title of every tool call frame, in order.
+        tool_frames: Vec<(String, String, String)>,
         tool_updates: Vec<(String, String)>,
         decisions: Vec<String>,
         stop_reason: String,
     }
 
+    /// How the mock server and the person behave in a held write.
+    struct HeldWrite {
+        extra: serde_json::Value,
+        person_answers: bool,
+        answer_status: &'static str,
+    }
+
+    impl Default for HeldWrite {
+        fn default() -> Self {
+            Self {
+                extra: serde_json::json!({}),
+                person_answers: true,
+                answer_status: "200 OK",
+            }
+        }
+    }
+
     /// One Mizan turn whose only tool call is a held write to `target_path`, run through the
     /// real ACP server with the given `barq.forgekit_guards` modes.
     async fn run_held_write(guard_modes: &[(&str, &str)], target_path: &str) -> HeldWriteOutcome {
+        run_held_write_with(guard_modes, target_path, HeldWrite::default()).await
+    }
+
+    async fn run_held_write_with(
+        guard_modes: &[(&str, &str)],
+        target_path: &str,
+        held: HeldWrite,
+    ) -> HeldWriteOutcome {
         use std::sync::Arc;
         use tokio::sync::{Mutex, Notify};
 
@@ -6063,16 +6136,18 @@ mod tests {
         let decisions = Arc::new(Mutex::new(Vec::<String>::new()));
         let decided = Arc::new(Notify::new());
         let (decisions_srv, decided_srv) = (decisions.clone(), decided.clone());
-        let held_frame = format!(
-            "event: approval_held\ndata: {}\n\n",
-            serde_json::json!({
-                "approval_id": "apr-guard",
-                "tool_call_id": "tc-guard",
-                "tool_name": "tadbir_write",
-                "title": "Write file",
-                "arguments": {"path": target_path},
-            })
-        );
+        let mut frame = serde_json::json!({
+            "approval_id": "apr-guard",
+            "tool_call_id": "tc-guard",
+            "tool_name": "tadbir_write",
+            "title": "Write file",
+            "arguments": {"path": target_path},
+        });
+        for (key, value) in held.extra.as_object().expect("extra fields") {
+            frame[key] = value.clone();
+        }
+        let held_frame = format!("event: approval_held\ndata: {frame}\n\n");
+        let answer_status = held.answer_status;
         let mock_server = tokio::spawn(async move {
             let mut handlers = Vec::new();
             for _ in 0..2 {
@@ -6081,11 +6156,16 @@ mod tests {
                 let held_frame = held_frame.clone();
                 handlers.push(tokio::spawn(async move {
                     let (first_line, _headers, parsed) = read_http_request(&mut socket).await;
-                    if first_line.starts_with("POST /api/chat/approvals/") {
-                        let decision = parsed["decision"].as_str().expect("decision").to_string();
-                        decisions.lock().await.push(decision);
+                    if first_line.contains(" /api/chat/approvals/apr-guard ") {
+                        let decision = match first_line.starts_with("DELETE ") {
+                            true => "withdrawn",
+                            false => parsed["decision"].as_str().expect("decision"),
+                        };
+                        decisions.lock().await.push(decision.to_string());
                         decided.notify_one();
-                        let ack = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let ack = format!(
+                            "HTTP/1.1 {answer_status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                        );
                         socket.write_all(ack.as_bytes()).await.expect("write ack");
                         socket.shutdown().await.expect("shutdown ack");
                     } else {
@@ -6163,7 +6243,8 @@ mod tests {
             .expect("write prompt");
 
         let mut permission_titles = Vec::new();
-        let mut tool_updates = Vec::new();
+        let mut permission_options = Vec::new();
+        let mut tool_frames = Vec::new();
         let response: serde_json::Value = loop {
             let parsed: serde_json::Value =
                 serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
@@ -6176,6 +6257,15 @@ mod tests {
                             .unwrap_or_default()
                             .to_string(),
                     );
+                    let options = parsed["params"]["options"].as_array().expect("options");
+                    permission_options.extend(
+                        options
+                            .iter()
+                            .filter_map(|option| option["optionId"].as_str().map(str::to_string)),
+                    );
+                    if !held.person_answers {
+                        continue;
+                    }
                     let reply = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": parsed["id"].clone(),
@@ -6192,11 +6282,9 @@ mod tests {
                 }
                 Some("session/update") => {
                     let update = &parsed["params"]["update"];
-                    if update["sessionUpdate"] == "tool_call_update" {
-                        tool_updates.push((
-                            update["status"].as_str().unwrap_or_default().to_string(),
-                            update["title"].as_str().unwrap_or_default().to_string(),
-                        ));
+                    let text = |key: &str| update[key].as_str().unwrap_or_default().to_string();
+                    if text("sessionUpdate").starts_with("tool_call") {
+                        tool_frames.push((text("sessionUpdate"), text("status"), text("title")));
                     }
                 }
                 _ => break parsed,
@@ -6210,7 +6298,12 @@ mod tests {
         let decisions = decisions.lock().await.clone();
         HeldWriteOutcome {
             permission_titles,
-            tool_updates,
+            permission_options,
+            tool_updates: tool_frames
+                .iter()
+                .map(|(_, status, title)| (status.clone(), title.clone()))
+                .collect(),
+            tool_frames,
             decisions,
             stop_reason: response["result"]["stopReason"]
                 .as_str()
@@ -6238,6 +6331,74 @@ mod tests {
             outcome.tool_updates
         );
         assert_eq!(outcome.stop_reason, "end_turn");
+    }
+
+    #[tokio::test]
+    async fn a_held_call_is_announced_before_it_is_updated() {
+        for path in ["src/lib.rs", ".git/hooks/pre-commit"] {
+            let outcome = run_held_write(&[], path).await;
+            let (kind, _, title) = &outcome.tool_frames[0];
+            assert_eq!(kind, "tool_call", "{path}: {:?}", outcome.tool_frames);
+            assert!(title.contains("Write file"), "{path}: {title}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_approval_is_given_up_and_the_turn_goes_on() {
+        let held = HeldWrite {
+            extra: serde_json::json!({"expires_in": 1}),
+            person_answers: false,
+            ..HeldWrite::default()
+        };
+        let started = std::time::Instant::now();
+        let outcome = run_held_write_with(&[], "src/lib.rs", held).await;
+        assert!(
+            started.elapsed().as_secs() < 20,
+            "waits as long as Mizan does, not for the 30 s HTTP timeout"
+        );
+        assert_eq!(outcome.permission_titles.len(), 1);
+        assert_eq!(outcome.decisions, vec!["withdrawn"]);
+        let (kind, status, _) = outcome.tool_frames.last().expect("frames");
+        assert_eq!(
+            (kind.as_str(), status.as_str()),
+            ("tool_call_update", "failed")
+        );
+        assert_eq!(outcome.stop_reason, "end_turn");
+    }
+
+    #[tokio::test]
+    async fn an_answer_mizan_no_longer_waits_for_does_not_end_the_turn() {
+        for path in ["src/lib.rs", ".git/hooks/pre-commit"] {
+            let held = HeldWrite {
+                answer_status: "404 Not Found",
+                ..HeldWrite::default()
+            };
+            let outcome = run_held_write_with(&[], path, held).await;
+            let (_, status, _) = outcome.tool_frames.last().expect("frames");
+            assert_eq!(status, "failed", "{path}: nothing was done");
+            assert_eq!(outcome.stop_reason, "end_turn", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_mizan_always_asks_about_offers_no_always_allow() {
+        let ordinary = run_held_write(&[], "src/lib.rs").await;
+        assert!(
+            ordinary
+                .permission_options
+                .contains(&"allow_always".to_string())
+        );
+        let held = HeldWrite {
+            extra: serde_json::json!({"always_asks": true}),
+            ..HeldWrite::default()
+        };
+        let asked = run_held_write_with(&[], "src/lib.rs", held).await;
+        assert!(
+            !asked
+                .permission_options
+                .contains(&"allow_always".to_string())
+        );
+        assert!(asked.permission_options.contains(&"allow_once".to_string()));
     }
 
     #[tokio::test]

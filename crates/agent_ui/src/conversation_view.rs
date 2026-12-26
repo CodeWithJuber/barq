@@ -254,7 +254,16 @@ impl From<&anyhow::Error> for ThreadError {
                 }
             }
         } else {
-            let message: SharedString = format!("{:#}", error).into();
+            // Barq's daemon repeats its message in `data` for programs; printing both reads as
+            // raw JSON to a person.
+            let from_mizan = protocol_error.as_ref().filter(|info| {
+                info.data
+                    .is_some_and(|data| data.get("backend").is_some_and(|name| name == "mizan"))
+            });
+            let message: SharedString = match from_mizan {
+                Some(info) => info.message.to_string().into(),
+                None => format!("{:#}", error).into(),
+            };
 
             let acp_error_code =
                 protocol_error.map(|error| SharedString::from(error.code.to_string()));
@@ -4470,6 +4479,23 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_a_mizan_error_reads_as_its_message_without_the_json() {
+        let data = json!({"kind": "mizan_stream_error", "backend": "mizan", "detail": "Mizan: Daily limit reached"});
+        let error = anyhow!(
+            agent_client_protocol::Error::new(-32048, "Mizan: Daily limit reached").data(data)
+        );
+        let ThreadError::Other {
+            message,
+            acp_error_code,
+        } = ThreadError::from(&error)
+        else {
+            panic!("expected a generic protocol error");
+        };
+        assert_eq!(message.as_ref(), "Mizan: Daily limit reached");
+        assert_eq!(acp_error_code.as_deref(), Some("-32048"));
     }
 
     #[test]
