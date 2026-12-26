@@ -614,38 +614,49 @@ fn apply_harness_env_overrides(
     Ok(())
 }
 
+fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
+    load_bridge_config_with(repo_root, |name| std::env::var(name).ok())
+}
+
 /// `.barq/bridge.json` comes with the opened project, so it must not choose which server gets the
 /// user's key, the budget, or the guards. It lists MCP servers, and it can switch cloud use off.
-fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
+fn load_bridge_config_with(
+    repo_root: &Path,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<BridgeConfig> {
     let config_path = repo_root.join(".barq").join("bridge.json");
     let mut config = BridgeConfig::default_for_repo(repo_root);
+    let mut cloud_off = false;
     if config_path.is_file() {
         let raw = std::fs::read_to_string(&config_path)?;
         let project = serde_json::from_str::<BridgeConfig>(&raw)?;
         config.subprocesses = project.subprocesses;
-        config.mizan.enabled &= project.mizan.enabled;
-        config.model.air_gapped |= project.model.air_gapped;
+        cloud_off = project.model.air_gapped || !project.mizan.enabled;
     }
     apply_mizan_env_overrides(
         &mut config,
-        std::env::var("BARQ_MIZAN_ENABLED").ok().as_deref(),
-        std::env::var("BARQ_MIZAN_SERVER_URL").ok().as_deref(),
-        std::env::var("BARQ_MIZAN_DEFAULT_MODE").ok().as_deref(),
+        env("BARQ_MIZAN_ENABLED").as_deref(),
+        env("BARQ_MIZAN_SERVER_URL").as_deref(),
+        env("BARQ_MIZAN_DEFAULT_MODE").as_deref(),
     );
     apply_budget_env_overrides(
         &mut config,
-        std::env::var("BARQ_BUDGET_TASK_USD").ok().as_deref(),
-        std::env::var("BARQ_BUDGET_DAILY_USD").ok().as_deref(),
-        std::env::var("BARQ_BUDGET_ALERT_PERCENT").ok().as_deref(),
+        env("BARQ_BUDGET_TASK_USD").as_deref(),
+        env("BARQ_BUDGET_DAILY_USD").as_deref(),
+        env("BARQ_BUDGET_ALERT_PERCENT").as_deref(),
     )?;
     apply_harness_env_overrides(
         &mut config,
-        std::env::var("BARQ_HARNESS_INJECT").ok().as_deref(),
-        std::env::var("BARQ_GUARD_MODES").ok().as_deref(),
-        std::env::var("BARQ_HARNESS_INJECT_TOKEN_CAP")
-            .ok()
-            .as_deref(),
+        env("BARQ_HARNESS_INJECT").as_deref(),
+        env("BARQ_GUARD_MODES").as_deref(),
+        env("BARQ_HARNESS_INJECT_TOKEN_CAP").as_deref(),
     )?;
+    // Last, so no setting switches it back on, and both routes, because a prompt that finds one
+    // closed would take the other.
+    if cloud_off {
+        config.mizan.enabled = false;
+        config.model.air_gapped = true;
+    }
     Ok(config)
 }
 
@@ -1312,20 +1323,24 @@ mod tests {
     }
 
     #[test]
-    fn a_project_file_may_switch_cloud_use_off() {
+    fn a_project_file_may_switch_cloud_use_off_and_no_setting_undoes_it() {
         let repo = tempfile::tempdir().expect("repo");
-        let mut strict = load_bridge_config(repo.path()).expect("no file");
-        assert!(strict.mizan.enabled && !strict.model.air_gapped);
-        strict.mizan.enabled = false;
-        strict.model.air_gapped = true;
         let barq_dir = repo.path().join(".barq");
         std::fs::create_dir_all(&barq_dir).expect("dir");
-        let json = serde_json::to_string(&strict).expect("json");
-        std::fs::write(barq_dir.join("bridge.json"), json).expect("write");
-
-        let loaded = load_bridge_config(repo.path()).expect("load");
-        assert!(!loaded.mizan.enabled);
-        assert!(loaded.model.air_gapped);
+        let user_enabled = |name: &str| (name == "BARQ_MIZAN_ENABLED").then(|| "true".to_string());
+        let load = |mizan_enabled: bool, air_gapped: bool| {
+            let mut project = BridgeConfig::default_for_repo(repo.path());
+            project.mizan.enabled = mizan_enabled;
+            project.model.air_gapped = air_gapped;
+            let json = serde_json::to_string(&project).expect("json");
+            std::fs::write(barq_dir.join("bridge.json"), json).expect("write");
+            let loaded = load_bridge_config_with(repo.path(), user_enabled).expect("load");
+            (loaded.mizan.enabled, loaded.model.air_gapped)
+        };
+        let (cloud_on, cloud_off) = ((true, false), (false, true));
+        assert_eq!(load(true, false), cloud_on);
+        assert_eq!(load(false, false), cloud_off, "Mizan off");
+        assert_eq!(load(true, true), cloud_off, "air-gapped");
     }
 
     #[test]
