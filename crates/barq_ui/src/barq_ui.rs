@@ -626,11 +626,69 @@ pub fn init(cx: &mut gpui::App) {
     });
 }
 
+/// The cost line under the agent panel. `turn` is `(usd, estimated)` for the latest turn when the
+/// agent sent one; `session_estimated` marks the total. A `~` always means an estimate, never a
+/// bill. With no turn figure the text is what the panel showed before Barq sent one.
+pub fn session_cost_label(
+    session_usd: f64,
+    currency: &str,
+    turn: Option<(f64, bool)>,
+    session_estimated: bool,
+) -> String {
+    let amount = |usd: f64, estimated: bool| {
+        let precision = if usd > 0.0 && usd < 0.01 { 4 } else { 2 };
+        let mark = if estimated { "~" } else { "" };
+        format!("{mark}{usd:.precision$} {currency}")
+    };
+    let session = amount(session_usd, session_estimated);
+    match turn {
+        Some((turn_usd, turn_estimated)) => format!(
+            "{} this turn · {session} session",
+            amount(turn_usd, turn_estimated)
+        ),
+        None => session,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_session_cost_without_a_turn_figure_reads_exactly_as_it_did_before() {
+        assert_eq!(session_cost_label(0.42, "USD", None, false), "0.42 USD");
+        assert_eq!(session_cost_label(0.0042, "USD", None, false), "0.0042 USD");
+        // Four digits only below a cent, as before.
+        assert_eq!(session_cost_label(0.0205, "USD", None, false), "0.02 USD");
+        assert_eq!(session_cost_label(0.0, "USD", None, false), "0.00 USD");
+    }
+
+    #[test]
+    fn an_estimate_is_marked_with_a_tilde_and_never_passes_for_a_bill() {
+        assert_eq!(session_cost_label(0.42, "USD", None, true), "~0.42 USD");
+        assert_eq!(
+            session_cost_label(0.0021, "USD", Some((0.0008, true)), true),
+            "~0.0008 USD this turn · ~0.0021 USD session"
+        );
+    }
+
+    #[test]
+    fn a_reported_turn_cost_shows_the_turn_and_the_session_without_a_tilde() {
+        assert_eq!(
+            session_cost_label(0.0084, "USD", Some((0.0042, false)), false),
+            "0.0042 USD this turn · 0.0084 USD session"
+        );
+    }
+
+    #[test]
+    fn a_billed_turn_in_a_session_that_had_an_estimate_flags_only_the_total() {
+        assert_eq!(
+            session_cost_label(0.0063, "USD", Some((0.0042, false)), true),
+            "0.0042 USD this turn · ~0.0063 USD session"
+        );
+    }
 
     #[test]
     fn mizan_status_probe_result_maps_to_visible_state() {

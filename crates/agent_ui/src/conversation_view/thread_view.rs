@@ -6164,12 +6164,25 @@ impl ThreadView {
     fn render_token_usage(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let thread = self.thread.read(cx);
         let cost_label = thread.cost().map(|cost| {
-            let precision = if cost.amount > 0.0 && cost.amount < 0.01 {
-                4
-            } else {
-                2
+            // Barq's agent marks estimates and sends the latest turn in the cost's `_meta`.
+            let flag = |key: &str| {
+                cost.meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(key))
+                    .and_then(|value| value.as_bool())
             };
-            format!("{:.prec$} {}", cost.amount, cost.currency, prec = precision)
+            let turn = cost
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("turn_usd"))
+                .and_then(|value| value.as_f64())
+                .map(|usd| (usd, flag("turn_estimated").unwrap_or(false)));
+            barq_ui::session_cost_label(
+                cost.amount,
+                &cost.currency,
+                turn,
+                flag("estimated").unwrap_or(false),
+            )
         });
 
         let usage = thread.token_usage().cloned().unwrap_or_default();
@@ -6177,8 +6190,10 @@ impl ThreadView {
             .used_tokens
             .zip(usage.max_tokens.filter(|size| *size > 0))
         else {
+            // A zero is "not reported" (Barq's agent sends 0 when Mizan gave no token figure), as
+            // with the window size just above.
             let label = [
-                usage.used_tokens.map(|count| {
+                usage.used_tokens.filter(|count| *count > 0).map(|count| {
                     format!(
                         "{} {} used",
                         crate::humanize_token_count(count),
@@ -6187,6 +6202,7 @@ impl ThreadView {
                 }),
                 usage
                     .max_tokens
+                    .filter(|count| *count > 0)
                     .map(|count| format!("{} token window", crate::humanize_token_count(count))),
                 cost_label,
             ]

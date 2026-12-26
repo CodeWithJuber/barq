@@ -4,8 +4,8 @@ use crate::error::BridgeError;
 use crate::held_call_gate::{HeldCallGate, protect_paths_gate};
 use crate::mizan::{
     MizanApprovalDecision, MizanAttestation, MizanChatStreamRequest, MizanClient, MizanError,
-    MizanModelChoice, MizanModelChoices, MizanSseEvent, MizanWorkflowStage, MizanWorkflowStep,
-    resolve_mizan_api_key,
+    MizanModelChoice, MizanModelChoices, MizanSseEvent, MizanTurnUsage, MizanWorkflowStage,
+    MizanWorkflowStep, resolve_mizan_api_key,
 };
 use crate::spend_ledger;
 use crate::supervisor::SubprocessSupervisor;
@@ -100,6 +100,9 @@ struct AcpSessionState {
     /// A model picked for this session; `None` means the server's default.
     pub model: Option<String>,
     pub last_attestation: Option<MizanAttestation>,
+    /// What this session's finished turns have cost so far, and whether any of it is an estimate.
+    pub cost_usd: f64,
+    pub cost_estimated: bool,
     pub workflow_steps: Vec<MizanWorkflowStep>,
     pub active_goal: Option<String>,
     pub plan_summary: Option<String>,
@@ -117,11 +120,35 @@ impl AcpSessionState {
             mode,
             model: None,
             last_attestation: None,
+            cost_usd: 0.0,
+            cost_estimated: false,
             workflow_steps: Vec::new(),
             active_goal: None,
             plan_summary: None,
             last_checkpoint_id: None,
             last_checkpoint_sha256: None,
+        }
+    }
+}
+
+/// What one finished turn cost: the server's own figure when it gave one, else an estimate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TurnCost {
+    usd: f64,
+    estimated: bool,
+}
+
+impl TurnCost {
+    fn resolve(reported_usd: Option<f64>, estimate_usd: f64) -> Self {
+        match reported_usd {
+            Some(usd) => Self {
+                usd,
+                estimated: false,
+            },
+            None => Self {
+                usd: estimate_usd,
+                estimated: true,
+            },
         }
     }
 }
@@ -1019,12 +1046,22 @@ impl AcpServer {
 
         // P0-3: Pre-run cost estimate & deterministic hard cap BEFORE calling Mizan.
         self.refresh_daily_spend();
-        let estimate = self.budget_breaker.estimate_pre_run(
+        let mut estimate = self.budget_breaker.estimate_pre_run(
             ProviderKind::OpenAi,
             user_prompt.len(),
             context_chars,
             2048,
         );
+        // The stand-in table prices every model like one OpenAI model. The picked model's own
+        // row, when the server priced it, is closer in both directions: it no longer
+        // under-gates an expensive model nor over-charges a cheap one.
+        if let Some((input_per_million, output_per_million)) = self
+            .model_choices
+            .as_ref()
+            .and_then(|choices| choices.rates(model.as_deref()))
+        {
+            estimate = estimate.priced_at(input_per_million, output_per_million);
+        }
         if let Err(budget_err) = self.budget_breaker.check_pre_run_estimate(&estimate) {
             let data = serde_json::json!({
                 "kind": "budget_exceeded",
@@ -1172,7 +1209,11 @@ impl AcpServer {
                     return self.write_mizan_rpc_error(writer, request_id, &err).await;
                 }
                 EitherStreamOrInbound::Stream(Ok(None)) => {
-                    self.charge_mizan_turn(&estimate);
+                    // The stream ended with no `done` frame, so there is nothing to read a cost from.
+                    let cost = TurnCost::resolve(None, estimate.max_usd);
+                    self.charge_mizan_turn(cost.usd);
+                    self.write_usage_update(writer, session_key, &acp_session_id, cost, None)
+                        .await?;
                     self.record_turn_provenance_and_persist(session_key, repo_root, mode);
                     return write_result(
                         writer,
@@ -1485,6 +1526,7 @@ impl AcpServer {
                         stop_reason,
                         final_text,
                         attestation,
+                        usage,
                     } => {
                         self.record_attestation(session_key, &attestation);
                         if !streamed_any_chunk
@@ -1514,7 +1556,19 @@ impl AcpServer {
                             Some("cancelled") => acp::StopReason::Cancelled,
                             _ => acp::StopReason::EndTurn,
                         };
-                        self.charge_mizan_turn(&estimate);
+                        let cost = TurnCost::resolve(
+                            usage.as_ref().and_then(|usage| usage.cost_usd),
+                            estimate.max_usd,
+                        );
+                        self.charge_mizan_turn(cost.usd);
+                        self.write_usage_update(
+                            writer,
+                            session_key,
+                            &acp_session_id,
+                            cost,
+                            usage.as_ref(),
+                        )
+                        .await?;
                         if matches!(reason, acp::StopReason::EndTurn) {
                             self.record_turn_provenance_and_persist(session_key, repo_root, mode);
                         }
@@ -2493,15 +2547,60 @@ impl AcpServer {
         }
     }
 
-    /// Mizan reports no usage yet, so a turn that ran to its end is charged at the pre-send
-    /// upper bound. shortcut: an estimate, not a bill; swap in real figures once `done` carries
-    /// them. Erring toward stopping is the safe direction for a spend cap.
-    fn charge_mizan_turn(&mut self, estimate: &barq_router::PreRunCostEstimate) {
-        self.budget_breaker.record_cost(estimate.max_usd);
+    /// Tells the panel what this turn cost and what the session has cost so far. ACP's cost is a
+    /// session total, so the turn's own figure rides in the cost's `_meta`, and `estimated`
+    /// (which marks the total) stays set once any turn of the session was an estimate.
+    /// `used` is the token count Mizan reported, `0` when it reported none; `size` is `0`
+    /// because no window size is known here. The panel reads a zero as "not reported".
+    async fn write_usage_update<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        session_key: &str,
+        acp_session_id: &acp::SessionId,
+        cost: TurnCost,
+        usage: Option<&MizanTurnUsage>,
+    ) -> Result<(), BridgeError> {
+        let Some(session) = self.sessions.get_mut(session_key) else {
+            return Ok(());
+        };
+        session.cost_usd += cost.usd;
+        session.cost_estimated |= cost.estimated;
+        let used = usage.map_or(0, |usage| {
+            usage
+                .input_tokens
+                .unwrap_or(0)
+                .saturating_add(usage.output_tokens.unwrap_or(0))
+        });
+        let meta = serde_json::Map::from_iter([
+            ("turn_usd".to_string(), serde_json::json!(cost.usd)),
+            (
+                "turn_estimated".to_string(),
+                serde_json::json!(cost.estimated),
+            ),
+            (
+                "estimated".to_string(),
+                serde_json::json!(session.cost_estimated),
+            ),
+        ]);
+        let update =
+            acp::UsageUpdate::new(used, 0).cost(acp::Cost::new(session.cost_usd, "USD").meta(meta));
+        let notification = acp::SessionNotification::new(
+            acp_session_id.clone(),
+            acp::SessionUpdate::UsageUpdate(update),
+        );
+        write_notification(writer, "session/update", notification).await?;
+        Ok(())
+    }
+
+    /// A finished turn is charged what Mizan reported it cost, or else the pre-send upper bound
+    /// priced from the picked model. shortcut: an estimate, not a bill, until Mizan's `done`
+    /// carries a cost; erring toward stopping is the safe direction for a spend cap.
+    fn charge_mizan_turn(&mut self, usd: f64) {
+        self.budget_breaker.record_cost(usd);
         let Some(path) = self.spend_ledger.as_deref() else {
             return;
         };
-        if let Err(error) = spend_ledger::append(path, &spend_ledger::today(), estimate.max_usd) {
+        if let Err(error) = spend_ledger::append(path, &spend_ledger::today(), usd) {
             tracing::warn!(%error, "could not record Mizan spend: the cockpit and the daily cap will not see this turn");
         }
     }
@@ -4115,6 +4214,18 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        mock_mizan_serving(models_http, &[MIZAN_DONE_SSE]).await
+    }
+
+    /// Like `mock_mizan_with_models`, but the nth chat gets `chat_replies[n]` (the last one repeats).
+    async fn mock_mizan_serving(
+        models_http: &'static str,
+        chat_replies: &'static [&'static str],
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock mizan");
@@ -4130,8 +4241,10 @@ mod tests {
                 let reply = if first_line.starts_with("GET /api/models") {
                     models_http
                 } else {
-                    chats_srv.lock().expect("chats").push(body);
-                    MIZAN_DONE_SSE
+                    let mut seen = chats_srv.lock().expect("chats");
+                    let reply = chat_replies[seen.len().min(chat_replies.len() - 1)];
+                    seen.push(body);
+                    reply
                 };
                 let _ = socket.write_all(reply.as_bytes()).await;
                 let _ = socket.shutdown().await;
@@ -4140,13 +4253,13 @@ mod tests {
         (url, chats, task)
     }
 
-    /// Runs one JSON-RPC request through `server` and returns its response.
-    async fn rpc(
+    /// Runs one JSON-RPC request through `server` and returns everything it wrote.
+    async fn rpc_output(
         server: &mut AcpServer,
         id: u64,
         method: &str,
         params: serde_json::Value,
-    ) -> serde_json::Value {
+    ) -> String {
         let request = format!(
             "{}\n",
             serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
@@ -4156,8 +4269,18 @@ mod tests {
             .serve(BufReader::new(request.as_bytes()), &mut out)
             .await
             .expect("serve");
-        String::from_utf8(out)
-            .expect("utf8")
+        String::from_utf8(out).expect("utf8")
+    }
+
+    /// Runs one JSON-RPC request through `server` and returns its response.
+    async fn rpc(
+        server: &mut AcpServer,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        rpc_output(server, id, method, params)
+            .await
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .find(|value| value["id"] == id)
@@ -4334,6 +4457,226 @@ mod tests {
             option(&reply.config_options, "model").is_some(),
             "a mode change must not drop the model picker"
         );
+    }
+
+    const MODELS_PRICEY: &str = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+        r#"{"default":"m-pricey","total":2,"limit":200,"offset":0,"models":["#,
+        r#"{"id":"m-pricey","name":"Pricey","provider":"p","provider_name":"Prov","input_per_million":100.0,"output_per_million":200.0,"context":1,"vision":false,"default":true},"#,
+        r#"{"id":"m-unpriced","name":"Unpriced","provider":"p","provider_name":"Prov","input_per_million":null,"output_per_million":null,"context":1,"vision":false,"default":false}"#,
+        r#"]}"#
+    );
+    const MIZAN_DONE_WITH_COST_SSE: &str = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "data: {\"delta\":\"ok\"}\n\n",
+        "event: done\ndata: {\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"cost_usd\":0.0042}}\n\n"
+    );
+
+    /// The `usage_update` notifications in a daemon's output, in order.
+    fn usage_updates(out: &str) -> Vec<serde_json::Value> {
+        out.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|message| message["method"] == "session/update")
+            .map(|message| message["params"]["update"].clone())
+            .filter(|update| update["sessionUpdate"] == "usage_update")
+            .collect()
+    }
+
+    #[test]
+    fn a_reported_cost_beats_the_estimate_even_when_it_is_zero() {
+        assert_eq!(
+            TurnCost::resolve(Some(0.0), 0.02),
+            TurnCost {
+                usd: 0.0,
+                estimated: false
+            },
+            "a free model really costs nothing"
+        );
+        assert_eq!(
+            TurnCost::resolve(None, 0.02),
+            TurnCost {
+                usd: 0.02,
+                estimated: true
+            }
+        );
+    }
+
+    fn prompt_params(session: &str, text: &str) -> serde_json::Value {
+        serde_json::json!(acp::PromptRequest::new(
+            session.to_string(),
+            vec![text.into()]
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_reported_cost_is_what_gets_charged_and_it_is_shown_unflagged() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let ledger = crate::spend_ledger::ledger_in(data.path());
+        let (url, _hits, mock) = mock_mizan_answering(MIZAN_DONE_WITH_COST_SSE).await;
+        let mut server =
+            mizan_server_for(repo.path(), &url).with_spend_ledger(Some(ledger.clone()));
+
+        let out = send_mizan_prompt(&mut server, "first").await;
+        mock.await.expect("mock mizan done");
+
+        assert_eq!(server.budget_breaker.task_spent_usd, 0.0042);
+        let day = crate::spend_ledger::today();
+        assert_eq!(
+            crate::spend_ledger::daily_total(&ledger, &day),
+            Some(0.0042)
+        );
+        let updates = usage_updates(&out);
+        assert_eq!(updates.len(), 1, "{out}");
+        let update = &updates[0];
+        assert_eq!(update["cost"]["amount"], 0.0042);
+        assert_eq!(update["cost"]["currency"], "USD");
+        assert_eq!(update["cost"]["_meta"]["estimated"], false);
+        assert_eq!(update["cost"]["_meta"]["turn_estimated"], false);
+        assert_eq!(update["cost"]["_meta"]["turn_usd"], 0.0042);
+        assert_eq!(update["used"], 150, "the tokens Mizan reported, summed");
+        assert_eq!(update["size"], 0, "no window size was reported");
+    }
+
+    #[tokio::test]
+    async fn an_unreported_cost_is_an_estimate_at_the_models_own_price_and_is_flagged() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let ledger = crate::spend_ledger::ledger_in(data.path());
+        let (url, _chats, mock) = mock_mizan_serving(MODELS_PRICEY, &[MIZAN_DONE_SSE]).await;
+        let mut server = mizan_server_for(repo.path(), &url)
+            .with_model_fetch()
+            .with_spend_ledger(Some(ledger.clone()));
+        let (session, _) = new_session(&mut server, repo.path()).await;
+
+        let out = rpc_output(
+            &mut server,
+            3,
+            "session/prompt",
+            prompt_params(&session, "hi"),
+        )
+        .await;
+        mock.await.expect("mock mizan done");
+
+        let charged = crate::spend_ledger::daily_total(&ledger, &crate::spend_ledger::today())
+            .expect("ledger");
+        // Priced at $100 in / $200 out per million: the 2048 output tokens alone cost $0.4096,
+        // which the OpenAI stand-in table (about $0.02 for them) can never reach.
+        assert!(charged >= 0.4096, "{charged}");
+        let input_tokens = (charged * 1e6 - 2048.0 * 200.0) / 100.0;
+        assert!(
+            input_tokens >= 0.0 && (input_tokens - input_tokens.round()).abs() < 1e-6,
+            "the charge must be a whole number of input tokens at $100/M, got {input_tokens}"
+        );
+        let updates = usage_updates(&out);
+        assert_eq!(updates.len(), 1, "{out}");
+        assert_eq!(updates[0]["cost"]["_meta"]["estimated"], true);
+        assert_eq!(updates[0]["cost"]["_meta"]["turn_estimated"], true);
+        assert_eq!(updates[0]["cost"]["_meta"]["turn_usd"], charged);
+        assert_eq!(updates[0]["cost"]["amount"], charged);
+        assert_eq!(
+            updates[0]["used"], 0,
+            "no token figure the server did not give"
+        );
+        assert_eq!(updates[0]["size"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_picked_model_with_no_price_falls_back_to_the_stand_in_and_still_says_estimate() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let ledger = crate::spend_ledger::ledger_in(data.path());
+        let (url, _chats, mock) = mock_mizan_serving(MODELS_PRICEY, &[MIZAN_DONE_SSE]).await;
+        let mut server = mizan_server_for(repo.path(), &url)
+            .with_model_fetch()
+            .with_spend_ledger(Some(ledger.clone()));
+        let (session, _) = new_session(&mut server, repo.path()).await;
+        pick(&mut server, &session, "model", "m-unpriced").await;
+
+        let out = rpc_output(
+            &mut server,
+            3,
+            "session/prompt",
+            prompt_params(&session, "hi"),
+        )
+        .await;
+        mock.await.expect("mock mizan done");
+
+        let charged = crate::spend_ledger::daily_total(&ledger, &crate::spend_ledger::today())
+            .expect("ledger");
+        assert!(
+            charged > 0.0 && charged < 0.2,
+            "stand-in table, got {charged}"
+        );
+        let updates = usage_updates(&out);
+        assert_eq!(updates[0]["cost"]["_meta"]["estimated"], true, "{out}");
+    }
+
+    #[tokio::test]
+    async fn the_pre_send_gate_is_priced_by_the_picked_model_not_the_stand_in() {
+        let repo = TempDir::new().expect("repo");
+        let (url, chats, mock) = mock_mizan_serving(MODELS_PRICEY, &[MIZAN_DONE_SSE]).await;
+        let mut server = mizan_server_for(repo.path(), &url).with_model_fetch();
+        let (session, _) = new_session(&mut server, repo.path()).await;
+        // The stand-in estimate (about $0.02) fits in $0.30; the model's own (>= $0.4096) does not.
+        server.budget_breaker.per_task_limit_usd = 0.3;
+
+        let refused = rpc(
+            &mut server,
+            3,
+            "session/prompt",
+            prompt_params(&session, "hi"),
+        )
+        .await;
+        mock.await.expect("mock mizan done");
+
+        assert!(refused.to_string().contains("budget_exceeded"), "{refused}");
+        assert!(chats.lock().expect("chats").is_empty(), "nothing was sent");
+        assert_eq!(server.budget_breaker.task_spent_usd, 0.0);
+    }
+
+    #[tokio::test]
+    async fn the_session_total_grows_each_turn_and_stays_flagged_once_any_turn_was_estimated() {
+        let repo = TempDir::new().expect("repo");
+        // An estimated turn first, then a billed one: the flag on the total must not clear.
+        let (url, _chats, mock) =
+            mock_mizan_serving(MODELS_PRICEY, &[MIZAN_DONE_SSE, MIZAN_DONE_WITH_COST_SSE]).await;
+        let mut server = mizan_server_for(repo.path(), &url).with_model_fetch();
+        let (session, _) = new_session(&mut server, repo.path()).await;
+
+        let first = rpc_output(
+            &mut server,
+            3,
+            "session/prompt",
+            prompt_params(&session, "one"),
+        )
+        .await;
+        let second = rpc_output(
+            &mut server,
+            4,
+            "session/prompt",
+            prompt_params(&session, "two"),
+        )
+        .await;
+        mock.await.expect("mock mizan done");
+
+        let first = &usage_updates(&first)[0]["cost"];
+        let second = &usage_updates(&second)[0]["cost"];
+        assert_eq!(first["_meta"]["turn_estimated"], true);
+        assert_eq!(first["_meta"]["estimated"], true);
+        let turn_one = first["_meta"]["turn_usd"].as_f64().expect("turn_usd");
+        assert!(turn_one > 0.4, "{first}");
+        assert_eq!(
+            second["_meta"]["turn_estimated"], false,
+            "this turn was billed"
+        );
+        assert_eq!(second["_meta"]["turn_usd"], 0.0042);
+        assert_eq!(
+            second["_meta"]["estimated"], true,
+            "the total still holds an estimate"
+        );
+        let total = second["amount"].as_f64().expect("amount");
+        assert!((total - (turn_one + 0.0042)).abs() < 1e-12, "{second}");
     }
 
     #[tokio::test]
@@ -5195,11 +5538,14 @@ mod tests {
                 serde_json::from_str(&lines.next_line().await.expect("read").expect("line"))
                     .expect("json");
             if parsed.get("method").and_then(|v| v.as_str()) == Some("session/update") {
-                followup_text.push_str(
-                    parsed["params"]["update"]["content"]["text"]
-                        .as_str()
-                        .expect("text"),
-                );
+                // A finished turn also sends a `usage_update`; only message chunks carry text.
+                if parsed["params"]["update"]["sessionUpdate"] == "agent_message_chunk" {
+                    followup_text.push_str(
+                        parsed["params"]["update"]["content"]["text"]
+                            .as_str()
+                            .expect("text"),
+                    );
+                }
             } else {
                 break parsed;
             }
