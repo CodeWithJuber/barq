@@ -6190,10 +6190,14 @@ impl ThreadView {
             .used_tokens
             .zip(usage.max_tokens.filter(|size| *size > 0))
         else {
-            // A zero is "not reported" (Barq's agent sends 0 when Mizan gave no token figure), as
-            // with the window size just above.
+            // Barq's agent sends 0 when Mizan gave no token figure. From any other agent, 0 is a
+            // figure it reported.
+            let zero_is_unknown = self.agent_id.as_ref() == agent_servers::BARQ_DAEMON_ID;
+            let used_tokens = usage
+                .used_tokens
+                .filter(|count| *count > 0 || !zero_is_unknown);
             let label = [
-                usage.used_tokens.filter(|count| *count > 0).map(|count| {
+                used_tokens.map(|count| {
                     format!(
                         "{} {} used",
                         crate::humanize_token_count(count),
