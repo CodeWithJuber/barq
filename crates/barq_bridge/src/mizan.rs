@@ -344,6 +344,14 @@ pub enum MizanSseEvent {
     },
 }
 
+/// Ids from the stream become one segment of a URL, so they may not carry `/`, `..` or `?`.
+fn is_plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// Mizan's documented wait for an approval, for a frame that does not say.
 const APPROVAL_WAIT: Duration = Duration::from_secs(600);
 /// A bound on what a frame may ask for, so a bad number cannot overflow the deadline.
@@ -492,6 +500,7 @@ impl MizanClient {
         let request_timeout = Duration::from_millis(config.request_timeout_ms.max(250));
         let http = reqwest::Client::builder()
             .connect_timeout(health_timeout)
+            .redirect_policy(same_origin_redirects())
             .build()
             .map_err(|err| MizanError::Unreachable {
                 endpoint: base_url.clone(),
@@ -531,6 +540,7 @@ impl MizanClient {
         let timeout = Duration::from_millis(config.health_timeout_ms.max(100));
         let http = reqwest::Client::builder()
             .connect_timeout(timeout)
+            .redirect_policy(same_origin_redirects())
             .build()
             .map_err(|err| MizanError::Unreachable {
                 endpoint: base_url.clone(),
@@ -605,28 +615,32 @@ impl MizanClient {
         approval_id: &str,
         decision_path: Option<&str>,
     ) -> Result<String, MizanError> {
-        let Some(path) = decision_path else {
-            return Ok(format!(
-                "{}/api/chat/approvals/{approval_id}",
-                self.base_url
-            ));
+        let refused = |url: &str, reason: &str| MizanError::InvalidServerUrl {
+            url: url.to_string(),
+            reason: reason.to_string(),
         };
-        if !path.starts_with("http://") && !path.starts_with("https://") {
-            return Ok(format!(
-                "{}/{}",
-                self.base_url,
-                path.trim_start_matches('/')
+        let raw = match decision_path {
+            Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                validate_mizan_server_url(url)?
+            }
+            Some(path) => format!("{}/{}", self.base_url, path.trim_start_matches('/')),
+            None => format!("{}/api/chat/approvals/{approval_id}", self.base_url),
+        };
+        let parse =
+            |url: &str| reqwest::Url::parse(url).map_err(|err| refused(url, &err.to_string()));
+        // Compared after parsing, which resolves any `..`.
+        let (url, base) = (parse(&raw)?, parse(&self.base_url)?);
+        let under = |folder: &str| {
+            let prefix = format!("{}/api/chat/{folder}/", base.path().trim_end_matches('/'));
+            url.path().starts_with(&prefix)
+        };
+        if url.origin() != base.origin() || !(under("approvals") || under("held")) {
+            return Err(refused(
+                &raw,
+                "an approval may only be answered on the configured server",
             ));
         }
-        let url = validate_mizan_server_url(path)?;
-        let origin = |raw: &str| reqwest::Url::parse(raw).ok().map(|url| url.origin());
-        if origin(&url) != origin(&self.base_url) {
-            return Err(MizanError::InvalidServerUrl {
-                url,
-                reason: "an approval may only be answered on the configured server".to_string(),
-            });
-        }
-        Ok(url)
+        Ok(raw)
     }
 
     /// Tells Mizan no one will answer this approval, so the run stops waiting for it.
@@ -887,6 +901,22 @@ async fn execute_health_probe(
     Ok(parsed)
 }
 
+/// `X-API-Key` is not a header reqwest drops when a redirect leaves the host, so such a redirect
+/// is not followed.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let stays = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if stays && attempt.previous().len() <= 5 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 /// The sentence inside a JSON error body, or the body as it came.
 fn plain_error_text(body: &str) -> String {
     let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
@@ -1072,9 +1102,9 @@ fn parse_sse_frame(raw_frame: &str) -> Result<Option<MizanSseEvent>, MizanError>
                 .or_else(|| value.get("id"))
                 .and_then(|val| val.as_str())
                 .map(str::trim)
-                .filter(|val| !val.is_empty())
+                .filter(|val| is_plain_id(val))
                 .ok_or_else(|| MizanError::StreamProtocol {
-                    detail: "approval_held frame missing approval_id".to_string(),
+                    detail: "approval_held frame has no usable approval_id".to_string(),
                 })?
                 .to_string();
             let tool_name = value
@@ -1677,11 +1707,52 @@ mod tests {
             "https://mizan.example.attacker.example/a1",
             "https://mizan.example:8443/a1",
             "https://mizan.example@attacker.example/a1",
+            "//attacker.example/a1",
+            "/api/chat/held/../../auth/me",
+            "/api/chat/session-1",
         ] {
             assert!(endpoint(Some(path)).is_err(), "{path}");
         }
-        let odd = endpoint(Some("//attacker.example/a1")).expect("a path on our server");
-        assert_eq!(odd, "https://mizan.example/attacker.example/a1");
+        for id in ["a1", "0af_9-B"] {
+            assert!(is_plain_id(id), "{id}");
+        }
+        for id in ["", "..", "../x", "a/b", "a?b", "a%2fb"] {
+            assert!(!is_plain_id(id), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_host_is_not_followed_with_the_key() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let own = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let elsewhere = other.local_addr().expect("addr");
+        let mut cfg = MizanConfig::default();
+        cfg.enabled = true;
+        cfg.server_url = Some(format!("http://{}", own.local_addr().expect("addr")));
+        let client = MizanClient::from_config(&cfg, "mzn_test_key".to_string()).expect("client");
+        let answer = tokio::spawn(async move {
+            let (mut socket, _) = own.accept().await.expect("accept");
+            let mut request = [0_u8; 2048];
+            let _ = socket.read(&mut request).await.expect("read");
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{elsewhere}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(reply.as_bytes()).await.expect("write");
+        });
+        let result = client.list_approvals().await;
+        answer.await.expect("server");
+        assert!(
+            matches!(result, Err(MizanError::HttpStatus { status: 302, .. })),
+            "{result:?}"
+        );
+        let visited =
+            tokio::time::timeout(std::time::Duration::from_millis(100), other.accept()).await;
+        assert!(visited.is_err(), "the other host must hear nothing");
     }
 
     #[test]

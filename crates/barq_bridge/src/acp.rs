@@ -1364,7 +1364,9 @@ impl AcpServer {
                                 option_id: "guard_blocked".to_string(),
                                 decision_path,
                             };
-                            if let Err(err) = answer_approval(&client, &decision).await {
+                            // Any failure ends the turn, a 404 too: the call may have been allowed
+                            // elsewhere, and "blocked" would then be untrue.
+                            if let Err(err) = client.submit_approval(&decision).await {
                                 return self.write_mizan_rpc_error(writer, request_id, &err).await;
                             }
                             self.record_guard_step(
@@ -1505,7 +1507,8 @@ impl AcpServer {
                                 .await?;
                             }
                             Ok(PermissionWaitOutcome::Unanswered) => {
-                                withdraw_approval(&client, &approval_id).await;
+                                give_up_approval(&client, session_key, approval_id, decision_path)
+                                    .await;
                                 self.record_workflow_step(
                                     session_key,
                                     MizanWorkflowStep {
@@ -1553,7 +1556,8 @@ impl AcpServer {
                                 .await;
                             }
                             Err(err) => {
-                                withdraw_approval(&client, &approval_id).await;
+                                give_up_approval(&client, session_key, approval_id, decision_path)
+                                    .await;
                                 return self.write_mizan_rpc_error(writer, request_id, &err).await;
                             }
                         }
@@ -2971,9 +2975,28 @@ async fn answer_approval(
     }
 }
 
-/// Best effort: Mizan ends the wait by itself a little later if this does not arrive.
-async fn withdraw_approval(client: &MizanClient, approval_id: &str) {
-    match client.withdraw_approval(approval_id).await {
+/// Best effort: Mizan ends the wait by itself a little later if this does not arrive. An action
+/// with its own `decision_path` cannot be withdrawn, so it is denied.
+async fn give_up_approval(
+    client: &MizanClient,
+    session_key: &str,
+    approval_id: String,
+    decision_path: Option<String>,
+) {
+    let given_up = match decision_path {
+        None => client.withdraw_approval(&approval_id).await,
+        path => {
+            let denial = MizanApprovalDecision {
+                approval_id,
+                session_id: session_key.to_string(),
+                approved: false,
+                option_id: "unanswered".to_string(),
+                decision_path: path,
+            };
+            client.submit_approval(&denial).await
+        }
+    };
+    match given_up {
         Ok(()) | Err(MizanError::HttpStatus { status: 404, .. }) => {}
         Err(err) => tracing::warn!(%err, "failed giving up an unanswered Mizan approval"),
     }
@@ -6156,7 +6179,7 @@ mod tests {
                 let held_frame = held_frame.clone();
                 handlers.push(tokio::spawn(async move {
                     let (first_line, _headers, parsed) = read_http_request(&mut socket).await;
-                    if first_line.contains(" /api/chat/approvals/apr-guard ") {
+                    if first_line.contains("/apr-guard ") {
                         let decision = match first_line.starts_with("DELETE ") {
                             true => "withdrawn",
                             false => parsed["decision"].as_str().expect("decision"),
@@ -6368,16 +6391,34 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_mizan_no_longer_waits_for_does_not_end_the_turn() {
-        for path in ["src/lib.rs", ".git/hooks/pre-commit"] {
-            let held = HeldWrite {
-                answer_status: "404 Not Found",
-                ..HeldWrite::default()
-            };
-            let outcome = run_held_write_with(&[], path, held).await;
-            let (_, status, _) = outcome.tool_frames.last().expect("frames");
-            assert_eq!(status, "failed", "{path}: nothing was done");
-            assert_eq!(outcome.stop_reason, "end_turn", "{path}");
-        }
+        let held = || HeldWrite {
+            answer_status: "404 Not Found",
+            ..HeldWrite::default()
+        };
+        let outcome = run_held_write_with(&[], "src/lib.rs", held()).await;
+        let (_, status, _) = outcome.tool_frames.last().expect("frames");
+        assert_eq!(status, "failed", "nothing was done");
+        assert_eq!(outcome.stop_reason, "end_turn");
+
+        // A denial that did not arrive is never shown as a block.
+        let blocked = run_held_write_with(&[], ".git/hooks/pre-commit", held()).await;
+        assert!(blocked.tool_frames.is_empty(), "{:?}", blocked.tool_frames);
+        assert_eq!(blocked.stop_reason, "", "the turn ends with an error");
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_action_with_its_own_address_is_denied_there() {
+        let held = HeldWrite {
+            extra: serde_json::json!({
+                "expires_in": 1,
+                "decision_path": "/api/chat/held/apr-guard",
+            }),
+            person_answers: false,
+            ..HeldWrite::default()
+        };
+        let outcome = run_held_write_with(&[], "src/lib.rs", held).await;
+        assert_eq!(outcome.decisions, vec!["deny"]);
+        assert_eq!(outcome.stop_reason, "end_turn");
     }
 
     #[tokio::test]
