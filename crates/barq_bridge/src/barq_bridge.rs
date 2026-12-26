@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod mizan;
 pub mod spend_ledger;
 pub mod supervisor;
+pub mod thread_store;
 pub mod tools;
 
 pub use acp::{AcpServer, CheckpointCardSnapshot};

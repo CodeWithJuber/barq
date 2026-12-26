@@ -178,6 +178,11 @@ pub struct MizanModelChoices {
 }
 
 impl MizanModelChoices {
+    /// Whether the server lists this model, or uses it by default.
+    pub fn offers(&self, id: &str) -> bool {
+        self.default == id || self.models.iter().any(|model| model.id == id)
+    }
+
     /// Per-million USD `(input, output)` of the picked model, or of the server's default when
     /// none is picked. `None` unless the server gave both prices: an unpriced model is never
     /// priced from a local table here.

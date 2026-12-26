@@ -7,6 +7,7 @@ pub use error::BarqMemoryError;
 pub use hikmah_kernel::claims::{ActiveConflict, ClaimConflict};
 pub use hikmah_kernel::ledger::{LedgerHead, VerifyReport};
 pub use hikmah_kernel::recall::RecallResult;
+pub use hikmah_kernel::secrets::contains_secret;
 pub use hikmah_kernel::trace::{PrivacyClass, Provenance, Trace, TraceKind, TraceStatus};
 pub use ledger::{ForgeLedgerEntry, ForgeLedgerSnapshot, HikmahLedger};
 pub use session_snapshot::{PersistedTaskSession, PersistedWorkflowStep, SessionSnapshotStore};
