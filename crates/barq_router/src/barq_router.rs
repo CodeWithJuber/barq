@@ -636,6 +636,36 @@ mod tests {
     }
 
     #[test]
+    fn an_estimate_priced_at_a_models_own_rates_replaces_the_stand_in_figures() {
+        let breaker = HardBudgetBreaker::new(5.0, 25.0).expect("valid caps");
+        let stand_in = breaker.estimate_pre_run(ProviderKind::OpenAi, 4000, 0, 2048);
+        let priced = stand_in.clone().priced_at(0.10, 0.40);
+
+        // 1000 input tokens and 2048 output tokens at $0.10 / $0.40 per million.
+        let expected_max = (1000.0 * 0.10 + 2048.0 * 0.40) / 1_000_000.0;
+        assert!((priced.max_usd - expected_max).abs() < 1e-12, "{priced:?}");
+        let expected_min = (1000.0 * 0.10 + 512.0 * 0.40) / 1_000_000.0;
+        assert!((priced.min_usd - expected_min).abs() < 1e-12, "{priced:?}");
+        assert!(priced.max_usd < stand_in.max_usd);
+        assert_eq!(
+            priced.estimated_input_tokens,
+            stand_in.estimated_input_tokens
+        );
+        assert!(!priced.would_exceed_cap);
+    }
+
+    #[test]
+    fn a_priced_estimate_flags_the_cap_when_the_models_price_is_what_breaks_it() {
+        let breaker = HardBudgetBreaker::new(0.05, 25.0).expect("valid caps");
+        let stand_in = breaker.estimate_pre_run(ProviderKind::OpenAi, 4000, 0, 2048);
+        assert!(!stand_in.would_exceed_cap, "the stand-in fits under $0.05");
+
+        let priced = stand_in.priced_at(15.0, 75.0);
+        assert!(priced.would_exceed_cap, "{priced:?}");
+        assert!(breaker.check_pre_run_estimate(&priced).is_err());
+    }
+
+    #[test]
     fn budget_caps_fill_unset_values_from_defaults() {
         let caps = BudgetCaps::from_optional(Some(1.0), None, None).expect("1/25 is valid");
         assert_eq!((caps.task_usd, caps.daily_usd), (1.0, 25.0));

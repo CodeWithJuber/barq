@@ -62,12 +62,12 @@ pub fn daily_total(path: &Path, day: &str) -> Option<f64> {
             return None;
         }
     };
+    // Not `.sum()`: an empty `f64` sum is `-0.0`, which the home card printed as "$-0.00".
     let total = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
         .filter(|entry| entry.day == day && entry.usd.is_finite() && entry.usd >= 0.0)
-        .map(|entry| entry.usd)
-        .sum();
+        .fold(0.0, |sum, entry| sum + entry.usd);
     Some(total)
 }
 
@@ -124,6 +124,21 @@ mod tests {
         append(&path, "2026-12-20", 0.25).expect("first daemon");
         append(&path, "2026-12-20", 0.5).expect("second daemon");
         assert_eq!(daily_total(&path, "2026-12-20"), Some(0.75));
+    }
+
+    #[test]
+    fn a_day_with_no_charges_totals_a_positive_zero() {
+        let dir = TempDir::new().expect("dir");
+        let path = ledger(&dir);
+        append(&path, "2026-12-19", 0.5).expect("yesterday only");
+
+        // `-0.0 == 0.0`, so only the sign tells a clean zero from the "$-0.00" the home card showed.
+        let total = daily_total(&path, "2026-12-20").expect("readable");
+        assert_eq!(total, 0.0);
+        assert!(total.is_sign_positive(), "got {total:?}");
+        assert_eq!(format!("{total:.2}"), "0.00");
+        let no_file = daily_total(&ledger(&TempDir::new().expect("dir")), "2026-12-20").unwrap();
+        assert!(no_file.is_sign_positive(), "got {no_file:?}");
     }
 
     #[test]

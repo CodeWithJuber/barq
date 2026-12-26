@@ -6514,6 +6514,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// Barq's agent sends 0 when Mizan gave no token figure, so there a zero is not a figure.
+    #[gpui::test]
+    async fn test_a_zero_token_count_from_barq_is_not_shown(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection =
+            StubAgentConnection::new().with_agent_id(agent_servers::BARQ_DAEMON_ID.into());
+        let server =
+            crate::test_support::StubAgentServer::new(connection).with_connection_agent_id();
+        let (conversation, cx) = setup_conversation_view(server, cx).await;
+        add_to_workspace(conversation.clone(), cx);
+        cx.simulate_accessibility_activation();
+        let thread = active_thread(&conversation, cx).read_with(cx, |view, _| view.thread.clone());
+        let usage = json!({"used": 0, "cost": {"amount": 0.42, "currency": "USD"}});
+        thread.update(cx, |thread, cx| {
+            thread.update_usage(serde_json::from_value(usage).expect("usage patch"), cx);
+        });
+        cx.run_until_parked();
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().expect("rendered thread"));
+        assert!(!tree.contains("tokens used"));
+        assert!(tree.contains("0.42 USD"));
+    }
+
     #[gpui::test]
     async fn test_legacy_usage_updates_preserve_additive_presentation(cx: &mut TestAppContext) {
         init_test(cx);

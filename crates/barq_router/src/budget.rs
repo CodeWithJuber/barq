@@ -164,6 +164,21 @@ pub struct PreRunCostEstimate {
     pub would_exceed_cap: bool,
 }
 
+impl PreRunCostEstimate {
+    /// Re-prices the estimate at one model's own per-million USD prices. The token counts and
+    /// the remaining room are kept; `provider` still names the table the estimate started from.
+    pub fn priced_at(mut self, input_per_million: f64, output_per_million: f64) -> Self {
+        let input_usd = self.estimated_input_tokens as f64 * input_per_million;
+        self.min_usd =
+            (input_usd + self.min_output_tokens as f64 * output_per_million) / 1_000_000.0;
+        self.max_usd =
+            (input_usd + self.max_output_tokens as f64 * output_per_million) / 1_000_000.0;
+        self.would_exceed_cap =
+            self.max_usd > self.remaining_task_usd || self.max_usd > self.remaining_daily_usd;
+        self
+    }
+}
+
 /// Default per-task cap in USD. Every consumer (cockpit meter, launchpad row, daemon breaker,
 /// `assets/settings/default.json`) must read this value, never its own literal.
 pub const DEFAULT_TASK_LIMIT_USD: f64 = 5.0;
