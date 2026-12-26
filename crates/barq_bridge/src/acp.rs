@@ -134,7 +134,8 @@ impl AcpSessionState {
 
 /// What one finished turn cost: the server's own figure when it gave one, else our estimate.
 /// A figure the server calls a guess stays an estimate and never lowers ours, so a low guess
-/// cannot keep the budget cap from tripping.
+/// cannot keep the budget cap from tripping. A zero for a model that has a price is treated the
+/// same way: it reads as a figure the server did not have.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TurnCost {
     usd: f64,
@@ -144,7 +145,7 @@ struct TurnCost {
 impl TurnCost {
     fn resolve(usage: Option<&MizanTurnUsage>, estimate_usd: f64) -> Self {
         match usage.and_then(|usage| Some((usage.cost_usd?, usage.cost_estimated))) {
-            Some((usd, false)) => Self {
+            Some((usd, false)) if usd > 0.0 || estimate_usd == 0.0 => Self {
                 usd,
                 estimated: false,
             },
@@ -488,7 +489,9 @@ impl AcpServer {
                         resumed.as_ref(),
                         self.config.mizan.default_mode,
                     );
+                    self.ensure_model_choices().await;
                     let mut state = AcpSessionState::new(cwd, default_mode);
+                    state.model = self.configured_model();
                     state.session_start = session_start;
                     if let Some(snap) = resumed {
                         state.active_goal = snap.active_goal;
@@ -500,7 +503,6 @@ impl AcpServer {
                     let mut response =
                         acp::NewSessionResponse::new(acp::SessionId::new(session_id.clone()));
                     if self.config.mizan.enabled {
-                        self.ensure_model_choices().await;
                         response = response
                             .modes(mizan_session_mode_state(default_mode))
                             .config_options(self.session_config_options(&session_id));
@@ -529,6 +531,8 @@ impl AcpServer {
                     let saved_state = self
                         .replay_saved_thread(&request.session_id, writer)
                         .await?;
+                    self.ensure_model_choices().await;
+                    let configured_model = self.configured_model();
                     self.sessions.entry(session_key.clone()).or_insert_with(|| {
                         let resumed = load_persisted_session_if_enabled(&cwd);
                         let mode = resumed_mode_within_ceiling(resumed.as_ref(), default_mode);
@@ -542,16 +546,18 @@ impl AcpServer {
                             state.last_checkpoint_id = snap.last_checkpoint_id;
                             state.last_checkpoint_sha256 = snap.last_checkpoint_sha256;
                         }
-                        if let Some(saved) = saved_state {
-                            state.model = saved.model;
-                            state.cost_usd = saved.cost_usd;
-                            state.cost_estimated = saved.cost_estimated;
+                        match saved_state {
+                            Some(saved) => {
+                                state.model = saved.model;
+                                state.cost_usd = saved.cost_usd;
+                                state.cost_estimated = saved.cost_estimated;
+                            }
+                            None => state.model = configured_model,
                         }
                         state
                     });
                     let mut response = acp::LoadSessionResponse::new();
                     if self.config.mizan.enabled {
-                        self.ensure_model_choices().await;
                         self.drop_model_the_server_no_longer_lists(&session_key);
                         let mode = self
                             .sessions
@@ -973,6 +979,21 @@ impl AcpServer {
         session.model = (!is_default).then(|| model_id.to_string());
         self.save_thread_state(session_key);
         Ok(())
+    }
+
+    /// The model a thread starts on when it has none of its own: the configured default, or `None`
+    /// for the server's. One the server does not list is not sent, as it would fail every turn.
+    fn configured_model(&self) -> Option<String> {
+        let model = self.config.mizan.default_model.as_deref()?;
+        let choices = self.model_choices.as_ref()?;
+        if !choices.offers(model) {
+            tracing::warn!(
+                model,
+                "the configured default model is not offered, using the server's"
+            );
+            return None;
+        }
+        (choices.default != model).then(|| model.to_string())
     }
 
     /// A saved pick can outlive the model. Falling back to the server's default is visible in the
@@ -4699,6 +4720,69 @@ mod tests {
         assert!((total - 0.0084).abs() < 1e-12, "{total}");
     }
 
+    /// The model the selector shows for a session of a daemon configured with `default_model`.
+    async fn starting_model(default_model: &str, data: &Path, open: Option<&str>) -> String {
+        let repo = TempDir::new().expect("repo");
+        let (url, chats, mock) = mock_mizan_with_models(MODELS_OK).await;
+        let mut server = mizan_server_for(repo.path(), &url)
+            .with_model_fetch()
+            .with_thread_store(data);
+        server.config.mizan.default_model = Some(default_model.to_string());
+        let session = match open {
+            Some(session) => {
+                load_session(&mut server, session, repo.path()).await;
+                session.to_string()
+            }
+            None => new_session(&mut server, repo.path()).await.0,
+        };
+        let options = server.session_config_options(&session);
+        let shown = current_value(option(&options, "model").expect("model")).to_string();
+        rpc_output(
+            &mut server,
+            3,
+            "session/prompt",
+            prompt_params(&session, "hi"),
+        )
+        .await;
+        mock.abort();
+        // What the selector shows must be what Mizan is asked for; `null` means its default.
+        let sent = chats.lock().expect("chats")[0]["model_override"].clone();
+        assert_eq!(sent.as_str().unwrap_or("m-default"), shown);
+        shown
+    }
+
+    #[tokio::test]
+    async fn threads_start_on_the_configured_model_unless_they_have_their_own() {
+        let data = TempDir::new().expect("data");
+        assert_eq!(
+            starting_model("m-cheap", data.path(), None).await,
+            "m-cheap"
+        );
+        assert_eq!(
+            starting_model("m-not-offered", data.path(), None).await,
+            "m-default",
+            "a model the server does not list is not sent"
+        );
+
+        let never_saved = thread_store::new_session_id();
+        let opened = starting_model("m-cheap", data.path(), Some(&never_saved)).await;
+        assert_eq!(opened, "m-cheap", "nothing was saved for this thread");
+
+        let on_the_default = thread_store::new_session_id();
+        let store = ThreadStore::in_data_dir(data.path());
+        store
+            .append_message(&on_the_default, data.path(), Author::User, "hello")
+            .expect("message");
+        store
+            .save_state(&on_the_default, &ThreadState::default())
+            .expect("state");
+        let opened = starting_model("m-cheap", data.path(), Some(&on_the_default)).await;
+        assert_eq!(
+            opened, "m-default",
+            "this thread was on the server's default"
+        );
+    }
+
     #[tokio::test]
     async fn a_saved_model_the_server_dropped_falls_back_to_the_default() {
         let repo = TempDir::new().expect("repo");
@@ -5022,18 +5106,26 @@ mod tests {
     }
 
     #[test]
-    fn a_reported_cost_beats_the_estimate_even_when_it_is_zero() {
-        let free = MizanTurnUsage {
+    fn a_reported_zero_is_believed_only_for_a_model_that_is_free() {
+        let zero = MizanTurnUsage {
             cost_usd: Some(0.0),
             ..Default::default()
         };
         assert_eq!(
-            TurnCost::resolve(Some(&free), 0.02),
+            TurnCost::resolve(Some(&zero), 0.0),
             TurnCost {
                 usd: 0.0,
                 estimated: false
             },
             "a free model really costs nothing"
+        );
+        assert_eq!(
+            TurnCost::resolve(Some(&zero), 0.02),
+            TurnCost {
+                usd: 0.02,
+                estimated: true
+            },
+            "a priced model did not run for nothing, so the zero is a missing figure"
         );
         assert_eq!(
             TurnCost::resolve(None, 0.02),

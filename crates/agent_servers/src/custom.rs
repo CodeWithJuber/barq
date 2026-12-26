@@ -22,6 +22,8 @@ pub const BARQ_DAEMON_ID: &str = "barq-daemon";
 
 /// ACP config option id the Barq daemon uses for its permission mode.
 const BARQ_MODE_CONFIG_ID: &str = "mode";
+/// ACP config option id the Barq daemon uses for its model.
+const BARQ_MODEL_CONFIG_ID: &str = "model";
 
 /// Barq's permission mode has one source of truth, `barq.mizan_default_mode`. Zed remembers the
 /// last-picked composer mode per agent, which let a single "Auto" pick become every new thread's
@@ -30,12 +32,19 @@ fn is_barq_mode_memory(agent_id: &str, config_id: &str) -> bool {
     agent_id == BARQ_DAEMON_ID && config_id == BARQ_MODE_CONFIG_ID
 }
 
-pub(crate) fn without_barq_mode_memory(
+/// The remembered model is dropped as well while `barq.mizan_default_model` is set: Zed applies
+/// what it remembers after the daemon has opened the thread, so the old pick would win.
+pub(crate) fn without_barq_memory(
     agent_id: &str,
     mut options: HashMap<String, settings::AgentConfigOptionValue>,
+    cx: &App,
 ) -> HashMap<String, settings::AgentConfigOptionValue> {
     if agent_id == BARQ_DAEMON_ID {
         options.remove(BARQ_MODE_CONFIG_ID);
+        if project::agent_server_store::barq_daemon_env(cx).contains_key("BARQ_MIZAN_DEFAULT_MODEL")
+        {
+            options.remove(BARQ_MODEL_CONFIG_ID);
+        }
     }
     options
 }
@@ -251,7 +260,7 @@ impl AgentServer for CustomAgentServer {
                 .unwrap_or_default()
         });
         let default_config_options =
-            without_barq_mode_memory(agent_id.0.as_ref(), default_config_options);
+            without_barq_memory(agent_id.0.as_ref(), default_config_options, cx);
 
         if is_registry_agent {
             if let Some(registry_store) = project::AgentRegistryStore::try_global(cx) {
@@ -470,8 +479,9 @@ mod tests {
         });
     }
 
-    #[test]
-    fn barq_never_remembers_or_applies_a_picked_mode() {
+    #[gpui::test]
+    fn barq_never_remembers_or_applies_a_picked_mode(cx: &mut TestAppContext) {
+        init_test(cx);
         let mut stored = HashMap::default();
         stored.insert(
             "mode".to_string(),
@@ -482,7 +492,7 @@ mod tests {
             settings::AgentConfigOptionValue::ValueId("x".to_string()),
         );
 
-        let cleaned = without_barq_mode_memory(BARQ_DAEMON_ID, stored.clone());
+        let cleaned = cx.update(|cx| without_barq_memory(BARQ_DAEMON_ID, stored.clone(), cx));
         assert!(
             !cleaned.contains_key("mode"),
             "stale persisted Auto must be ignored"
@@ -492,7 +502,7 @@ mod tests {
             "non-mode options are untouched"
         );
 
-        let other_agent = without_barq_mode_memory("claude-acp", stored);
+        let other_agent = cx.update(|cx| without_barq_memory("claude-acp", stored, cx));
         assert!(
             other_agent.contains_key("mode"),
             "other agents keep their remembered mode"
@@ -501,5 +511,34 @@ mod tests {
         assert!(is_barq_mode_memory(BARQ_DAEMON_ID, "mode"));
         assert!(!is_barq_mode_memory(BARQ_DAEMON_ID, "model"));
         assert!(!is_barq_mode_memory("claude-acp", "mode"));
+    }
+
+    #[gpui::test]
+    fn a_configured_default_model_beats_the_model_last_picked(cx: &mut TestAppContext) {
+        use gpui::UpdateGlobal as _;
+        init_test(cx);
+        let stored = HashMap::from_iter([(
+            "model".to_string(),
+            settings::AgentConfigOptionValue::ValueId("last-picked".to_string()),
+        )]);
+        let applied = |agent: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| without_barq_memory(agent, stored.clone(), cx))
+                .contains_key("model")
+        };
+        assert!(
+            applied(BARQ_DAEMON_ID, cx),
+            "no setting: the last pick is kept"
+        );
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.barq.get_or_insert_default().mizan_default_model =
+                        Some("configured".to_string());
+                });
+            });
+        });
+        assert!(!applied(BARQ_DAEMON_ID, cx));
+        assert!(applied("claude-acp", cx), "other agents are untouched");
     }
 }

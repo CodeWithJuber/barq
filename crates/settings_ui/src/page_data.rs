@@ -144,6 +144,42 @@ fn barq_mizan_page() -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Mizan Default Model",
+                description: "Model id every new thread starts on. Leave empty to start on the last model you picked in the panel, or the server's default. An id the server does not list is ignored. Takes effect on the next new thread.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.mizan_default_model"),
+                    pick: |settings_content| {
+                        settings_content.barq.as_ref()?.mizan_default_model.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .barq
+                            .get_or_insert_default()
+                            .mizan_default_model = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    placeholder: Some("mistralai/mistral-5-nano"),
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Mizan Cost",
+                description: "Show what each turn and session cost under the panel's message box. Budget caps and meters are not affected.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("barq.mizan_show_cost"),
+                    pick: |settings_content| settings_content.barq.as_ref()?.mizan_show_cost.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.barq.get_or_insert_default().mizan_show_cost = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
             SettingsPageItem::SectionHeader("Budget"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Task Budget (USD)",

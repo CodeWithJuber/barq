@@ -405,6 +405,11 @@ pub struct CockpitState {
     pub mizan_server_url: String,
     #[serde(default = "default_mizan_mode")]
     pub mizan_mode: String,
+    /// Name of the model of the Mizan thread used last, in any window.
+    #[serde(default)]
+    pub mizan_model: Option<String>,
+    #[serde(default = "default_true")]
+    pub mizan_show_cost: bool,
     #[serde(default)]
     pub keychain_status: Option<String>,
     #[serde(default)]
@@ -453,6 +458,8 @@ impl Default for CockpitState {
             mizan_version: None,
             mizan_server_url: default_mizan_server_url(),
             mizan_mode: default_mizan_mode(),
+            mizan_model: None,
+            mizan_show_cost: true,
             keychain_status: None,
             mizan_health_status: None,
             checkpoints: Vec::new(),
@@ -1176,10 +1183,11 @@ impl Render for BarqCockpitView {
                                             .clone()
                                             .or_else(|| std::env::current_dir().ok())
                                             .unwrap_or_else(|| PathBuf::from("."));
+                                        let caps = crate::cockpit_state(cx).budget_caps;
                                         Self::spawn_daemon_task(
                                             cx,
                                             move |client| async move {
-                                                client.fetch_cockpit_snapshot(&repo_root).await
+                                                client.fetch_cockpit_snapshot(&repo_root, caps).await
                                             },
                                             |view, fetched| match fetched {
                                                 Ok(snapshot) => {
@@ -1302,8 +1310,13 @@ impl Render for BarqCockpitView {
                                         div()
                                             .text_color(rgb(0x14b8a6))
                                             .child(format!(
-                                                "Mizan AI: {} (mode: {})",
-                                                self.state.mizan_server_url, self.state.mizan_mode
+                                                "Mizan AI: {} (mode: {}, last model: {})",
+                                                self.state.mizan_server_url,
+                                                self.state.mizan_mode,
+                                                self.state
+                                                    .mizan_model
+                                                    .as_deref()
+                                                    .unwrap_or("none yet")
                                             )),
                                     )
                                     .child(div().text_color(rgb(0x8b949e)).child(format!(

@@ -528,6 +528,7 @@ fn apply_mizan_env_overrides(
     enabled_raw: Option<&str>,
     server_url_raw: Option<&str>,
     default_mode_raw: Option<&str>,
+    default_model_raw: Option<&str>,
 ) {
     if let Some(raw) = enabled_raw {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -546,6 +547,12 @@ fn apply_mizan_env_overrides(
         && let Some(mode) = barq_bridge::MizanMode::parse_mode_id(raw)
     {
         config.mizan.default_mode = mode;
+    }
+    if let Some(model) = default_model_raw
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        config.mizan.default_model = Some(model.to_string());
     }
 }
 
@@ -627,6 +634,7 @@ fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
         std::env::var("BARQ_MIZAN_ENABLED").ok().as_deref(),
         std::env::var("BARQ_MIZAN_SERVER_URL").ok().as_deref(),
         std::env::var("BARQ_MIZAN_DEFAULT_MODE").ok().as_deref(),
+        std::env::var("BARQ_MIZAN_DEFAULT_MODEL").ok().as_deref(),
     );
     apply_budget_env_overrides(
         &mut config,
@@ -1258,21 +1266,40 @@ mod tests {
             Some("false"),
             Some("https://mizan.example.org"),
             Some("plan"),
+            Some(" prov/model-1 "),
         );
         assert!(!cfg.mizan.enabled);
+        assert_eq!(cfg.mizan.default_model.as_deref(), Some("prov/model-1"));
         assert_eq!(
             cfg.mizan.server_url.as_deref(),
             Some("https://mizan.example.org")
         );
         assert_eq!(cfg.mizan.default_mode, barq_bridge::MizanMode::Plan);
 
-        apply_mizan_env_overrides(&mut cfg, Some("1"), Some("  "), Some("invalid_mode"));
+        apply_mizan_env_overrides(
+            &mut cfg,
+            Some("1"),
+            Some("  "),
+            Some("invalid_mode"),
+            Some("  "),
+        );
         assert!(cfg.mizan.enabled);
+        assert_eq!(cfg.mizan.default_model.as_deref(), Some("prov/model-1"));
         assert_eq!(
             cfg.mizan.server_url.as_deref(),
             Some("https://mizan.example.org")
         );
         assert_eq!(cfg.mizan.default_mode, barq_bridge::MizanMode::Plan);
+    }
+
+    #[test]
+    fn a_config_file_cannot_pick_the_default_model() {
+        let mut config = BridgeConfig::default_for_repo("/tmp/barq-model-file");
+        config.mizan.default_model = Some("prov/expensive".to_string());
+        let mut json = serde_json::to_value(&config).expect("json");
+        json["mizan"]["default_model"] = "prov/expensive".into();
+        let read: BridgeConfig = serde_json::from_value(json).expect("config");
+        assert_eq!(read.mizan.default_model, None);
     }
 
     #[test]

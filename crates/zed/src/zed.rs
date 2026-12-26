@@ -816,9 +816,11 @@ pub fn sync_barq_settings(cx: &mut App) {
             .as_str()
             .to_string(),
     };
+    let show_cost = pick(user, defaults, |barq| barq.mizan_show_cost).unwrap_or(true);
     let budget_task_usd = pick(user, defaults, |barq| barq.budget_task_usd);
     let budget_daily_usd = pick(user, defaults, |barq| barq.budget_daily_usd);
     let budget_alert_percent = pick(user, defaults, |barq| barq.budget_alert_percent);
+    barq_ui::set_mizan_show_cost(cx, show_cost);
     if barq_ui::sync_mizan_settings(cx, snapshot) {
         barq_ui::refresh_mizan_status(cx);
     }
@@ -828,15 +830,17 @@ pub fn sync_barq_settings(cx: &mut App) {
 }
 
 struct BarqStatusStrip {
+    workspace: WeakEntity<Workspace>,
     _subscription: gpui::Subscription,
 }
 
 impl BarqStatusStrip {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe_global::<barq_ui::BarqUiGlobalState>(|_, cx| {
             cx.notify();
         });
         Self {
+            workspace,
             _subscription: subscription,
         }
     }
@@ -846,6 +850,12 @@ impl gpui::Render for BarqStatusStrip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let summary = barq_ui::cockpit_status_strip_summary(cx);
         let mizan = barq_home::mizan_row(&barq_ui::cockpit_state(cx));
+        // Read from this workspace's own panel: two projects can be on different models.
+        let mizan_model = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<agent_ui::AgentPanel>(cx))
+            .and_then(|panel| panel.read(cx).active_mizan_model(cx));
         let guard_segment = match (summary.guards_blocked, summary.guards_disabled) {
             (0, 0) => String::new(),
             (blocked, 0) => format!(" | Guards: {blocked} BLOCKED"),
@@ -897,7 +907,10 @@ impl gpui::Render for BarqStatusStrip {
                     .on_click(|_event, window, cx| {
                         window.dispatch_action(Box::new(zed_actions::assistant::ToggleFocus), cx);
                     })
-                    .child(format!("Mizan: {}", mizan.headline)),
+                    .child(match &mizan_model {
+                        Some(model) => format!("Mizan: {} · {model}", mizan.headline),
+                        None => format!("Mizan: {}", mizan.headline),
+                    }),
             )
             .child(
                 div()
@@ -1259,7 +1272,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
         let merge_conflict_indicator =
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
-        let barq_status_strip = cx.new(BarqStatusStrip::new);
+        let barq_status_strip = cx.new(|cx| BarqStatusStrip::new(workspace.weak_handle(), cx));
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_left_item(barq_status_strip, window, cx);
             status_bar.add_left_item(search_button, window, cx);

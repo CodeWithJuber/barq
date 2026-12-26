@@ -6163,7 +6163,9 @@ impl ThreadView {
 
     fn render_token_usage(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let thread = self.thread.read(cx);
-        let cost_label = thread.cost().map(|cost| {
+        let hide_cost = self.agent_id.as_ref() == agent_servers::BARQ_DAEMON_ID
+            && !barq_ui::mizan_show_cost(cx);
+        let cost_label = thread.cost().filter(|_| !hide_cost).map(|cost| {
             // Barq's agent marks estimates and sends the latest turn in the cost's `_meta`.
             let flag = |key: &str| {
                 cost.meta

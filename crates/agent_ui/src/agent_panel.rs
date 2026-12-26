@@ -41,6 +41,7 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+use crate::config_options::ConfigOptionsView;
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
@@ -1301,6 +1302,7 @@ pub struct AgentPanel {
     _thread_view_subscription: Option<Subscription>,
     _active_thread_focus_subscription: Option<Subscription>,
     _base_view_observation: Option<Subscription>,
+    _model_observation: Option<Subscription>,
     _draft_editor_observation: Option<Subscription>,
     _active_draft_reclaim_observation: Option<Subscription>,
     _thread_metadata_store_subscription: Subscription,
@@ -1690,6 +1692,8 @@ impl AgentPanel {
 
         let _settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
             this.cleanup_retained_threads(cx);
+            // The dock caches this view, so settings that change what it draws need a redraw.
+            cx.notify();
         });
 
         cx.on_release(|this, cx| {
@@ -1730,6 +1734,7 @@ impl AgentPanel {
             _active_thread_focus_subscription: None,
             new_user_onboarding_upsell_dismissed: AtomicBool::new(OnboardingUpsell::dismissed(cx)),
             _base_view_observation: None,
+            _model_observation: None,
             _draft_editor_observation: None,
             _active_draft_reclaim_observation: None,
             _thread_metadata_store_subscription,
@@ -4498,6 +4503,7 @@ impl AgentPanel {
                     this._thread_view_subscription =
                         Self::subscribe_to_active_thread_view(&server_view, window, cx);
                     this.observe_active_draft_for_empty_editor(&server_view, cx);
+                    this.observe_active_mizan_model(cx);
                     cx.emit(AgentPanelEvent::ActiveViewChanged);
                     this.serialize(cx);
                     cx.notify();
@@ -4529,7 +4535,41 @@ impl AgentPanel {
                 None
             }
         };
+        self.observe_active_mizan_model(cx);
         self.serialize(cx);
+    }
+
+    /// The options of the thread in front, when it is a Mizan thread.
+    fn active_mizan_options(&self, cx: &App) -> Option<Entity<ConfigOptionsView>> {
+        let thread_view = self.active_thread_view(cx)?;
+        let thread_view = thread_view.read(cx);
+        (thread_view.agent_id.as_ref() == agent_servers::BARQ_DAEMON_ID)
+            .then(|| thread_view.config_options_view.clone())
+            .flatten()
+    }
+
+    /// Name of the model the thread in front is on, when it is a Mizan thread.
+    pub fn active_mizan_model(&self, cx: &App) -> Option<String> {
+        self.active_mizan_options(cx)?.read(cx).current_model_name()
+    }
+
+    /// Redraws the model name when it is changed inside the thread in front.
+    fn observe_active_mizan_model(&mut self, cx: &mut Context<Self>) {
+        let options = self.active_mizan_options(cx);
+        self._model_observation = options.map(|options| {
+            cx.observe(&options, |this, _, cx| {
+                this.publish_mizan_model(cx);
+                cx.notify();
+            })
+        });
+        self.publish_mizan_model(cx);
+    }
+
+    /// The Cockpit is one window for the whole app, so it gets the model used last.
+    fn publish_mizan_model(&self, cx: &mut Context<Self>) {
+        if let Some(model) = self.active_mizan_model(cx) {
+            barq_ui::set_mizan_model(cx, model);
+        }
     }
 
     fn visible_surface(&self) -> VisibleSurface<'_> {
@@ -6448,7 +6488,18 @@ impl AgentPanel {
                         .child(match empty_thread_title {
                             Some(title) => title,
                             None => self.render_title_view(window, cx),
-                        }),
+                        })
+                        .when_some(
+                            self.active_mizan_model(cx).filter(|_| !showing_terminal),
+                            |this, model| {
+                                this.child(
+                                    Label::new(model)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                )
+                            },
+                        ),
                 )
                 .child(
                     h_flex()

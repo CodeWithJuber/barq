@@ -188,7 +188,18 @@ pub fn open_cockpit_window(cx: &mut gpui::App) {
     let options = barq_window_options("Barq Cockpit", 840.0, 640.0, cx);
     let open_task = cx.open_window(options, move |window, cx| {
         window.set_window_title("Barq Cockpit");
-        cx.new(|_| BarqCockpitView::new(cockpit_state))
+        cx.new(|cx| {
+            // The window keeps its own copy of the state; the model changes while it is open.
+            cx.observe_global::<BarqUiGlobalState>(|view: &mut BarqCockpitView, cx| {
+                let model = &cx.global::<BarqUiGlobalState>().cockpit.mizan_model;
+                if view.state.mizan_model != *model {
+                    view.state.mizan_model = model.clone();
+                    cx.notify();
+                }
+            })
+            .detach();
+            BarqCockpitView::new(cockpit_state)
+        })
     });
 
     cx.spawn(async move |cx| match open_task.await {
@@ -358,6 +369,28 @@ pub fn sync_mizan_settings(cx: &mut gpui::App, settings: MizanSettingsSnapshot) 
         state.cockpit.mizan_health_status = None;
     });
     true
+}
+
+/// Records `barq.mizan_show_cost`. Apart from `sync_mizan_settings` because it changes only what
+/// is drawn: it must not start a new connection probe, which reads the Keychain.
+pub fn set_mizan_show_cost(cx: &mut gpui::App, show: bool) {
+    if mizan_show_cost(cx) != show {
+        update_global_state(cx, |state| state.cockpit.mizan_show_cost = show);
+    }
+}
+
+pub fn mizan_show_cost(cx: &gpui::App) -> bool {
+    cx.try_global::<BarqUiGlobalState>()
+        .is_none_or(|state| state.cockpit.mizan_show_cost)
+}
+
+/// Records the model of the Mizan thread used last, for the Cockpit.
+pub fn set_mizan_model(cx: &mut gpui::App, model: String) {
+    ensure_global_state(cx);
+    let last = &cx.global::<BarqUiGlobalState>().cockpit.mizan_model;
+    if last.as_ref() != Some(&model) {
+        update_global_state(cx, |state| state.cockpit.mizan_model = Some(model));
+    }
 }
 
 /// Newest probe wins: a slow probe for an old URL must not overwrite a newer result.
@@ -636,8 +669,11 @@ pub fn session_cost_label(
     session_estimated: bool,
 ) -> String {
     let amount = |usd: f64, estimated: bool| {
-        let precision = if usd > 0.0 && usd < 0.01 { 4 } else { 2 };
         let mark = if estimated { "~" } else { "" };
+        if usd > 0.0 && usd < 0.0001 {
+            return format!("{mark}<0.0001 {currency}");
+        }
+        let precision = if usd > 0.0 && usd < 0.01 { 4 } else { 2 };
         format!("{mark}{usd:.precision$} {currency}")
     };
     let session = amount(session_usd, session_estimated);
@@ -663,6 +699,14 @@ mod tests {
         // Four digits only below a cent, as before.
         assert_eq!(session_cost_label(0.0205, "USD", None, false), "0.02 USD");
         assert_eq!(session_cost_label(0.0, "USD", None, false), "0.00 USD");
+    }
+
+    #[test]
+    fn a_cost_too_small_to_print_never_reads_as_zero() {
+        assert_eq!(
+            session_cost_label(0.0001, "USD", Some((0.000002, true)), false),
+            "~<0.0001 USD this turn · 0.0001 USD session"
+        );
     }
 
     #[test]
