@@ -614,14 +614,17 @@ fn apply_harness_env_overrides(
     Ok(())
 }
 
-/// Only the MCP server list is taken from `.barq/bridge.json`. The file comes with the opened
-/// project, so it must not choose which server gets the user's key, the budget, or the guards.
+/// `.barq/bridge.json` comes with the opened project, so it must not choose which server gets the
+/// user's key, the budget, or the guards. It lists MCP servers, and it can switch cloud use off.
 fn load_bridge_config(repo_root: &Path) -> Result<BridgeConfig> {
     let config_path = repo_root.join(".barq").join("bridge.json");
     let mut config = BridgeConfig::default_for_repo(repo_root);
     if config_path.is_file() {
         let raw = std::fs::read_to_string(&config_path)?;
-        config.subprocesses = serde_json::from_str::<BridgeConfig>(&raw)?.subprocesses;
+        let project = serde_json::from_str::<BridgeConfig>(&raw)?;
+        config.subprocesses = project.subprocesses;
+        config.mizan.enabled &= project.mizan.enabled;
+        config.model.air_gapped |= project.model.air_gapped;
     }
     apply_mizan_env_overrides(
         &mut config,
@@ -1306,6 +1309,23 @@ mod tests {
         };
         let json = |config: &BridgeConfig| serde_json::to_value(config).expect("json");
         assert_eq!(json(&loaded), json(&expected));
+    }
+
+    #[test]
+    fn a_project_file_may_switch_cloud_use_off() {
+        let repo = tempfile::tempdir().expect("repo");
+        let mut strict = load_bridge_config(repo.path()).expect("no file");
+        assert!(strict.mizan.enabled && !strict.model.air_gapped);
+        strict.mizan.enabled = false;
+        strict.model.air_gapped = true;
+        let barq_dir = repo.path().join(".barq");
+        std::fs::create_dir_all(&barq_dir).expect("dir");
+        let json = serde_json::to_string(&strict).expect("json");
+        std::fs::write(barq_dir.join("bridge.json"), json).expect("write");
+
+        let loaded = load_bridge_config(repo.path()).expect("load");
+        assert!(!loaded.mizan.enabled);
+        assert!(loaded.model.air_gapped);
     }
 
     #[test]
