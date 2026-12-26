@@ -606,25 +606,15 @@ impl AcpServer {
                 }
             },
             "session/delete" => match serde_json::from_value::<acp::DeleteSessionRequest>(params) {
-                Ok(request) => {
-                    let session_key = request.session_id.0.as_ref();
-                    self.sessions.remove(session_key);
-                    self.cancelled_sessions.remove(session_key);
-                    let deleted = self
-                        .thread_store
-                        .as_ref()
-                        .map_or(Ok(()), |store| store.delete(session_key));
-                    match deleted {
-                        Ok(()) => {
-                            write_result(writer, request_id, acp::DeleteSessionResponse::new())
-                                .await
-                        }
-                        Err(error) => {
-                            let message = format!("could not delete the saved thread: {error}");
-                            write_error(writer, request_id, -32603, message).await
-                        }
+                Ok(request) => match self.delete_thread(request.session_id.0.as_ref()) {
+                    Ok(()) => {
+                        write_result(writer, request_id, acp::DeleteSessionResponse::new()).await
                     }
-                }
+                    Err(error) => {
+                        let message = format!("could not delete the saved thread: {error}");
+                        write_error(writer, request_id, -32603, message).await
+                    }
+                },
                 Err(error) => {
                     write_error(
                         writer,
@@ -998,13 +988,17 @@ impl AcpServer {
         }
     }
 
-    /// The store, unless this repo's memory switch is off.
+    /// The store, unless this repo's memory switch is off. A switch that cannot be read counts as
+    /// off: writing down what the owner may have asked not to keep cannot be undone.
     fn store_for(&self, cwd: &Path) -> Option<&ThreadStore> {
         let store = self.thread_store.as_ref()?;
-        BarqMemory::for_repo(cwd)
-            .is_memory_enabled()
-            .unwrap_or(true)
-            .then_some(store)
+        match BarqMemory::for_repo(cwd).is_memory_enabled() {
+            Ok(enabled) => enabled.then_some(store),
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the memory switch: this thread is not saved");
+                None
+            }
+        }
     }
 
     /// Keeps one message of a thread, and the thread's state with it. A failure is logged and
@@ -1071,6 +1065,29 @@ impl AcpServer {
             write_notification(writer, "session/update", notification).await?;
         }
         Ok(state)
+    }
+
+    /// Removes a thread from memory and from disk. The project's resume snapshot goes too when
+    /// this thread wrote it, or its last prompt would turn up as the next thread's goal.
+    fn delete_thread(&mut self, session_key: &str) -> Result<(), BridgeError> {
+        self.cancelled_sessions.remove(session_key);
+        let live = self.sessions.remove(session_key).map(|session| session.cwd);
+        let Some(store) = self.thread_store.as_ref() else {
+            return Ok(());
+        };
+        let cwd = match live {
+            Some(cwd) => Some(cwd),
+            None => store.load(session_key)?.map(|thread| thread.cwd),
+        };
+        if let Some(cwd) = cwd {
+            let snapshot = SessionSnapshotStore::for_repo(cwd);
+            if let Ok(Some(saved)) = snapshot.load()
+                && saved.session_id == session_key
+            {
+                snapshot.clear()?;
+            }
+        }
+        Ok(store.delete(session_key)?)
     }
 
     fn saved_sessions(&self, cwd: Option<&Path>) -> Vec<acp::SessionInfo> {
@@ -4766,6 +4783,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nothing_is_saved_when_the_memory_switch_cannot_be_read() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let switch = BarqMemory::for_repo(repo.path()).control_config_path();
+        std::fs::create_dir_all(switch.parent().expect("parent")).expect("dir");
+        std::fs::write(&switch, "{ not json").expect("damaged switch");
+        let mut server =
+            mizan_server_for(repo.path(), "http://127.0.0.1:9").with_thread_store(data.path());
+        let (session, _) = new_session(&mut server, repo.path()).await;
+        let params = prompt_params(&session, "/budget-status");
+        rpc_output(&mut server, 3, "session/prompt", params).await;
+        let saved = ThreadStore::in_data_dir(data.path()).load(&session);
+        assert_eq!(saved.expect("load"), None);
+    }
+
+    #[tokio::test]
+    async fn a_thread_deleted_while_its_turn_is_running_does_not_come_back() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let (url, _chats, mock) = mock_mizan_with_models(MODELS_OK).await;
+        let mut server = mizan_server_for(repo.path(), &url)
+            .with_model_fetch()
+            .with_thread_store(data.path());
+        let (session, _) = new_session(&mut server, repo.path()).await;
+        // Both requests are waiting before the turn starts, so the delete arrives during it.
+        let delete = serde_json::json!(acp::DeleteSessionRequest::new(session.clone()));
+        let requests = [
+            ("session/prompt", prompt_params(&session, "hello")),
+            ("session/delete", delete),
+        ]
+        .into_iter()
+        .zip(3..)
+        .map(|((method, params), id)| {
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+                .to_string()
+                + "\n"
+        })
+        .collect::<String>();
+        let mut out = Vec::new();
+        server
+            .serve(BufReader::new(requests.as_bytes()), &mut out)
+            .await
+            .expect("serve");
+        mock.await.expect("mock mizan done");
+        let out = String::from_utf8(out).expect("utf8");
+        assert!(
+            out.contains("\"id\":4") && !out.contains("\"error\""),
+            "{out}"
+        );
+        let saved = ThreadStore::in_data_dir(data.path()).load(&session);
+        assert_eq!(saved.expect("load"), None);
+    }
+
+    #[tokio::test]
     async fn a_deleted_thread_is_gone_from_the_list_and_from_the_disk() {
         let repo = TempDir::new().expect("repo");
         let data = TempDir::new().expect("data");
@@ -4791,9 +4862,25 @@ mod tests {
         assert_eq!(listed[0]["title"], "/budget-status");
         assert_eq!(listed[0]["cwd"], serde_json::json!(repo.path()));
 
+        // The project's resume snapshot holds the last prompt of the thread that wrote it.
+        let snapshots = SessionSnapshotStore::for_repo(repo.path());
+        let mut other = PersistedTaskSession::new("another-thread", "ask");
+        other.active_goal = Some("keep me".to_string());
+        snapshots.save(&other).expect("snapshot");
+        let (unrelated, _) = new_session(&mut server, repo.path()).await;
+        let params = serde_json::json!(acp::DeleteSessionRequest::new(unrelated));
+        rpc(&mut server, 8, "session/delete", params).await;
+        assert_eq!(snapshots.load().expect("load"), Some(other));
+        let own = PersistedTaskSession::new(session.clone(), "ask");
+        snapshots.save(&own).expect("snapshot");
+
+        // A daemon that never opened the thread must find its project in the saved file.
+        let mut server =
+            mizan_server_for(data.path(), "http://127.0.0.1:9").with_thread_store(data.path());
         let params = serde_json::json!(acp::DeleteSessionRequest::new(session.clone()));
         let deleted = rpc(&mut server, 6, "session/delete", params).await;
         assert!(deleted["error"].is_null(), "{deleted}");
+        assert_eq!(snapshots.load().expect("load"), None);
         let list = rpc(&mut server, 7, "session/list", serde_json::json!({})).await;
         assert_eq!(list["result"]["sessions"], serde_json::json!([]));
         let saved = ThreadStore::in_data_dir(data.path()).load(&session);

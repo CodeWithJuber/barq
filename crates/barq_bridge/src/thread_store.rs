@@ -110,7 +110,13 @@ impl ThreadStore {
         let Some(path) = self.path(session_id) else {
             return Ok(());
         };
-        let text = if contains_secret(text) {
+        // In JSON-escaped output the `n` of a literal `\n` runs into a key that starts the next
+        // line, and the scanner then sees no word boundary before it.
+        let unescaped = text
+            .replace(r"\n", "\n")
+            .replace(r"\r", "\r")
+            .replace(r"\t", "\t");
+        let text = if contains_secret(text) || contains_secret(&unescaped) {
             SECRET_NOTICE
         } else {
             text
@@ -297,11 +303,16 @@ mod tests {
         let id = new_session_id();
         // Built here so that no key-shaped text sits in the source.
         let secret = format!("sk-{}", "a1b2".repeat(9));
-        store
-            .append_message(&id, Path::new("/w"), Author::User, &format!("use {secret}"))
-            .expect("append");
+        let plain = format!("use {secret}");
+        let escaped = format!(r#"{{"output":"ok\n{secret}"}}"#);
+        for text in [plain, escaped] {
+            store
+                .append_message(&id, Path::new("/w"), Author::User, &text)
+                .expect("append");
+        }
         let thread = store.load(&id).expect("load").expect("saved");
-        assert_eq!(thread.messages, [(Author::User, SECRET_NOTICE.to_string())]);
+        let notice = (Author::User, SECRET_NOTICE.to_string());
+        assert_eq!(thread.messages, [notice.clone(), notice]);
         let file = store.path(&id).expect("path");
         assert!(file.starts_with(data.path()));
         assert!(!fs::read_to_string(file).expect("raw").contains(&secret));
