@@ -177,6 +177,57 @@ pub struct MizanModelChoices {
     pub models: Vec<MizanModelChoice>,
 }
 
+impl MizanModelChoices {
+    /// Per-million USD `(input, output)` of the picked model, or of the server's default when
+    /// none is picked. `None` unless the server gave both prices: an unpriced model is never
+    /// priced from a local table here.
+    pub fn rates(&self, picked: Option<&str>) -> Option<(f64, f64)> {
+        let id = picked.unwrap_or(&self.default);
+        let model = self.models.iter().find(|model| model.id == id)?;
+        let valid = |price: Option<f64>| price.filter(|usd| usd.is_finite() && *usd >= 0.0);
+        Some((
+            valid(model.input_per_million)?,
+            valid(model.output_per_million)?,
+        ))
+    }
+}
+
+/// What a finished Mizan turn says about itself. A field the server did not send stays `None`;
+/// nothing here is filled in from a local guess.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MizanTurnUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// Only a finite, non-negative figure is believed: the spend ledger rejects anything else,
+    /// and a bad number must fall back to the estimate rather than drop the charge.
+    pub cost_usd: Option<f64>,
+    /// Mizan's own word that `cost_usd` is its guess and not a bill.
+    pub cost_estimated: bool,
+}
+
+impl MizanTurnUsage {
+    /// Reads usage from a final frame, from its `usage` object or from the frame itself.
+    fn from_frame(frame: &serde_json::Value) -> Option<Self> {
+        let field = |key: &str| {
+            frame
+                .get("usage")
+                .and_then(|usage| usage.get(key))
+                .or_else(|| frame.get(key))
+        };
+        let usage = Self {
+            input_tokens: field("input_tokens").and_then(serde_json::Value::as_u64),
+            output_tokens: field("output_tokens").and_then(serde_json::Value::as_u64),
+            cost_usd: field("cost_usd")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|usd| usd.is_finite() && *usd >= 0.0),
+            cost_estimated: field("cost_estimated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        };
+        (usage != Self::default()).then_some(usage)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MizanApprovalDecision {
     pub approval_id: String,
@@ -277,6 +328,7 @@ pub enum MizanSseEvent {
         stop_reason: Option<String>,
         final_text: Option<String>,
         attestation: MizanAttestation,
+        usage: Option<MizanTurnUsage>,
     },
     Error {
         message: String,
@@ -949,6 +1001,7 @@ fn parse_sse_frame(raw_frame: &str) -> Result<Option<MizanSseEvent>, MizanError>
             stop_reason: Some("end_turn".to_string()),
             final_text: None,
             attestation: MizanAttestation::default(),
+            usage: None,
         }));
     }
 
@@ -1143,10 +1196,20 @@ fn parse_sse_frame(raw_frame: &str) -> Result<Option<MizanSseEvent>, MizanError>
                 .and_then(|val| val.as_str())
                 .filter(|text| !text.is_empty())
                 .map(str::to_string);
+            // Names only, never values: this is how a live run shows which fields Mizan sends.
+            tracing::debug!(
+                keys = ?value.as_object().map(|frame| frame.keys().collect::<Vec<_>>()),
+                usage_keys = ?value
+                    .get("usage")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|usage| usage.keys().collect::<Vec<_>>()),
+                "Mizan final frame fields"
+            );
             Ok(Some(MizanSseEvent::Done {
                 stop_reason,
                 final_text,
                 attestation,
+                usage: MizanTurnUsage::from_frame(&value),
             }))
         }
         "error" => {
@@ -1567,6 +1630,7 @@ mod tests {
                 stop_reason,
                 final_text,
                 attestation,
+                ..
             } => {
                 assert_eq!(stop_reason.as_deref(), Some("stop"));
                 assert_eq!(final_text.as_deref(), Some("Salam"));
@@ -1577,6 +1641,127 @@ mod tests {
                 assert_eq!(receipt.status.as_deref(), Some("done"));
             }
             other => panic!("expected chat_complete done, got {other:?}"),
+        }
+    }
+
+    fn priced_model(id: &str, input: Option<f64>, output: Option<f64>) -> MizanModelChoice {
+        MizanModelChoice {
+            id: id.to_string(),
+            name: id.to_string(),
+            provider_name: String::new(),
+            input_per_million: input,
+            output_per_million: output,
+            default: false,
+        }
+    }
+
+    #[test]
+    fn rates_come_from_the_picked_model_else_the_servers_default_and_never_from_a_guess() {
+        let choices = MizanModelChoices {
+            default: "d".to_string(),
+            models: vec![
+                priced_model("d", Some(1.5), Some(6.0)),
+                priced_model("p", Some(0.1), Some(0.4)),
+                priced_model("half", Some(1.0), None),
+                priced_model("negative", Some(-1.0), Some(2.0)),
+                priced_model("free", Some(0.0), Some(0.0)),
+            ],
+        };
+        assert_eq!(
+            choices.rates(None),
+            Some((1.5, 6.0)),
+            "no pick means the default"
+        );
+        assert_eq!(choices.rates(Some("p")), Some((0.1, 0.4)));
+        assert_eq!(
+            choices.rates(Some("free")),
+            Some((0.0, 0.0)),
+            "free is a price"
+        );
+        assert_eq!(
+            choices.rates(Some("half")),
+            None,
+            "one price is not a price"
+        );
+        assert_eq!(choices.rates(Some("negative")), None);
+        assert_eq!(
+            choices.rates(Some("gone")),
+            None,
+            "an unlisted model is unpriced"
+        );
+    }
+
+    fn done_usage(frame: &str) -> Option<MizanTurnUsage> {
+        let raw = format!("event: done\ndata: {frame}\n\n");
+        match parse_sse_frame(&raw).expect("parses").expect("an event") {
+            MizanSseEvent::Done { usage, .. } => usage,
+            other => panic!("expected done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_done_frame_with_top_level_usage_reports_it() {
+        let usage = done_usage(
+            r#"{"stop_reason":"end_turn","input_tokens":120,"output_tokens":30,"cost_usd":0.0042}"#,
+        )
+        .expect("usage");
+        assert_eq!(
+            usage,
+            MizanTurnUsage {
+                input_tokens: Some(120),
+                output_tokens: Some(30),
+                cost_usd: Some(0.0042),
+                cost_estimated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_done_frame_with_a_usage_object_reports_it() {
+        let usage = done_usage(
+            r#"{"finish_reason":"stop","usage":{"input_tokens":7,"output_tokens":3,"cost_usd":0.5}}"#,
+        )
+        .expect("usage");
+        assert_eq!(usage.cost_usd, Some(0.5));
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(7), Some(3))
+        );
+    }
+
+    #[test]
+    fn a_cost_mizan_calls_its_own_estimate_is_kept_as_an_estimate() {
+        let flag = |frame: &str| done_usage(frame).expect("usage").cost_estimated;
+        assert!(flag(
+            r#"{"usage":{"cost_usd":0.0003,"cost_estimated":true}}"#
+        ));
+        assert!(!flag(
+            r#"{"usage":{"cost_usd":0.0003,"cost_estimated":false}}"#
+        ));
+        assert!(!flag(r#"{"usage":{"cost_usd":0.0003}}"#));
+    }
+
+    #[test]
+    fn a_done_frame_that_reports_nothing_leaves_usage_absent() {
+        assert_eq!(done_usage(r#"{"stop_reason":"end_turn"}"#), None);
+        assert_eq!(done_usage(r#"{"usage":{}}"#), None);
+        // A done sent as `[DONE]` carries nothing either.
+        match parse_sse_frame("data: [DONE]\n\n")
+            .expect("parses")
+            .expect("event")
+        {
+            MizanSseEvent::Done { usage, .. } => assert_eq!(usage, None),
+            other => panic!("expected done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cost_that_cannot_be_a_bill_is_dropped_but_the_token_counts_stay() {
+        for bad in ["-0.01", "\"free\"", "null"] {
+            let frame = format!(r#"{{"usage":{{"input_tokens":5,"cost_usd":{bad}}}}}"#);
+            let usage = done_usage(&frame).expect("tokens still reported");
+            assert_eq!(usage.cost_usd, None, "cost {bad} must not be believed");
+            assert_eq!(usage.input_tokens, Some(5));
         }
     }
 
