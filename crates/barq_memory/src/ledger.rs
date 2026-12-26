@@ -1,9 +1,9 @@
+use crate::contains_secret;
 use crate::error::BarqMemoryError;
 use hikmah_kernel::claims::{ActiveConflict, ClaimConflict};
 use hikmah_kernel::ledger::{LedgerHead, MemoryStore, VerifyReport};
 use hikmah_kernel::policy::KernelPolicy;
 use hikmah_kernel::recall::{RecallQuery, RecallResult};
-use hikmah_kernel::secrets::contains_secret;
 use hikmah_kernel::trace::{PrivacyClass, Trace, TraceKind};
 use serde::{Deserialize, Serialize};
 use std::fs;

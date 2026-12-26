@@ -2150,6 +2150,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "zed-reqwest",
 ]
 
