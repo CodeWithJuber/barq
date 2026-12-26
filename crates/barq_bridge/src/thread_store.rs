@@ -110,13 +110,7 @@ impl ThreadStore {
         let Some(path) = self.path(session_id) else {
             return Ok(());
         };
-        // In JSON-escaped output the `n` of a literal `\n` runs into a key that starts the next
-        // line, and the scanner then sees no word boundary before it.
-        let unescaped = text
-            .replace(r"\n", "\n")
-            .replace(r"\r", "\r")
-            .replace(r"\t", "\t");
-        let text = if contains_secret(text) || contains_secret(&unescaped) {
+        let text = if contains_secret(text) {
             SECRET_NOTICE
         } else {
             text

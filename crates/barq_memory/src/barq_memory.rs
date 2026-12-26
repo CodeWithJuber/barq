@@ -7,7 +7,6 @@ pub use error::BarqMemoryError;
 pub use hikmah_kernel::claims::{ActiveConflict, ClaimConflict};
 pub use hikmah_kernel::ledger::{LedgerHead, VerifyReport};
 pub use hikmah_kernel::recall::RecallResult;
-pub use hikmah_kernel::secrets::contains_secret;
 pub use hikmah_kernel::trace::{PrivacyClass, Provenance, Trace, TraceKind, TraceStatus};
 pub use ledger::{ForgeLedgerEntry, ForgeLedgerSnapshot, HikmahLedger};
 pub use session_snapshot::{PersistedTaskSession, PersistedWorkflowStep, SessionSnapshotStore};
@@ -17,6 +16,18 @@ use hikmah_kernel::KernelError;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Whether text looks like it holds a credential. Everything Barq writes down goes through this.
+/// In JSON-escaped text the `n` of a literal `\n` runs into a key that starts the next line, so the
+/// kernel's scanner sees no word boundary before the key; the unescaped text is scanned as well.
+pub fn contains_secret(text: &str) -> bool {
+    use hikmah_kernel::secrets::contains_secret as scan;
+    let unescaped = text
+        .replace(r"\n", "\n")
+        .replace(r"\r", "\r")
+        .replace(r"\t", "\t");
+    scan(text) || scan(&unescaped)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemoryControlConfig {
@@ -392,6 +403,16 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_key_after_an_escaped_newline_is_still_a_secret() {
+        // Built here so that no key-shaped text sits in the source.
+        let key = format!("sk-{}", "a1b2".repeat(9));
+        for escape in [r"\n", r"\r", r"\t"] {
+            assert!(contains_secret(&format!("ok{escape}{key}")), "{escape}");
+        }
+        assert!(!contains_secret(r"C:\new\tools\readme.txt"));
+    }
 
     #[test]
     fn ledger_roundtrip_and_tampering_detection() {

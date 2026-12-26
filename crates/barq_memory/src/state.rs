@@ -1,6 +1,6 @@
+use crate::contains_secret;
 use crate::error::BarqMemoryError;
 use chrono::{DateTime, Utc};
-use hikmah_kernel::secrets::contains_secret;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;

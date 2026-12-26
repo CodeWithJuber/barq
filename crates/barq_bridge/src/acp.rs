@@ -1159,7 +1159,7 @@ impl AcpServer {
                 AcpSessionState::new(self.config.repo_root.clone(), mode),
             );
         }
-        self.persist_session_snapshot(session_key, &self.config.repo_root.clone());
+        self.persist_session_snapshot(session_key);
 
         let notification = acp::SessionNotification::new(
             acp::SessionId::new(session_key.to_string()),
@@ -1338,7 +1338,7 @@ impl AcpServer {
                 status: "running".to_string(),
             },
         );
-        self.persist_session_snapshot(session_key, repo_root);
+        self.persist_session_snapshot(session_key);
 
         if let Some(turn) = &turn_context {
             self.record_workflow_step(
@@ -2728,14 +2728,16 @@ fn truncate_prompt_summary(prompt: &str) -> String {
 }
 
 impl AcpServer {
-    fn persist_session_snapshot(&self, session_key: &str, repo_root: &Path) {
-        let memory = BarqMemory::for_repo(repo_root);
-        if !memory.is_memory_enabled().unwrap_or(true) {
-            return;
-        }
+    /// Written to the session's own project, which is where the next session of that project and
+    /// `delete_thread` look for it.
+    fn persist_session_snapshot(&self, session_key: &str) {
         let Some(session) = self.sessions.get(session_key) else {
             return;
         };
+        let memory = BarqMemory::for_repo(&session.cwd);
+        if !memory.is_memory_enabled().unwrap_or(true) {
+            return;
+        }
         let mut snapshot = PersistedTaskSession::new(session_key, session.mode.as_str());
         snapshot.active_goal = session.active_goal.clone();
         snapshot.plan_summary = session.plan_summary.clone();
@@ -2751,7 +2753,7 @@ impl AcpServer {
                 detail: step.detail.clone(),
             })
             .collect();
-        if let Err(err) = SessionSnapshotStore::for_repo(repo_root).save(&snapshot) {
+        if let Err(err) = SessionSnapshotStore::for_repo(&session.cwd).save(&snapshot) {
             tracing::warn!(%err, "failed persisting session snapshot");
         }
     }
@@ -2846,7 +2848,7 @@ impl AcpServer {
                 tracing::warn!(%err, "failed recording turn provenance trace");
             }
         }
-        self.persist_session_snapshot(session_key, repo_root);
+        self.persist_session_snapshot(session_key);
     }
 }
 
@@ -4307,8 +4309,8 @@ mod tests {
     }
 
     /// A mock Mizan that answers every connection with `sse` and counts how many it saw.
-    /// It stops listening 1.5 s after the last connection, so a turn that must NOT dispatch
-    /// shows up as an extra hit.
+    /// It listens until the test aborts it: an idle limit made tests fail on a loaded machine. A
+    /// turn that must NOT dispatch shows up as an extra hit, counted before the turn returns.
     async fn mock_mizan_answering(
         sse: &'static str,
     ) -> (
@@ -4687,7 +4689,7 @@ mod tests {
 
         let params = prompt_params(&session, "second question");
         let next = rpc_output(&mut after, 4, "session/prompt", params).await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
         let chats = chats.lock().expect("chats");
         assert_eq!(chats[1]["model_override"], "m-cheap");
         assert_eq!(chats[1]["session_id"], chats[0]["session_id"]);
@@ -4724,7 +4726,7 @@ mod tests {
         );
         let params = prompt_params(&session, "again");
         rpc_output(&mut server, 3, "session/prompt", params).await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
         assert!(chats.lock().expect("chats")[0]["model_override"].is_null());
     }
 
@@ -4749,7 +4751,7 @@ mod tests {
         let (session, _) = new_session(&mut server, repo.path()).await;
         let params = prompt_params(&session, "question");
         rpc_output(&mut server, 3, "session/prompt", params).await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
         let out = load_session(&mut server, &session, repo.path()).await;
         assert_eq!(
             replayed(&out),
@@ -4826,7 +4828,7 @@ mod tests {
             .serve(BufReader::new(requests.as_bytes()), &mut out)
             .await
             .expect("serve");
-        mock.await.expect("mock mizan done");
+        mock.abort();
         let out = String::from_utf8(out).expect("utf8");
         assert!(
             out.contains("\"id\":4") && !out.contains("\"error\""),
@@ -4873,6 +4875,18 @@ mod tests {
         assert_eq!(snapshots.load().expect("load"), Some(other));
         let own = PersistedTaskSession::new(session.clone(), "ask");
         snapshots.save(&own).expect("snapshot");
+
+        // A mode change must record in the thread's own project, not the daemon's start folder.
+        let elsewhere = TempDir::new().expect("other project");
+        let (moved, _) = new_session(&mut server, elsewhere.path()).await;
+        let params = serde_json::json!({"sessionId": moved, "modeId": "plan"});
+        rpc(&mut server, 9, "session/set_mode", params).await;
+        assert_eq!(snapshots.load().expect("load"), Some(own));
+        let moved_snapshot = SessionSnapshotStore::for_repo(elsewhere.path()).load();
+        assert_eq!(
+            moved_snapshot.expect("load").expect("saved").session_id,
+            moved
+        );
 
         // A daemon that never opened the thread must find its project in the saved file.
         let mut server =
