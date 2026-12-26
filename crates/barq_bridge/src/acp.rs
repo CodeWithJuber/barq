@@ -4124,10 +4124,7 @@ mod tests {
         let hits = std::sync::Arc::new(AtomicUsize::new(0));
         let hits_srv = hits.clone();
         let task = tokio::spawn(async move {
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_millis(1500), listener.accept())
-                    .await
-            {
+            while let Ok((mut socket, _)) = listener.accept().await {
                 hits_srv.fetch_add(1, Ordering::SeqCst);
                 let _ = read_http_request(&mut socket).await;
                 let _ = socket.write_all(sse.as_bytes()).await;
@@ -4196,7 +4193,7 @@ mod tests {
         // Room for one more estimate would need 2x; give it 1.5x so the second turn must be refused.
         server.budget_breaker.per_task_limit_usd = spent * 1.5;
         let second = send_mizan_prompt(&mut server, "second").await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
         assert!(second.contains("budget_exceeded"), "{second}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
@@ -4243,10 +4240,7 @@ mod tests {
         let chats = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let chats_srv = chats.clone();
         let task = tokio::spawn(async move {
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_millis(1500), listener.accept())
-                    .await
-            {
+            while let Ok((mut socket, _)) = listener.accept().await {
                 let (first_line, _, body) = read_http_request(&mut socket).await;
                 let reply = if first_line.starts_with("GET /api/models") {
                     models_http
@@ -4354,7 +4348,7 @@ mod tests {
         let mut server = mizan_server_for(repo.path(), &url).with_model_fetch();
 
         let (_, options) = new_session(&mut server, repo.path()).await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         let model = option(&options, "model").expect("a model option");
         assert_eq!(
@@ -4393,7 +4387,7 @@ mod tests {
         let loaded: acp::LoadSessionResponse =
             serde_json::from_value(response["result"].clone()).expect("LoadSessionResponse");
         let (_, new_options) = new_session(&mut server, repo.path()).await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         let options = loaded.config_options.unwrap_or_default();
         assert_eq!(options, new_options);
@@ -4433,7 +4427,7 @@ mod tests {
         let mut server = mizan_server_for(repo.path(), &url).with_model_fetch();
 
         let (_, options) = new_session(&mut server, repo.path()).await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         assert!(option(&options, "model").is_none());
         assert!(option(&options, "mode").is_some());
@@ -4460,7 +4454,7 @@ mod tests {
             prompt("back on the default"),
         )
         .await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         let reply: acp::SetSessionConfigOptionResponse =
             serde_json::from_value(picked["result"].clone()).expect("response");
@@ -4484,7 +4478,7 @@ mod tests {
 
         let refused = pick(&mut server, &session, "model", "not-a-model").await;
         let mode_change = pick(&mut server, &session, "mode", "plan").await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         assert_eq!(refused["error"]["code"], -32602, "{refused}");
         let reply: acp::SetSessionConfigOptionResponse =
@@ -4582,7 +4576,7 @@ mod tests {
             mizan_server_for(repo.path(), &url).with_spend_ledger(Some(ledger.clone()));
 
         let out = send_mizan_prompt(&mut server, "first").await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         assert_eq!(server.budget_breaker.task_spent_usd, 0.0042);
         let day = crate::spend_ledger::today();
@@ -4609,7 +4603,7 @@ mod tests {
         let mut server = mizan_server_for(repo.path(), &url);
 
         let out = send_mizan_prompt(&mut server, "first").await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         let charged = server.budget_breaker.task_spent_usd;
         assert!(charged > 0.0042, "{charged}");
@@ -4638,7 +4632,7 @@ mod tests {
             prompt_params(&session, "hi"),
         )
         .await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         let charged = crate::spend_ledger::daily_total(&ledger, &crate::spend_ledger::today())
             .expect("ledger");
@@ -4682,7 +4676,7 @@ mod tests {
             prompt_params(&session, "hi"),
         )
         .await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         let charged = crate::spend_ledger::daily_total(&ledger, &crate::spend_ledger::today())
             .expect("ledger");
@@ -4710,7 +4704,7 @@ mod tests {
             prompt_params(&session, "hi"),
         )
         .await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         assert!(refused.to_string().contains("budget_exceeded"), "{refused}");
         assert!(chats.lock().expect("chats").is_empty(), "nothing was sent");
@@ -4740,7 +4734,7 @@ mod tests {
             prompt_params(&session, "two"),
         )
         .await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
 
         let first = &usage_updates(&first)[0]["cost"];
         let second = &usage_updates(&second)[0]["cost"];
@@ -4770,7 +4764,7 @@ mod tests {
         let mut first = mizan_server_for(repo.path(), &url).with_spend_ledger(Some(ledger.clone()));
 
         send_mizan_prompt(&mut first, "first").await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
         let spent = first.budget_breaker.daily_spent_usd;
         assert!(spent > 0.0);
 
@@ -4799,14 +4793,14 @@ mod tests {
         assert_eq!(b.budget_breaker.daily_spent_usd, 0.0);
 
         send_mizan_prompt(&mut a, "first").await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
         let spent = a.budget_breaker.daily_spent_usd;
         assert!(spent > 0.0);
 
         // Room for 1.5 turns today: only A's charge, seen by B, makes the next estimate not fit.
         b.budget_breaker.daily_limit_usd = spent * 1.5;
         let refused = send_mizan_prompt(&mut b, "second").await;
-        b_mock.await.expect("mock mizan done");
+        b_mock.abort();
         assert!(refused.contains("budget_exceeded"), "{refused}");
         assert_eq!(b_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
@@ -4822,7 +4816,7 @@ mod tests {
         let mut server = mizan_server_for(repo.path(), &url);
 
         send_mizan_prompt(&mut server, "first").await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
         assert!(server.budget_breaker.task_spent_usd > 0.0);
     }
 
@@ -4837,7 +4831,7 @@ mod tests {
         let mut server = mizan_server_for(repo.path(), &url);
 
         send_mizan_prompt(&mut server, "first").await;
-        mock.await.expect("mock mizan done");
+        mock.abort();
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(server.budget_breaker.task_spent_usd, 0.0);
         assert_eq!(server.budget_breaker.turns_recorded, 0);
