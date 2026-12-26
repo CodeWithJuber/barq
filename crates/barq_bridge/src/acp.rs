@@ -132,7 +132,8 @@ impl AcpSessionState {
 }
 
 /// What one finished turn cost: the server's own figure when it gave one, else our estimate.
-/// `estimated` is also set when the server says its figure is a guess.
+/// A figure the server calls a guess stays an estimate and never lowers ours, so a low guess
+/// cannot keep the budget cap from tripping.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TurnCost {
     usd: f64,
@@ -142,9 +143,12 @@ struct TurnCost {
 impl TurnCost {
     fn resolve(usage: Option<&MizanTurnUsage>, estimate_usd: f64) -> Self {
         match usage.and_then(|usage| Some((usage.cost_usd?, usage.cost_estimated))) {
-            Some((usd, estimated)) => Self { usd, estimated },
-            None => Self {
-                usd: estimate_usd,
+            Some((usd, false)) => Self {
+                usd,
+                estimated: false,
+            },
+            guess => Self {
+                usd: guess.map_or(estimate_usd, |(usd, _)| usd.max(estimate_usd)),
                 estimated: true,
             },
         }
@@ -4543,6 +4547,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_guess_from_mizan_never_lowers_the_charge_below_our_own_upper_bound() {
+        let guess = |usd| MizanTurnUsage {
+            cost_usd: Some(usd),
+            cost_estimated: true,
+            ..Default::default()
+        };
+        let charged = |usd| TurnCost::resolve(Some(&guess(usd)), 0.02);
+        let flagged = |usd| TurnCost {
+            usd,
+            estimated: true,
+        };
+        // Seen live: 8 tokens and $0.000002 for a turn whose context alone is thousands.
+        assert_eq!(charged(0.000002), flagged(0.02));
+        assert_eq!(charged(0.0), flagged(0.02));
+        assert_eq!(charged(0.5), flagged(0.5), "a higher guess is kept");
+    }
+
     fn prompt_params(session: &str, text: &str) -> serde_json::Value {
         serde_json::json!(acp::PromptRequest::new(
             session.to_string(),
@@ -4581,7 +4603,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cost_mizan_itself_estimated_is_charged_as_reported_but_shown_as_an_estimate() {
+    async fn a_low_cost_mizan_itself_estimated_is_charged_at_our_bound_and_shown_as_an_estimate() {
         let repo = TempDir::new().expect("repo");
         let (url, _hits, mock) = mock_mizan_answering(MIZAN_DONE_WITH_GUESSED_COST_SSE).await;
         let mut server = mizan_server_for(repo.path(), &url);
@@ -4589,10 +4611,11 @@ mod tests {
         let out = send_mizan_prompt(&mut server, "first").await;
         mock.await.expect("mock mizan done");
 
-        assert_eq!(server.budget_breaker.task_spent_usd, 0.0042);
+        let charged = server.budget_breaker.task_spent_usd;
+        assert!(charged > 0.0042, "{charged}");
         let updates = usage_updates(&out);
         assert_eq!(updates.len(), 1, "{out}");
-        assert_eq!(updates[0]["cost"]["amount"], 0.0042);
+        assert_eq!(updates[0]["cost"]["amount"], charged);
         assert_eq!(updates[0]["cost"]["_meta"]["turn_estimated"], true);
         assert_eq!(updates[0]["cost"]["_meta"]["estimated"], true);
     }
