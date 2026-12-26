@@ -201,6 +201,8 @@ pub struct MizanTurnUsage {
     /// Only a finite, non-negative figure is believed: the spend ledger rejects anything else,
     /// and a bad number must fall back to the estimate rather than drop the charge.
     pub cost_usd: Option<f64>,
+    /// Mizan's own word that `cost_usd` is its guess and not a bill.
+    pub cost_estimated: bool,
 }
 
 impl MizanTurnUsage {
@@ -218,6 +220,9 @@ impl MizanTurnUsage {
             cost_usd: field("cost_usd")
                 .and_then(serde_json::Value::as_f64)
                 .filter(|usd| usd.is_finite() && *usd >= 0.0),
+            cost_estimated: field("cost_estimated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
         };
         (usage != Self::default()).then_some(usage)
     }
@@ -1706,6 +1711,7 @@ mod tests {
                 input_tokens: Some(120),
                 output_tokens: Some(30),
                 cost_usd: Some(0.0042),
+                cost_estimated: false,
             }
         );
     }
@@ -1721,6 +1727,18 @@ mod tests {
             (usage.input_tokens, usage.output_tokens),
             (Some(7), Some(3))
         );
+    }
+
+    #[test]
+    fn a_cost_mizan_calls_its_own_estimate_is_kept_as_an_estimate() {
+        let flag = |frame: &str| done_usage(frame).expect("usage").cost_estimated;
+        assert!(flag(
+            r#"{"usage":{"cost_usd":0.0003,"cost_estimated":true}}"#
+        ));
+        assert!(!flag(
+            r#"{"usage":{"cost_usd":0.0003,"cost_estimated":false}}"#
+        ));
+        assert!(!flag(r#"{"usage":{"cost_usd":0.0003}}"#));
     }
 
     #[test]

@@ -131,7 +131,8 @@ impl AcpSessionState {
     }
 }
 
-/// What one finished turn cost: the server's own figure when it gave one, else an estimate.
+/// What one finished turn cost: the server's own figure when it gave one, else our estimate.
+/// `estimated` is also set when the server says its figure is a guess.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TurnCost {
     usd: f64,
@@ -139,12 +140,9 @@ struct TurnCost {
 }
 
 impl TurnCost {
-    fn resolve(reported_usd: Option<f64>, estimate_usd: f64) -> Self {
-        match reported_usd {
-            Some(usd) => Self {
-                usd,
-                estimated: false,
-            },
+    fn resolve(usage: Option<&MizanTurnUsage>, estimate_usd: f64) -> Self {
+        match usage.and_then(|usage| Some((usage.cost_usd?, usage.cost_estimated))) {
+            Some((usd, estimated)) => Self { usd, estimated },
             None => Self {
                 usd: estimate_usd,
                 estimated: true,
@@ -513,7 +511,7 @@ impl AcpServer {
                         request.cwd
                     };
                     let default_mode = self.config.mizan.default_mode;
-                    self.sessions.entry(session_key).or_insert_with(|| {
+                    self.sessions.entry(session_key.clone()).or_insert_with(|| {
                         let resumed = load_persisted_session_if_enabled(&cwd);
                         let mode = resumed_mode_within_ceiling(resumed.as_ref(), default_mode);
                         let mut state = AcpSessionState::new(cwd.clone(), mode);
@@ -528,7 +526,18 @@ impl AcpServer {
                         }
                         state
                     });
-                    write_result(writer, request_id, acp::LoadSessionResponse::new()).await
+                    let mut response = acp::LoadSessionResponse::new();
+                    if self.config.mizan.enabled {
+                        self.ensure_model_choices().await;
+                        let mode = self
+                            .sessions
+                            .get(&session_key)
+                            .map_or(default_mode, |session| session.mode);
+                        response = response
+                            .modes(mizan_session_mode_state(mode))
+                            .config_options(self.session_config_options(&session_key));
+                    }
+                    write_result(writer, request_id, response).await
                 }
                 Err(error) => {
                     write_error(
@@ -1556,10 +1565,7 @@ impl AcpServer {
                             Some("cancelled") => acp::StopReason::Cancelled,
                             _ => acp::StopReason::EndTurn,
                         };
-                        let cost = TurnCost::resolve(
-                            usage.as_ref().and_then(|usage| usage.cost_usd),
-                            estimate.max_usd,
-                        );
+                        let cost = TurnCost::resolve(usage.as_ref(), estimate.max_usd);
                         self.charge_mizan_turn(cost.usd);
                         self.write_usage_update(
                             writer,
@@ -4368,6 +4374,32 @@ mod tests {
         assert!(option(&options, "mode").is_some(), "the mode option stays");
     }
 
+    #[tokio::test]
+    async fn a_restored_session_offers_the_same_mode_and_model_options_as_a_new_one() {
+        let repo = TempDir::new().expect("repo");
+        let (url, _chats, mock) = mock_mizan_with_models(MODELS_OK).await;
+        let mut server = mizan_server_for(repo.path(), &url).with_model_fetch();
+
+        // The first thing a freshly started daemon hears is a load, not a session/new.
+        let params = serde_json::json!(acp::LoadSessionRequest::new(
+            "restored",
+            repo.path().to_path_buf()
+        ));
+        let response = rpc(&mut server, 1, "session/load", params).await;
+        let loaded: acp::LoadSessionResponse =
+            serde_json::from_value(response["result"].clone()).expect("LoadSessionResponse");
+        let (_, new_options) = new_session(&mut server, repo.path()).await;
+        mock.await.expect("mock mizan done");
+
+        let options = loaded.config_options.unwrap_or_default();
+        assert_eq!(options, new_options);
+        assert_eq!(
+            current_value(option(&options, "model").expect("a model option")),
+            "m-default"
+        );
+        assert!(loaded.modes.is_some(), "the mode state comes back too");
+    }
+
     #[test]
     fn the_default_model_is_listed_even_when_it_is_beyond_the_page_the_server_returned() {
         let page = MizanModelChoices {
@@ -4472,6 +4504,12 @@ mod tests {
         "event: done\ndata: {\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"cost_usd\":0.0042}}\n\n"
     );
 
+    const MIZAN_DONE_WITH_GUESSED_COST_SSE: &str = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "data: {\"delta\":\"ok\"}\n\n",
+        "event: done\ndata: {\"usage\":{\"cost_usd\":0.0042,\"cost_estimated\":true}}\n\n"
+    );
+
     /// The `usage_update` notifications in a daemon's output, in order.
     fn usage_updates(out: &str) -> Vec<serde_json::Value> {
         out.lines()
@@ -4484,8 +4522,12 @@ mod tests {
 
     #[test]
     fn a_reported_cost_beats_the_estimate_even_when_it_is_zero() {
+        let free = MizanTurnUsage {
+            cost_usd: Some(0.0),
+            ..Default::default()
+        };
         assert_eq!(
-            TurnCost::resolve(Some(0.0), 0.02),
+            TurnCost::resolve(Some(&free), 0.02),
             TurnCost {
                 usd: 0.0,
                 estimated: false
@@ -4536,6 +4578,23 @@ mod tests {
         assert_eq!(update["cost"]["_meta"]["turn_usd"], 0.0042);
         assert_eq!(update["used"], 150, "the tokens Mizan reported, summed");
         assert_eq!(update["size"], 0, "no window size was reported");
+    }
+
+    #[tokio::test]
+    async fn a_cost_mizan_itself_estimated_is_charged_as_reported_but_shown_as_an_estimate() {
+        let repo = TempDir::new().expect("repo");
+        let (url, _hits, mock) = mock_mizan_answering(MIZAN_DONE_WITH_GUESSED_COST_SSE).await;
+        let mut server = mizan_server_for(repo.path(), &url);
+
+        let out = send_mizan_prompt(&mut server, "first").await;
+        mock.await.expect("mock mizan done");
+
+        assert_eq!(server.budget_breaker.task_spent_usd, 0.0042);
+        let updates = usage_updates(&out);
+        assert_eq!(updates.len(), 1, "{out}");
+        assert_eq!(updates[0]["cost"]["amount"], 0.0042);
+        assert_eq!(updates[0]["cost"]["_meta"]["turn_estimated"], true);
+        assert_eq!(updates[0]["cost"]["_meta"]["estimated"], true);
     }
 
     #[tokio::test]
