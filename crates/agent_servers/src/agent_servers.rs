@@ -1,4 +1,5 @@
 mod acp;
+mod barq_files;
 mod custom;
 
 #[cfg(any(test, feature = "test-support"))]

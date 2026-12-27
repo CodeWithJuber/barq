@@ -11,7 +11,7 @@ use barq_sandbox::HostFilesystemLocation;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Lines one read returns at most.
 pub const READ_LINES: u32 = 2_000;
@@ -23,19 +23,31 @@ const LISTED_ENTRIES: usize = 500;
 /// less is allowed for, because it never cuts through one of its own `[redacted]` marks.
 const SHORTEST_CUT_TEXT: usize = 900;
 
-/// Off limits to the tools, at any depth: git's own files, and settings that make Barq, the editor
-/// or another agent start programs. They can hold keys too.
-const CLOSED_NAMES: [&str; 6] = [".git", ".barq", ".zed", ".vscode", ".claude", ".mcp.json"];
-/// The app's `private_files` default, and other files that hold keys.
-const SECRET_NAMES: [&str; 6] = [
-    "secrets.yml",
-    "secrets.json",
-    "credentials.json",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
+/// Names starting with a dot that are ordinary project files. Every other one is closed, at any
+/// depth: such files hold keys, or settings that make git, an editor or an agent start programs.
+const OPEN_DOT_NAMES: [&str; 18] = [
+    ".babelrc",
+    ".browserslistrc",
+    ".dockerignore",
+    ".editorconfig",
+    ".eslintrc.json",
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    ".gitkeep",
+    ".htaccess",
+    ".npmignore",
+    ".nvmrc",
+    ".prettierignore",
+    ".prettierrc",
+    ".prettierrc.json",
+    ".python-version",
+    ".tool-versions",
+    ".well-known",
 ];
-const SECRET_PREFIXES: [&str; 4] = [".env", "id_rsa", "id_ed25519", "id_ecdsa"];
+/// Other files that hold keys. The app adds the person's own `private_files` setting.
+const SECRET_NAMES: [&str; 3] = ["secrets.yml", "secrets.json", "credentials.json"];
+const SECRET_PREFIXES: [&str; 4] = ["id_rsa", "id_dsa", "id_ed25519", "id_ecdsa"];
 const SECRET_SUFFIXES: [&str; 6] = [".pem", ".key", ".cert", ".crt", ".p12", ".pfx"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +56,12 @@ pub enum ProjectAction {
     Read { first_line: u32 },
     Write { content: String },
     Edit { old_text: String, new_text: String },
+}
+
+impl ProjectAction {
+    fn changes_a_file(&self) -> bool {
+        matches!(self, Self::Write { .. } | Self::Edit { .. })
+    }
 }
 
 /// A call that passed every check, with the file or folder it is about.
@@ -60,6 +78,10 @@ pub struct ProjectCall {
 }
 
 impl ProjectCall {
+    pub fn changes_a_file(&self) -> bool {
+        self.action.changes_a_file()
+    }
+
     pub fn title(&self) -> String {
         let verb = match self.action {
             ProjectAction::List => "List",
@@ -181,10 +203,7 @@ pub fn plan_call(
             .and_then(Value::as_str)
             .ok_or("'path' is missing or is not text")?,
     };
-    let changes = matches!(
-        action,
-        ProjectAction::Write { .. } | ProjectAction::Edit { .. }
-    );
+    let changes = action.changes_a_file();
     if changes && mode == MizanMode::Plan {
         return Err("nothing is changed in plan mode".to_string());
     }
@@ -256,7 +275,7 @@ fn holds_a_redaction_mark(text: &str) -> bool {
         let rest = &text[start + mark.len()..];
         rest.strip_prefix(':')
             .map_or(rest, |kind| {
-                kind.trim_start_matches(|c: char| c.is_ascii_lowercase() || c == '_')
+                kind.trim_start_matches(|c: char| !c.is_whitespace() && c != ']')
             })
             .starts_with(']')
     })
@@ -265,23 +284,31 @@ fn holds_a_redaction_mark(text: &str) -> bool {
 /// Where the path really is: relative to the project, and in full. The errors name only what was
 /// asked for, because they go to the server.
 fn place(root: &Path, requested: &str, changes: bool) -> Result<(PathBuf, PathBuf), String> {
+    let asked = Path::new(requested);
+    if asked
+        .components()
+        .any(|part| matches!(part, Component::RootDir | Component::Prefix(_)))
+    {
+        return Err("'path' must be relative to the project folder".to_string());
+    }
+    let closed =
+        || format!("'{requested}' is closed to tools: it can hold keys or make programs run");
+    // The name asked for counts too: `.zed` may be a link to a folder with an ordinary name.
+    if has_closed_part(asked) {
+        return Err(closed());
+    }
     let capture = match changes {
         true => HostFilesystemLocation::capture_write,
         false => HostFilesystemLocation::capture,
     };
-    let location = capture(root, Path::new(requested))
+    let location = capture(root, asked)
         .map_err(|_| format!("'{requested}' is outside the project or not open to tools"))?;
     let relative = location
         .canonical_path()
         .strip_prefix(location.canonical_workspace())
         .map_err(|_| format!("'{requested}' is outside the project"))?;
-    if relative
-        .components()
-        .any(|part| is_closed(&part.as_os_str().to_string_lossy()))
-    {
-        return Err(format!(
-            "'{requested}' is closed to tools: it can hold keys or make programs run"
-        ));
+    if has_closed_part(relative) {
+        return Err(closed());
     }
     Ok((
         relative.to_path_buf(),
@@ -289,12 +316,29 @@ fn place(root: &Path, requested: &str, changes: bool) -> Result<(PathBuf, PathBu
     ))
 }
 
+fn has_closed_part(path: &Path) -> bool {
+    path.components().any(|part| match part {
+        Component::Normal(name) => is_closed(&name.to_string_lossy()),
+        _ => false,
+    })
+}
+
 fn is_closed(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    CLOSED_NAMES.contains(&name.as_str())
+    (name.starts_with('.') && !OPEN_DOT_NAMES.contains(&name.as_str()))
+        || hides_its_real_name(&name)
         || SECRET_NAMES.contains(&name.as_str())
         || SECRET_PREFIXES.iter().any(|start| name.starts_with(start))
         || SECRET_SUFFIXES.iter().any(|end| name.ends_with(end))
+}
+
+/// Characters that do not show, and spellings Windows reads as another name (`x.pem.`, `x.pem::$DATA`).
+fn hides_its_real_name(name: &str) -> bool {
+    let unseen = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    name.contains(unseen) || (cfg!(windows) && (name.contains(':') || name.ends_with(['.', ' '])))
 }
 
 /// The app answers a read of a missing file with empty text, so that is told apart here.
@@ -442,34 +486,98 @@ mod tests {
         );
     }
 
-    #[test]
-    fn paths_that_leave_the_project_hold_keys_or_start_programs_are_refused() {
-        let repo = TempDir::new().expect("repo");
-        let root = repo.path();
-        for file in [".env", "deploy.pem", ".barq/contract.yaml"] {
-            fs::create_dir_all(root.join(file).parent().expect("parent")).expect("dir");
-            fs::write(root.join(file), "x").expect("write");
+    fn put(root: &Path, path: &str) {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+        fs::write(file, "x").expect("write");
+    }
+
+    /// Every file is there, so only the rule itself can refuse it.
+    fn assert_refused(root: &Path, path: &str, why: &str) {
+        let read = plan(root, "read_file", json!({"path": path}));
+        for (does, call) in [("write", write(root, path, "x")), ("read", read)] {
+            let reason = call.expect_err(&format!("{does} {path}"));
+            assert!(reason.contains(why), "{does} {path}: {reason}");
         }
+    }
+
+    #[test]
+    fn a_path_that_leaves_the_project_is_refused() {
+        let place = TempDir::new().expect("dir");
+        put(place.path(), "out.txt");
+        put(place.path(), "shop/a/b.txt");
+        let root = place.path().join("shop");
+        for path in ["../out.txt", "a/../../out.txt"] {
+            assert_refused(&root, path, "outside the project");
+        }
+        let full = root.join("a").join("b.txt");
+        assert_refused(&root, &full.to_string_lossy(), "must be relative");
+        assert!(plan(&root, "read_file", json!({"path": "./a/../a/b.txt"})).is_ok());
+    }
+
+    #[test]
+    fn files_that_hold_keys_or_start_programs_are_closed() {
+        let repo = TempDir::new().expect("repo");
         for path in [
-            "../x",
-            "a/../../x",
-            "/etc/hosts",
             ".git/hooks/pre-commit",
-            ".git/config",
             "sub/.git/config",
+            ".git-credentials",
             ".barq/contract.yaml",
-            ".BARQ/bridge.json",
             ".zed/settings.json",
             ".vscode/tasks.json",
             ".claude/settings.json",
             ".mcp.json",
+            ".cursor/mcp.json",
+            ".agents/skills/x/SKILL.md",
+            ".devcontainer/devcontainer.json",
+            ".devcontainer.json",
+            ".husky/pre-commit",
+            ".cargo/config.toml",
+            ".idea/workspace.xml",
+            ".aws/credentials",
+            ".ssh/config",
+            ".npmrc",
             ".env",
             ".env.local",
             "deploy.pem",
             "keys/id_rsa",
+            "keys/id_dsa",
+            "conf/credentials.json",
         ] {
-            assert!(write(root, path, "x").is_err(), "write {path}");
-            let read = plan(root, "read_file", json!({"path": path}));
+            put(repo.path(), path);
+            assert_refused(repo.path(), path, "closed to tools");
+        }
+        for path in [".gitignore", ".github/workflows/ci.yml", "src/env.rs"] {
+            put(repo.path(), path);
+            assert!(write(repo.path(), path, "x").is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_new_file_cannot_pass_for_a_closed_one() {
+        let repo = TempDir::new().expect("repo");
+        for path in [
+            ".BARQ/bridge.json",
+            ".mcp.j\u{17f}on",
+            ".v\u{17f}code/tasks.json",
+            ".zed./settings.json",
+            ".zed /settings.json",
+            "\u{200b}.zed/settings.json",
+            "a\u{202e}txt.sh",
+        ] {
+            let reason = write(repo.path(), path, "x").expect_err(path);
+            assert!(reason.contains("closed to tools"), "{path}: {reason}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spellings_of_a_key_file_are_closed() {
+        let repo = TempDir::new().expect("repo");
+        put(repo.path(), "x.pem");
+        for path in ["x.pem.", "x.pem ", "x.pem::$DATA"] {
+            assert!(write(repo.path(), path, "x").is_err(), "write {path}");
+            let read = plan(repo.path(), "read_file", json!({"path": path}));
             assert!(read.is_err(), "read {path}");
         }
     }
@@ -498,7 +606,18 @@ mod tests {
         symlink(outside.path(), repo.path().join("out")).expect("link");
         symlink(outside.path().join("new"), repo.path().join("dangling")).expect("link");
         symlink(repo.path().join(".env"), repo.path().join("notes.txt")).expect("link");
-        for path in ["out/there.txt", "out/new.txt", "dangling", "notes.txt"] {
+        // And the other way round: a closed name that leads to an ordinary one.
+        put(repo.path(), "conf/tasks.json");
+        symlink(repo.path().join("conf"), repo.path().join(".zed")).expect("link");
+        for path in [
+            "out/there.txt",
+            "out/new.txt",
+            "dangling",
+            "dangling/",
+            "dangling/.",
+            "notes.txt",
+            ".zed/tasks.json",
+        ] {
             assert!(write(repo.path(), path, "x").is_err(), "write {path}");
             let read = plan(repo.path(), "read_file", json!({"path": path}));
             assert!(read.is_err(), "read {path}");
@@ -512,7 +631,12 @@ mod tests {
         let repo = TempDir::new().expect("repo");
         fs::write(repo.path().join("a.txt"), "old").expect("write");
         let cut = format!("{}…", "x".repeat(1_024));
-        for damaged in [cut.as_str(), "k = [redacted]", "k = [redacted:api_key]\n"] {
+        for damaged in [
+            cut.as_str(),
+            "k = [redacted]",
+            "k = [redacted:api_key]\n",
+            "k = [redacted:AWS-S3.key]",
+        ] {
             assert!(write(repo.path(), "a.txt", damaged).is_err(), "{damaged}");
             let edit = json!({"path": "a.txt", "old_text": "old", "new_text": damaged});
             assert!(plan(repo.path(), "edit_file", edit).is_err(), "{damaged}");

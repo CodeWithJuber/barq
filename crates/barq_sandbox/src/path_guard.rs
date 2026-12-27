@@ -77,6 +77,9 @@ impl HostFilesystemLocation {
 }
 
 fn canonicalize_with_nonexistent_leaf(path: &Path) -> Result<PathBuf, SandboxError> {
+    // Without a trailing `/` or `/.`: with one, a link to a file or to nothing looks missing.
+    let path = path.components().collect::<PathBuf>();
+    let path = path.as_path();
     if path.exists() {
         return Ok(fs::canonicalize(path)?);
     }
@@ -134,8 +137,22 @@ mod tests {
         )
         .expect("link");
         symlink(outside.path().join("no-dir"), workspace.path().join("docs")).expect("link");
+        fs::write(outside.path().join("there.txt"), "x").expect("write");
+        symlink(
+            outside.path().join("there.txt"),
+            workspace.path().join("there.txt"),
+        )
+        .expect("link");
 
-        for path in ["notes.txt", "docs/new.md"] {
+        for path in [
+            "notes.txt",
+            "notes.txt/",
+            "notes.txt/.",
+            "docs/new.md",
+            "there.txt",
+            "there.txt/",
+            "there.txt/.",
+        ] {
             let result = HostFilesystemLocation::capture_write(workspace.path(), Path::new(path));
             assert!(result.is_err(), "{path}: {result:?}");
         }

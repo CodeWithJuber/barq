@@ -1436,6 +1436,7 @@ impl AgentConnection for AcpConnection {
             Err(error) => return Task::ready(Err(error)),
         };
         let name = self.id.0.clone();
+        let barq_meta = crate::barq_files::session_meta(&self.id, &project, &work_dirs, cx);
         let mcp_servers = self.mcp_servers_for_project(&project, cx);
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
 
@@ -1443,6 +1444,7 @@ impl AgentConnection for AcpConnection {
             let (response_sender, response_received) = futures::channel::oneshot::channel();
             let (registered, registration_finished) = futures::channel::oneshot::channel();
             let mut request = directories.into_new_session_request(mcp_servers);
+            request.meta = barq_meta;
             if sends_initial_config_options {
                 // The default-application pass below still runs, so defaults the agent ignored
                 // here (for example, ones that depend on another option) get another chance.
@@ -1630,6 +1632,7 @@ impl AgentConnection for AcpConnection {
         }
 
         let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let barq_meta = crate::barq_files::session_meta(&self.id, &project, &work_dirs, cx);
         self.open_or_create_session(
             session_id,
             project,
@@ -1638,12 +1641,10 @@ impl AgentConnection for AcpConnection {
             true,
             move |connection, session_id, directories, applied| {
                 Box::pin(async move {
-                    let response = ordered_response(
-                        &connection,
-                        directories.into_load_session_request(session_id.clone(), mcp_servers),
-                        applied,
-                    )
-                    .await?;
+                    let mut request =
+                        directories.into_load_session_request(session_id.clone(), mcp_servers);
+                    request.meta = barq_meta;
+                    let response = ordered_response(&connection, request, applied).await?;
                     Ok(SessionConfigResponse {
                         modes: response.modes,
                         config_options: response.config_options,
@@ -10724,9 +10725,15 @@ fn handle_write_text_file(
         let result: Result<_, agent_client_protocol::Error> = async {
             thread
                 .update(cx, |thread, cx| {
-                    thread.write_text_file(args.path, args.content, cx)
+                    let (meta, project) = (args.meta.as_ref(), thread.project());
+                    crate::barq_files::check_request(meta, project, &args.path, true, cx)?;
+                    Ok::<_, agent_client_protocol::Error>(thread.write_text_file(
+                        args.path,
+                        args.content,
+                        cx,
+                    ))
                 })
-                .map_err(agent_client_protocol::Error::from)?
+                .map_err(agent_client_protocol::Error::from)??
                 .await?;
             Ok(())
         }
@@ -10761,9 +10768,13 @@ fn handle_read_text_file(
             .run_until_cancelled(async {
                 thread
                     .update(cx, |thread, cx| {
-                        thread.read_text_file(args.path, args.line, args.limit, false, cx)
+                        let (meta, project) = (args.meta.as_ref(), thread.project());
+                        crate::barq_files::check_request(meta, project, &args.path, false, cx)?;
+                        Ok::<_, agent_client_protocol::Error>(
+                            thread.read_text_file(args.path, args.line, args.limit, false, cx),
+                        )
                     })
-                    .map_err(agent_client_protocol::Error::from)?
+                    .map_err(agent_client_protocol::Error::from)??
                     .await
                     .map_err(agent_client_protocol::Error::from)
             })
