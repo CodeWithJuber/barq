@@ -131,6 +131,11 @@ impl ConfigOptionsView {
         self.config_options.is_read_only()
     }
 
+    /// Name of the model the agent's Model option is set to.
+    pub(crate) fn current_model_name(&self) -> Option<String> {
+        selected_model_name(&self.config_options.config_options())
+    }
+
     pub(crate) fn response_controls<'a>(
         &'a self,
         cx: &'a App,
@@ -1362,6 +1367,18 @@ async fn fuzzy_search_options(
     .await
 }
 
+fn selected_model_name(options: &[acp::SessionConfigOption]) -> Option<String> {
+    let option = options
+        .iter()
+        .find(|option| option.category == Some(acp::SessionConfigOptionCategory::Model))?;
+    match &option.kind {
+        acp::SessionConfigKind::Select(select) => {
+            find_option_name(&select.options, &select.current_value)
+        }
+        _ => None,
+    }
+}
+
 fn find_option_name(
     options: &acp::SessionConfigSelectOptions,
     value_id: &acp::SessionConfigValueId,
@@ -1449,6 +1466,32 @@ mod tests {
             ids(overflow),
             ["extra-mode", "another-model", "fast-mode", "tools"]
         );
+    }
+
+    #[test]
+    fn the_model_name_is_the_display_name_of_the_selected_model() {
+        use acp::SessionConfigOptionCategory::*;
+
+        let select = |id, value, category| {
+            acp::SessionConfigOption::select(
+                id,
+                id,
+                value,
+                vec![
+                    acp::SessionConfigSelectOption::new("prov/small", "Small"),
+                    acp::SessionConfigSelectOption::new("prov/large", "Large"),
+                ],
+            )
+            .category(category)
+        };
+        let options = [
+            select("mode", "prov/small", Mode),
+            select("model", "prov/large", Model),
+        ];
+        assert_eq!(selected_model_name(&options).as_deref(), Some("Large"));
+        assert_eq!(selected_model_name(&options[..1]), None, "no model option");
+        let gone = [select("model", "prov/removed", Model)];
+        assert_eq!(selected_model_name(&gone), None, "not in the list");
     }
 
     #[gpui::test]

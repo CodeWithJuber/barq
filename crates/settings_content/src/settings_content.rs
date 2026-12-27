@@ -143,6 +143,17 @@ pub struct BarqSettingsContent {
     ///
     /// Default: ask
     pub mizan_default_mode: Option<BarqMizanMode>,
+    /// Model id every new Mizan thread starts on, for example "mistralai/mistral-5-nano". While
+    /// it is set, the last model picked in the panel is not carried into new threads. Empty uses
+    /// that last pick, or the server's default. An id the server does not list is ignored.
+    ///
+    /// Default: ""
+    pub mizan_default_model: Option<String>,
+    /// Show what each Mizan turn and session cost under the agent panel's message box. The
+    /// budget caps and meters are not affected.
+    ///
+    /// Default: true
+    pub mizan_show_cost: Option<bool>,
     /// Whether bundled ForgeKit runs background `forge doctor --json` when `.forge/` exists.
     ///
     /// Default: true

@@ -200,6 +200,10 @@ pub struct MizanConfig {
     pub vault_path: Option<PathBuf>,
     #[serde(default)]
     pub default_mode: MizanMode,
+    /// Model id new threads start on. `None` leaves the choice to the server. Never read from a
+    /// file: `.barq/bridge.json` comes with the project, and a model costs the user money.
+    #[serde(skip)]
+    pub default_model: Option<String>,
     #[serde(default = "default_mizan_health_timeout_ms")]
     pub health_timeout_ms: u64,
     #[serde(default = "default_mizan_request_timeout_ms")]
@@ -215,6 +219,7 @@ impl Default for MizanConfig {
             keychain_account: default_mizan_account(),
             vault_path: None,
             default_mode: MizanMode::Ask,
+            default_model: None,
             health_timeout_ms: default_mizan_health_timeout_ms(),
             request_timeout_ms: default_mizan_request_timeout_ms(),
         }

@@ -188,7 +188,18 @@ pub fn open_cockpit_window(cx: &mut gpui::App) {
     let options = barq_window_options("Barq Cockpit", 840.0, 640.0, cx);
     let open_task = cx.open_window(options, move |window, cx| {
         window.set_window_title("Barq Cockpit");
-        cx.new(|_| BarqCockpitView::new(cockpit_state))
+        cx.new(|cx| {
+            // The window keeps its own copy of the state; the model changes while it is open.
+            cx.observe_global::<BarqUiGlobalState>(|view: &mut BarqCockpitView, cx| {
+                let model = &cx.global::<BarqUiGlobalState>().cockpit.mizan_model;
+                if view.state.mizan_model != *model {
+                    view.state.mizan_model = model.clone();
+                    cx.notify();
+                }
+            })
+            .detach();
+            BarqCockpitView::new(cockpit_state)
+        })
     });
 
     cx.spawn(async move |cx| match open_task.await {
@@ -358,6 +369,28 @@ pub fn sync_mizan_settings(cx: &mut gpui::App, settings: MizanSettingsSnapshot) 
         state.cockpit.mizan_health_status = None;
     });
     true
+}
+
+/// Records `barq.mizan_show_cost`. Apart from `sync_mizan_settings` because it changes only what
+/// is drawn: it must not start a new connection probe, which reads the Keychain.
+pub fn set_mizan_show_cost(cx: &mut gpui::App, show: bool) {
+    if mizan_show_cost(cx) != show {
+        update_global_state(cx, |state| state.cockpit.mizan_show_cost = show);
+    }
+}
+
+pub fn mizan_show_cost(cx: &gpui::App) -> bool {
+    cx.try_global::<BarqUiGlobalState>()
+        .is_none_or(|state| state.cockpit.mizan_show_cost)
+}
+
+/// Records the model of the Mizan thread used last, for the Cockpit.
+pub fn set_mizan_model(cx: &mut gpui::App, model: String) {
+    ensure_global_state(cx);
+    let last = &cx.global::<BarqUiGlobalState>().cockpit.mizan_model;
+    if last.as_ref() != Some(&model) {
+        update_global_state(cx, |state| state.cockpit.mizan_model = Some(model));
+    }
 }
 
 /// Newest probe wins: a slow probe for an old URL must not overwrite a newer result.
@@ -627,8 +660,9 @@ pub fn init(cx: &mut gpui::App) {
 }
 
 /// The cost line under the agent panel. `turn` is `(usd, estimated)` for the latest turn when the
-/// agent sent one; `session_estimated` marks the total. A `~` always means an estimate, never a
-/// bill. With no turn figure the text is what the panel showed before Barq sent one.
+/// agent sent one; `session_estimated` marks the total. An estimate is marked `est.` (a `~` was
+/// read as a minus sign) and never passes for a bill. With no turn figure the text is what the
+/// panel showed before Barq sent one.
 pub fn session_cost_label(
     session_usd: f64,
     currency: &str,
@@ -636,8 +670,11 @@ pub fn session_cost_label(
     session_estimated: bool,
 ) -> String {
     let amount = |usd: f64, estimated: bool| {
+        let mark = if estimated { "est. " } else { "" };
+        if usd > 0.0 && usd < 0.0001 {
+            return format!("{mark}<0.0001 {currency}");
+        }
         let precision = if usd > 0.0 && usd < 0.01 { 4 } else { 2 };
-        let mark = if estimated { "~" } else { "" };
         format!("{mark}{usd:.precision$} {currency}")
     };
     let session = amount(session_usd, session_estimated);
@@ -666,16 +703,24 @@ mod tests {
     }
 
     #[test]
-    fn an_estimate_is_marked_with_a_tilde_and_never_passes_for_a_bill() {
-        assert_eq!(session_cost_label(0.42, "USD", None, true), "~0.42 USD");
+    fn a_cost_too_small_to_print_never_reads_as_zero() {
         assert_eq!(
-            session_cost_label(0.0021, "USD", Some((0.0008, true)), true),
-            "~0.0008 USD this turn · ~0.0021 USD session"
+            session_cost_label(0.0001, "USD", Some((0.000002, true)), false),
+            "est. <0.0001 USD this turn · 0.0001 USD session"
         );
     }
 
     #[test]
-    fn a_reported_turn_cost_shows_the_turn_and_the_session_without_a_tilde() {
+    fn an_estimate_is_marked_and_never_passes_for_a_bill() {
+        assert_eq!(session_cost_label(0.42, "USD", None, true), "est. 0.42 USD");
+        assert_eq!(
+            session_cost_label(0.0021, "USD", Some((0.0008, true)), true),
+            "est. 0.0008 USD this turn · est. 0.0021 USD session"
+        );
+    }
+
+    #[test]
+    fn a_reported_turn_cost_shows_the_turn_and_the_session_without_a_mark() {
         assert_eq!(
             session_cost_label(0.0084, "USD", Some((0.0042, false)), false),
             "0.0042 USD this turn · 0.0084 USD session"
@@ -686,7 +731,7 @@ mod tests {
     fn a_billed_turn_in_a_session_that_had_an_estimate_flags_only_the_total() {
         assert_eq!(
             session_cost_label(0.0063, "USD", Some((0.0042, false)), true),
-            "0.0042 USD this turn · ~0.0063 USD session"
+            "0.0042 USD this turn · est. 0.0063 USD session"
         );
     }
 

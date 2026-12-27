@@ -6,8 +6,8 @@
 //! (Asia/Dubai on the owner's machine).
 //!
 //! shortcut: the file grows by one short line per turn and is never pruned; rotate it if it
-//! passes a few MB. Task spend is not stored here: a task has no stable id yet (every daemon's
-//! first session is `barq-session-1`), so it stays per-daemon in memory.
+//! passes a few MB. Task spend is not stored here, so the per-task cap still counts from the
+//! daemon's start.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};

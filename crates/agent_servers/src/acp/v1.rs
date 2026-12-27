@@ -175,9 +175,10 @@ impl AcpConnectionDefaults {
         };
         self.set(
             default_mode,
-            crate::custom::without_barq_mode_memory(
+            crate::custom::without_barq_memory(
                 agent_id.as_ref(),
                 agent_settings.default_config_options().clone(),
+                cx,
             ),
         );
     }

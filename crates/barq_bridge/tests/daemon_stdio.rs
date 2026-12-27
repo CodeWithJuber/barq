@@ -20,6 +20,7 @@ async fn barq_daemon_stdio_acp_v1_roundtrip_exits_cleanly() {
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
         .args(["--repo", repo_arg, "serve"])
+        .env("BARQ_DATA_DIR", temp_dir.path().join("barq-data"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -665,6 +666,7 @@ while True:
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_barq-daemon"))
         .args(["--repo", repo_arg, "serve"])
+        .env("BARQ_DATA_DIR", temp_dir.path().join("barq-data"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

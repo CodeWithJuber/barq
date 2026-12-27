@@ -3102,6 +3102,10 @@
     "mizan_enabled": true,
     "mizan_server_url": "https://mizan.jubershaikh.com",
     "mizan_default_mode": "ask",
+    // Model id new threads start on. Empty: the last model picked in the panel, else the server's.
+    "mizan_default_model": "",
+    // Show the cost of each turn and session under the agent panel's message box.
+    "mizan_show_cost": true,
     "forgekit_auto_doctor": true,
     // Spend caps in USD, enforced by the daemon and shown in the cockpit, panel and status bar.
     // The daily cap must be at least the task cap. Hard stop at 100%; the alert only warns.

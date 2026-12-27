@@ -273,6 +273,14 @@ pub fn barq_daemon_env(cx: &App) -> HashMap<String, String> {
             mode.as_str().to_string(),
         );
     }
+    if let Some(model) = barq.mizan_default_model.as_deref()
+        && !model.trim().is_empty()
+    {
+        env.insert(
+            "BARQ_MIZAN_DEFAULT_MODEL".to_string(),
+            model.trim().to_string(),
+        );
+    }
     if let Some(inject) = barq.harness_auto_inject {
         env.insert("BARQ_HARNESS_INJECT".to_string(), inject.to_string());
     }
@@ -2412,12 +2420,21 @@ mod tests {
             env.get("BARQ_MIZAN_DEFAULT_MODE").map(String::as_str),
             Some("ask")
         );
+        assert!(
+            !env.contains_key("BARQ_MIZAN_DEFAULT_MODEL"),
+            "empty means the server decides"
+        );
 
         set_barq_settings(cx, |barq| {
             barq.budget_task_usd = Some(1.0);
             barq.budget_daily_usd = Some(2.0);
+            barq.mizan_default_model = Some(" prov/model-1 ".to_string());
         });
         let env = cx.update(|cx| barq_daemon_env(cx));
+        assert_eq!(
+            env.get("BARQ_MIZAN_DEFAULT_MODEL").map(String::as_str),
+            Some("prov/model-1")
+        );
         assert_eq!(
             env.get("BARQ_BUDGET_TASK_USD").map(String::as_str),
             Some("1.00")

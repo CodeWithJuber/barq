@@ -9,6 +9,7 @@ use crate::mizan::{
 };
 use crate::spend_ledger;
 use crate::supervisor::SubprocessSupervisor;
+use crate::thread_store::{self, Author, ThreadState, ThreadStore};
 use crate::tools::{read_handoff_summary, run_forge_verify, run_verify_ledger};
 use agent_client_protocol::v1::schema as acp;
 use barq_codegraph::{CodeGraph, CompressionLevel, LspStdioClient};
@@ -133,7 +134,8 @@ impl AcpSessionState {
 
 /// What one finished turn cost: the server's own figure when it gave one, else our estimate.
 /// A figure the server calls a guess stays an estimate and never lowers ours, so a low guess
-/// cannot keep the budget cap from tripping.
+/// cannot keep the budget cap from tripping. A zero for a model that has a price is treated the
+/// same way: it reads as a figure the server did not have.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TurnCost {
     usd: f64,
@@ -143,7 +145,7 @@ struct TurnCost {
 impl TurnCost {
     fn resolve(usage: Option<&MizanTurnUsage>, estimate_usd: f64) -> Self {
         match usage.and_then(|usage| Some((usage.cost_usd?, usage.cost_estimated))) {
-            Some((usd, false)) => Self {
+            Some((usd, false)) if usd > 0.0 || estimate_usd == 0.0 => Self {
                 usd,
                 estimated: false,
             },
@@ -272,12 +274,13 @@ pub struct AcpServer {
     sessions: HashMap<String, AcpSessionState>,
     cancelled_sessions: HashSet<String>,
     pending_inbound: VecDeque<InboundMessage>,
-    next_session_seq: u64,
     next_outbound_request_seq: u64,
     last_attestation: Option<MizanAttestation>,
     last_workflow_steps: Vec<MizanWorkflowStep>,
     budget_breaker: HardBudgetBreaker,
     spend_ledger: Option<PathBuf>,
+    /// Where threads are kept between runs; `None` keeps them in memory only.
+    thread_store: Option<ThreadStore>,
     /// The models this person may pick, fetched once per daemon; `None` hides the picker.
     model_choices: Option<MizanModelChoices>,
     /// Off under test, like the spend ledger: the scripted mock servers count connections, and
@@ -301,12 +304,12 @@ impl AcpServer {
             sessions: HashMap::new(),
             cancelled_sessions: HashSet::new(),
             pending_inbound: VecDeque::new(),
-            next_session_seq: 1,
             next_outbound_request_seq: 1,
             last_attestation: None,
             last_workflow_steps: Vec::new(),
             budget_breaker,
             spend_ledger,
+            thread_store: ThreadStore::default_location(),
             model_choices: None,
             fetch_models: !cfg!(test),
             cache_auditor: CacheAuditor::default(),
@@ -325,6 +328,12 @@ impl AcpServer {
     fn with_spend_ledger(mut self, path: Option<PathBuf>) -> Self {
         self.spend_ledger = path;
         self.refresh_daily_spend();
+        self
+    }
+
+    #[cfg(test)]
+    fn with_thread_store(mut self, data_dir: &Path) -> Self {
+        self.thread_store = Some(ThreadStore::in_data_dir(data_dir));
         self
     }
 
@@ -441,7 +450,11 @@ impl AcpServer {
                                 .load_session(true)
                                 .session_capabilities(
                                     acp::SessionCapabilities::default()
-                                        .close(acp::SessionCloseCapabilities::new()),
+                                        .close(acp::SessionCloseCapabilities::new())
+                                        // The panel asks for a delete only from an agent that
+                                        // can list, and a deleted thread must leave the disk.
+                                        .list(acp::SessionListCapabilities::new())
+                                        .delete(acp::SessionDeleteCapabilities::new()),
                                 ),
                         )
                         .agent_info(acp::Implementation::new(
@@ -462,8 +475,7 @@ impl AcpServer {
             },
             "session/new" => match serde_json::from_value::<acp::NewSessionRequest>(params) {
                 Ok(request) => {
-                    let session_id = format!("barq-session-{}", self.next_session_seq);
-                    self.next_session_seq += 1;
+                    let session_id = thread_store::new_session_id();
                     let cwd = if request.cwd.as_os_str().is_empty() {
                         self.config.repo_root.clone()
                     } else {
@@ -477,7 +489,9 @@ impl AcpServer {
                         resumed.as_ref(),
                         self.config.mizan.default_mode,
                     );
+                    self.ensure_model_choices().await;
                     let mut state = AcpSessionState::new(cwd, default_mode);
+                    state.model = self.configured_model();
                     state.session_start = session_start;
                     if let Some(snap) = resumed {
                         state.active_goal = snap.active_goal;
@@ -489,7 +503,6 @@ impl AcpServer {
                     let mut response =
                         acp::NewSessionResponse::new(acp::SessionId::new(session_id.clone()));
                     if self.config.mizan.enabled {
-                        self.ensure_model_choices().await;
                         response = response
                             .modes(mizan_session_mode_state(default_mode))
                             .config_options(self.session_config_options(&session_id));
@@ -515,6 +528,11 @@ impl AcpServer {
                         request.cwd
                     };
                     let default_mode = self.config.mizan.default_mode;
+                    let saved_state = self
+                        .replay_saved_thread(&request.session_id, writer)
+                        .await?;
+                    self.ensure_model_choices().await;
+                    let configured_model = self.configured_model();
                     self.sessions.entry(session_key.clone()).or_insert_with(|| {
                         let resumed = load_persisted_session_if_enabled(&cwd);
                         let mode = resumed_mode_within_ceiling(resumed.as_ref(), default_mode);
@@ -528,11 +546,19 @@ impl AcpServer {
                             state.last_checkpoint_id = snap.last_checkpoint_id;
                             state.last_checkpoint_sha256 = snap.last_checkpoint_sha256;
                         }
+                        match saved_state {
+                            Some(saved) => {
+                                state.model = saved.model;
+                                state.cost_usd = saved.cost_usd;
+                                state.cost_estimated = saved.cost_estimated;
+                            }
+                            None => state.model = configured_model,
+                        }
                         state
                     });
                     let mut response = acp::LoadSessionResponse::new();
                     if self.config.mizan.enabled {
-                        self.ensure_model_choices().await;
+                        self.drop_model_the_server_no_longer_lists(&session_key);
                         let mode = self
                             .sessions
                             .get(&session_key)
@@ -560,6 +586,41 @@ impl AcpServer {
                         .remove(request.session_id.0.as_ref());
                     write_result(writer, request_id, acp::CloseSessionResponse::new()).await
                 }
+                Err(error) => {
+                    write_error(
+                        writer,
+                        request_id,
+                        -32602,
+                        format!("invalid params: {error}"),
+                    )
+                    .await
+                }
+            },
+            "session/list" => match serde_json::from_value::<acp::ListSessionsRequest>(params) {
+                Ok(request) => {
+                    let sessions = self.saved_sessions(request.cwd.as_deref());
+                    write_result(writer, request_id, acp::ListSessionsResponse::new(sessions)).await
+                }
+                Err(error) => {
+                    write_error(
+                        writer,
+                        request_id,
+                        -32602,
+                        format!("invalid params: {error}"),
+                    )
+                    .await
+                }
+            },
+            "session/delete" => match serde_json::from_value::<acp::DeleteSessionRequest>(params) {
+                Ok(request) => match self.delete_thread(request.session_id.0.as_ref()) {
+                    Ok(()) => {
+                        write_result(writer, request_id, acp::DeleteSessionResponse::new()).await
+                    }
+                    Err(error) => {
+                        let message = format!("could not delete the saved thread: {error}");
+                        write_error(writer, request_id, -32603, message).await
+                    }
+                },
                 Err(error) => {
                     write_error(
                         writer,
@@ -679,10 +740,12 @@ impl AcpServer {
             .await;
         }
 
+        self.save_message(&session_key, &repo_root, Author::User, trimmed);
         if trimmed.starts_with('/') {
             let reply_text = self
                 .execute_prompt_command(&session_key, &repo_root, trimmed)
                 .await?;
+            self.save_message(&session_key, &repo_root, Author::Agent, &reply_text);
 
             let notification = acp::SessionNotification::new(
                 request.session_id,
@@ -698,17 +761,23 @@ impl AcpServer {
         }
 
         if self.config.mizan.enabled {
-            return self
+            // Saved however the turn ends: what a cancelled or failed turn already showed is
+            // part of the thread too.
+            let mut reply = String::new();
+            let outcome = self
                 .handle_mizan_prompt(
                     request_id,
                     request.session_id,
                     &session_key,
                     &repo_root,
                     trimmed,
+                    &mut reply,
                     reader,
                     writer,
                 )
                 .await;
+            self.save_message(&session_key, &repo_root, Author::Agent, &reply);
+            return outcome;
         }
 
         match self
@@ -716,6 +785,7 @@ impl AcpServer {
             .await
         {
             Ok(response) => {
+                self.save_message(&session_key, &repo_root, Author::Agent, &response.content);
                 let chunk_chars = self.config.model.stream_chunk_chars.max(1);
                 for chunk in split_stream_chunks(&response.content, chunk_chars) {
                     let notification = acp::SessionNotification::new(
@@ -894,10 +964,7 @@ impl AcpServer {
         model_id: &str,
     ) -> Result<(), MizanError> {
         let choices = self.model_choices.as_ref();
-        let known = choices.is_some_and(|choices| {
-            choices.default == model_id || choices.models.iter().any(|model| model.id == model_id)
-        });
-        if !known {
+        if !choices.is_some_and(|choices| choices.offers(model_id)) {
             return Err(MizanError::UnsupportedModel {
                 model: model_id.to_string(),
             });
@@ -910,7 +977,157 @@ impl AcpServer {
             .entry(session_key.to_string())
             .or_insert_with(|| AcpSessionState::new(repo_root, default_mode));
         session.model = (!is_default).then(|| model_id.to_string());
+        self.save_thread_state(session_key);
         Ok(())
+    }
+
+    /// The model a thread starts on when it has none of its own: the configured default, or `None`
+    /// for the server's. One the server does not list is not sent, as it would fail every turn.
+    fn configured_model(&self) -> Option<String> {
+        let model = self.config.mizan.default_model.as_deref()?;
+        let choices = self.model_choices.as_ref()?;
+        if !choices.offers(model) {
+            tracing::warn!(
+                model,
+                "the configured default model is not offered, using the server's"
+            );
+            return None;
+        }
+        (choices.default != model).then(|| model.to_string())
+    }
+
+    /// A saved pick can outlive the model. Falling back to the server's default is visible in the
+    /// selector; sending a model that is gone would fail every turn of the thread.
+    fn drop_model_the_server_no_longer_lists(&mut self, session_key: &str) {
+        let Some(choices) = self.model_choices.as_ref() else {
+            return;
+        };
+        if let Some(session) = self.sessions.get_mut(session_key)
+            && let Some(model) = session.model.take_if(|model| !choices.offers(model))
+        {
+            tracing::warn!(%model, "the saved model is no longer offered, using the server's default");
+        }
+    }
+
+    /// The store, unless this repo's memory switch is off. A switch that cannot be read counts as
+    /// off: writing down what the owner may have asked not to keep cannot be undone.
+    fn store_for(&self, cwd: &Path) -> Option<&ThreadStore> {
+        let store = self.thread_store.as_ref()?;
+        match BarqMemory::for_repo(cwd).is_memory_enabled() {
+            Ok(enabled) => enabled.then_some(store),
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the memory switch: this thread is not saved");
+                None
+            }
+        }
+    }
+
+    /// Keeps one message of a thread, and the thread's state with it. A failure is logged and
+    /// never stops a turn.
+    fn save_message(&self, session_key: &str, cwd: &Path, author: Author, text: &str) {
+        let Some(store) = self.store_for(cwd).filter(|_| !text.is_empty()) else {
+            return;
+        };
+        if let Err(error) = store.append_message(session_key, cwd, author, text) {
+            tracing::warn!(%error, "could not save a message: it will be missing after a restart");
+        }
+        self.save_thread_state(session_key);
+    }
+
+    fn save_thread_state(&self, session_key: &str) {
+        let Some(session) = self.sessions.get(session_key) else {
+            return;
+        };
+        let Some(store) = self.store_for(&session.cwd) else {
+            return;
+        };
+        let state = ThreadState {
+            model: session.model.clone(),
+            cost_usd: session.cost_usd,
+            cost_estimated: session.cost_estimated,
+        };
+        if let Err(error) = store.save_state(session_key, &state) {
+            tracing::warn!(%error, "could not save the thread's model and cost");
+        }
+    }
+
+    /// Sends a thread's saved messages to the panel, which reads everything before the load
+    /// response as history, and returns the rest of what was saved. A thread that has nothing
+    /// saved says so: an empty panel under an old title looks like lost work.
+    async fn replay_saved_thread<W: AsyncWrite + Unpin>(
+        &self,
+        session_id: &acp::SessionId,
+        writer: &mut W,
+    ) -> Result<Option<ThreadState>, BridgeError> {
+        let Some(store) = self.thread_store.as_ref() else {
+            return Ok(None);
+        };
+        let notice = |text: String| (vec![(Author::Agent, text)], None);
+        let (messages, state) = match store.load(session_id.0.as_ref()) {
+            Ok(Some(thread)) => (thread.messages, thread.state),
+            Ok(None) => notice(
+                "Barq has no saved messages for this thread, so the earlier ones cannot be shown. \
+                 Threads started before Barq saved messages, or while memory was off, are not \
+                 kept. Start a new thread to have one that is."
+                    .to_string(),
+            ),
+            Err(error) => notice(format!(
+                "Barq could not read this thread's saved messages: {error}"
+            )),
+        };
+        for (index, (author, text)) in messages.into_iter().enumerate() {
+            let chunk = acp::ContentChunk::new(text.into())
+                .message_id(acp::MessageId::new(format!("saved-{index}")));
+            let update = match author {
+                Author::User => acp::SessionUpdate::UserMessageChunk(chunk),
+                Author::Agent => acp::SessionUpdate::AgentMessageChunk(chunk),
+            };
+            let notification = acp::SessionNotification::new(session_id.clone(), update);
+            write_notification(writer, "session/update", notification).await?;
+        }
+        Ok(state)
+    }
+
+    /// Removes a thread from memory and from disk. The project's resume snapshot goes too when
+    /// this thread wrote it, or its last prompt would turn up as the next thread's goal.
+    fn delete_thread(&mut self, session_key: &str) -> Result<(), BridgeError> {
+        self.cancelled_sessions.remove(session_key);
+        let live = self.sessions.remove(session_key).map(|session| session.cwd);
+        let Some(store) = self.thread_store.as_ref() else {
+            return Ok(());
+        };
+        let cwd = match live {
+            Some(cwd) => Some(cwd),
+            None => store.load(session_key)?.map(|thread| thread.cwd),
+        };
+        if let Some(cwd) = cwd {
+            let snapshot = SessionSnapshotStore::for_repo(cwd);
+            if let Ok(Some(saved)) = snapshot.load()
+                && saved.session_id == session_key
+            {
+                snapshot.clear()?;
+            }
+        }
+        Ok(store.delete(session_key)?)
+    }
+
+    fn saved_sessions(&self, cwd: Option<&Path>) -> Vec<acp::SessionInfo> {
+        let mut threads = self
+            .thread_store
+            .as_ref()
+            .map(ThreadStore::list)
+            .unwrap_or_default();
+        threads.retain(|thread| cwd.is_none_or(|cwd| cwd == thread.cwd));
+        threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        threads
+            .into_iter()
+            .map(|thread| {
+                let title = thread.first_message.as_deref().map(truncate_prompt_summary);
+                acp::SessionInfo::new(thread.session_id, thread.cwd)
+                    .title(title)
+                    .updated_at(thread.updated_at)
+            })
+            .collect()
     }
 
     /// Fetches the models this person may pick, once per daemon. A failure only hides the
@@ -963,7 +1180,7 @@ impl AcpServer {
                 AcpSessionState::new(self.config.repo_root.clone(), mode),
             );
         }
-        self.persist_session_snapshot(session_key, &self.config.repo_root.clone());
+        self.persist_session_snapshot(session_key);
 
         let notification = acp::SessionNotification::new(
             acp::SessionId::new(session_key.to_string()),
@@ -984,6 +1201,7 @@ impl AcpServer {
         session_key: &str,
         repo_root: &Path,
         user_prompt: &str,
+        reply: &mut String,
         reader: &mut R,
         writer: &mut W,
     ) -> Result<(), BridgeError> {
@@ -1141,7 +1359,7 @@ impl AcpServer {
                 status: "running".to_string(),
             },
         );
-        self.persist_session_snapshot(session_key, repo_root);
+        self.persist_session_snapshot(session_key);
 
         if let Some(turn) = &turn_context {
             self.record_workflow_step(
@@ -1238,6 +1456,7 @@ impl AcpServer {
                 EitherStreamOrInbound::Stream(Ok(Some(event))) => match event {
                     MizanSseEvent::Chunk { text, attestation } => {
                         streamed_any_chunk = true;
+                        reply.push_str(&text);
                         self.record_attestation(session_key, &attestation);
                         let mut notification = acp::SessionNotification::new(
                             acp_session_id.clone(),
@@ -1546,6 +1765,7 @@ impl AcpServer {
                             && let Some(text) = final_text
                             && !text.is_empty()
                         {
+                            reply.push_str(&text);
                             let notification = acp::SessionNotification::new(
                                 acp_session_id.clone(),
                                 acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
@@ -2529,14 +2749,16 @@ fn truncate_prompt_summary(prompt: &str) -> String {
 }
 
 impl AcpServer {
-    fn persist_session_snapshot(&self, session_key: &str, repo_root: &Path) {
-        let memory = BarqMemory::for_repo(repo_root);
-        if !memory.is_memory_enabled().unwrap_or(true) {
-            return;
-        }
+    /// Written to the session's own project, which is where the next session of that project and
+    /// `delete_thread` look for it.
+    fn persist_session_snapshot(&self, session_key: &str) {
         let Some(session) = self.sessions.get(session_key) else {
             return;
         };
+        let memory = BarqMemory::for_repo(&session.cwd);
+        if !memory.is_memory_enabled().unwrap_or(true) {
+            return;
+        }
         let mut snapshot = PersistedTaskSession::new(session_key, session.mode.as_str());
         snapshot.active_goal = session.active_goal.clone();
         snapshot.plan_summary = session.plan_summary.clone();
@@ -2552,7 +2774,7 @@ impl AcpServer {
                 detail: step.detail.clone(),
             })
             .collect();
-        if let Err(err) = SessionSnapshotStore::for_repo(repo_root).save(&snapshot) {
+        if let Err(err) = SessionSnapshotStore::for_repo(&session.cwd).save(&snapshot) {
             tracing::warn!(%err, "failed persisting session snapshot");
         }
     }
@@ -2598,6 +2820,7 @@ impl AcpServer {
             acp_session_id.clone(),
             acp::SessionUpdate::UsageUpdate(update),
         );
+        self.save_thread_state(session_key);
         write_notification(writer, "session/update", notification).await?;
         Ok(())
     }
@@ -2646,7 +2869,7 @@ impl AcpServer {
                 tracing::warn!(%err, "failed recording turn provenance trace");
             }
         }
-        self.persist_session_snapshot(session_key, repo_root);
+        self.persist_session_snapshot(session_key);
     }
 }
 
@@ -4107,8 +4330,8 @@ mod tests {
     }
 
     /// A mock Mizan that answers every connection with `sse` and counts how many it saw.
-    /// It stops listening 1.5 s after the last connection, so a turn that must NOT dispatch
-    /// shows up as an extra hit.
+    /// It listens until the test aborts it: an idle limit made tests fail on a loaded machine. A
+    /// turn that must NOT dispatch shows up as an extra hit, counted before the turn returns.
     async fn mock_mizan_answering(
         sse: &'static str,
     ) -> (
@@ -4201,6 +4424,13 @@ mod tests {
             "a refused turn costs nothing"
         );
     }
+
+    const MIZAN_ERROR_AFTER_TEXT_SSE: &str = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "data: {\"delta\":\"half an \"}\n\n",
+        "data: {\"delta\":\"ans\"}\n\n",
+        "event: error\ndata: {\"message\":\"upstream broke\"}\n\n"
+    );
 
     const MODELS_OK: &str = concat!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
@@ -4398,6 +4628,363 @@ mod tests {
         assert!(loaded.modes.is_some(), "the mode state comes back too");
     }
 
+    async fn load_session(server: &mut AcpServer, session: &str, cwd: &Path) -> String {
+        let params = serde_json::json!(acp::LoadSessionRequest::new(
+            session.to_string(),
+            cwd.to_path_buf()
+        ));
+        rpc_output(server, 9, "session/load", params).await
+    }
+
+    /// Every message chunk in `out` as `(kind, text)`, up to the response to request 9: a panel
+    /// treats only what comes before the load response as history.
+    fn replayed(out: &str) -> Vec<(String, String)> {
+        out.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .take_while(|value| value["id"] != 9)
+            .map(|value| value["params"]["update"].clone())
+            .filter(|update| update["content"]["text"].is_string())
+            .map(|update| {
+                (
+                    update["sessionUpdate"].as_str().unwrap_or("").to_string(),
+                    update["content"]["text"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn said(kind: &str, text: &str) -> (String, String) {
+        (kind.to_string(), text.to_string())
+    }
+
+    #[tokio::test]
+    async fn two_daemons_never_hand_out_the_same_session_id() {
+        let repo = TempDir::new().expect("repo");
+        let mut one = mizan_server_for(repo.path(), "http://127.0.0.1:9");
+        let mut two = mizan_server_for(repo.path(), "http://127.0.0.1:9");
+        let (first, _) = new_session(&mut one, repo.path()).await;
+        let (second, _) = new_session(&mut one, repo.path()).await;
+        let (other_daemon, _) = new_session(&mut two, repo.path()).await;
+        assert_ne!(first, second);
+        assert_ne!(
+            first, other_daemon,
+            "Mizan would treat two projects' threads as one conversation"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_thread_reopened_after_a_restart_has_its_messages_its_model_and_its_total() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let (url, chats, mock) = mock_mizan_serving(MODELS_OK, &[MIZAN_DONE_WITH_COST_SSE]).await;
+        let mut before = mizan_server_for(repo.path(), &url)
+            .with_model_fetch()
+            .with_thread_store(data.path());
+        let (session, _) = new_session(&mut before, repo.path()).await;
+        pick(&mut before, &session, "model", "m-cheap").await;
+        for text in ["first question", "/budget-status"] {
+            let params = prompt_params(&session, text);
+            rpc_output(&mut before, 3, "session/prompt", params).await;
+        }
+        drop(before);
+
+        let mut after = mizan_server_for(repo.path(), &url)
+            .with_model_fetch()
+            .with_thread_store(data.path());
+        let out = load_session(&mut after, &session, repo.path()).await;
+        let history = replayed(&out);
+        assert_eq!(history.len(), 4, "{history:?}");
+        assert_eq!(history[0], said("user_message_chunk", "first question"));
+        assert_eq!(history[1], said("agent_message_chunk", "ok"));
+        assert_eq!(history[2], said("user_message_chunk", "/budget-status"));
+        assert_eq!(history[3].0, "agent_message_chunk");
+        assert!(
+            out.contains("\"messageId\""),
+            "without ids the panel joins two messages in a row by one author"
+        );
+        let options = after.session_config_options(&session);
+        assert_eq!(
+            current_value(option(&options, "model").expect("model")),
+            "m-cheap"
+        );
+
+        let params = prompt_params(&session, "second question");
+        let next = rpc_output(&mut after, 4, "session/prompt", params).await;
+        mock.abort();
+        let chats = chats.lock().expect("chats");
+        assert_eq!(chats[1]["model_override"], "m-cheap");
+        assert_eq!(chats[1]["session_id"], chats[0]["session_id"]);
+        let total = usage_updates(&next)[0]["cost"]["amount"]
+            .as_f64()
+            .expect("amount");
+        assert!((total - 0.0084).abs() < 1e-12, "{total}");
+    }
+
+    /// The model the selector shows for a session of a daemon configured with `default_model`.
+    async fn starting_model(default_model: &str, data: &Path, open: Option<&str>) -> String {
+        let repo = TempDir::new().expect("repo");
+        let (url, chats, mock) = mock_mizan_with_models(MODELS_OK).await;
+        let mut server = mizan_server_for(repo.path(), &url)
+            .with_model_fetch()
+            .with_thread_store(data);
+        server.config.mizan.default_model = Some(default_model.to_string());
+        let session = match open {
+            Some(session) => {
+                load_session(&mut server, session, repo.path()).await;
+                session.to_string()
+            }
+            None => new_session(&mut server, repo.path()).await.0,
+        };
+        let options = server.session_config_options(&session);
+        let shown = current_value(option(&options, "model").expect("model")).to_string();
+        rpc_output(
+            &mut server,
+            3,
+            "session/prompt",
+            prompt_params(&session, "hi"),
+        )
+        .await;
+        mock.abort();
+        // What the selector shows must be what Mizan is asked for; `null` means its default.
+        let sent = chats.lock().expect("chats")[0]["model_override"].clone();
+        assert_eq!(sent.as_str().unwrap_or("m-default"), shown);
+        shown
+    }
+
+    #[tokio::test]
+    async fn threads_start_on_the_configured_model_unless_they_have_their_own() {
+        let data = TempDir::new().expect("data");
+        assert_eq!(
+            starting_model("m-cheap", data.path(), None).await,
+            "m-cheap"
+        );
+        assert_eq!(
+            starting_model("m-not-offered", data.path(), None).await,
+            "m-default",
+            "a model the server does not list is not sent"
+        );
+
+        let never_saved = thread_store::new_session_id();
+        let opened = starting_model("m-cheap", data.path(), Some(&never_saved)).await;
+        assert_eq!(opened, "m-cheap", "nothing was saved for this thread");
+
+        let on_the_default = thread_store::new_session_id();
+        let store = ThreadStore::in_data_dir(data.path());
+        store
+            .append_message(&on_the_default, data.path(), Author::User, "hello")
+            .expect("message");
+        store
+            .save_state(&on_the_default, &ThreadState::default())
+            .expect("state");
+        let opened = starting_model("m-cheap", data.path(), Some(&on_the_default)).await;
+        assert_eq!(
+            opened, "m-default",
+            "this thread was on the server's default"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saved_model_the_server_dropped_falls_back_to_the_default() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let session = thread_store::new_session_id();
+        let store = ThreadStore::in_data_dir(data.path());
+        store
+            .append_message(&session, repo.path(), Author::User, "hello")
+            .expect("message");
+        let state = ThreadState {
+            model: Some("m-gone".to_string()),
+            ..Default::default()
+        };
+        store.save_state(&session, &state).expect("state");
+
+        let (url, chats, mock) = mock_mizan_with_models(MODELS_OK).await;
+        let mut server = mizan_server_for(repo.path(), &url)
+            .with_model_fetch()
+            .with_thread_store(data.path());
+        load_session(&mut server, &session, repo.path()).await;
+        let options = server.session_config_options(&session);
+        assert_eq!(
+            current_value(option(&options, "model").expect("model")),
+            "m-default"
+        );
+        let params = prompt_params(&session, "again");
+        rpc_output(&mut server, 3, "session/prompt", params).await;
+        mock.abort();
+        assert!(chats.lock().expect("chats")[0]["model_override"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_thread_with_nothing_saved_says_so_instead_of_looking_empty() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let mut server =
+            mizan_server_for(repo.path(), "http://127.0.0.1:9").with_thread_store(data.path());
+        let out = load_session(&mut server, "barq-session-1", repo.path()).await;
+        let history = replayed(&out);
+        assert_eq!(history.len(), 1, "{history:?}");
+        assert!(history[0].1.contains("no saved messages"), "{history:?}");
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_fails_midway_keeps_the_question_and_the_partial_answer() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let (url, _hits, mock) = mock_mizan_answering(MIZAN_ERROR_AFTER_TEXT_SSE).await;
+        let mut server = mizan_server_for(repo.path(), &url).with_thread_store(data.path());
+        let (session, _) = new_session(&mut server, repo.path()).await;
+        let params = prompt_params(&session, "question");
+        rpc_output(&mut server, 3, "session/prompt", params).await;
+        mock.abort();
+        let out = load_session(&mut server, &session, repo.path()).await;
+        assert_eq!(
+            replayed(&out),
+            [
+                said("user_message_chunk", "question"),
+                said("agent_message_chunk", "half an ans")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_saved_while_memory_is_switched_off() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let mut server =
+            mizan_server_for(repo.path(), "http://127.0.0.1:9").with_thread_store(data.path());
+        let (session, _) = new_session(&mut server, repo.path()).await;
+        for text in ["/memory-off", "/budget-status"] {
+            let params = prompt_params(&session, text);
+            rpc_output(&mut server, 3, "session/prompt", params).await;
+        }
+        let saved = ThreadStore::in_data_dir(data.path())
+            .load(&session)
+            .expect("load")
+            .map(|thread| thread.messages)
+            .unwrap_or_default();
+        assert!(
+            saved.iter().all(|(_, text)| text != "/budget-status"),
+            "{saved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_saved_when_the_memory_switch_cannot_be_read() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let switch = BarqMemory::for_repo(repo.path()).control_config_path();
+        std::fs::create_dir_all(switch.parent().expect("parent")).expect("dir");
+        std::fs::write(&switch, "{ not json").expect("damaged switch");
+        let mut server =
+            mizan_server_for(repo.path(), "http://127.0.0.1:9").with_thread_store(data.path());
+        let (session, _) = new_session(&mut server, repo.path()).await;
+        let params = prompt_params(&session, "/budget-status");
+        rpc_output(&mut server, 3, "session/prompt", params).await;
+        let saved = ThreadStore::in_data_dir(data.path()).load(&session);
+        assert_eq!(saved.expect("load"), None);
+    }
+
+    #[tokio::test]
+    async fn a_thread_deleted_while_its_turn_is_running_does_not_come_back() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let (url, _chats, mock) = mock_mizan_with_models(MODELS_OK).await;
+        let mut server = mizan_server_for(repo.path(), &url)
+            .with_model_fetch()
+            .with_thread_store(data.path());
+        let (session, _) = new_session(&mut server, repo.path()).await;
+        // Both requests are waiting before the turn starts, so the delete arrives during it.
+        let delete = serde_json::json!(acp::DeleteSessionRequest::new(session.clone()));
+        let requests = [
+            ("session/prompt", prompt_params(&session, "hello")),
+            ("session/delete", delete),
+        ]
+        .into_iter()
+        .zip(3..)
+        .map(|((method, params), id)| {
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+                .to_string()
+                + "\n"
+        })
+        .collect::<String>();
+        let mut out = Vec::new();
+        server
+            .serve(BufReader::new(requests.as_bytes()), &mut out)
+            .await
+            .expect("serve");
+        mock.abort();
+        let out = String::from_utf8(out).expect("utf8");
+        assert!(
+            out.contains("\"id\":4") && !out.contains("\"error\""),
+            "{out}"
+        );
+        let saved = ThreadStore::in_data_dir(data.path()).load(&session);
+        assert_eq!(saved.expect("load"), None);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_thread_is_gone_from_the_list_and_from_the_disk() {
+        let repo = TempDir::new().expect("repo");
+        let data = TempDir::new().expect("data");
+        let mut server =
+            mizan_server_for(repo.path(), "http://127.0.0.1:9").with_thread_store(data.path());
+        let (session, _) = new_session(&mut server, repo.path()).await;
+        let params = prompt_params(&session, "/budget-status");
+        rpc_output(&mut server, 3, "session/prompt", params).await;
+
+        let init = serde_json::json!(acp::InitializeRequest::new(
+            agent_client_protocol::schema::ProtocolVersion::V1
+        ));
+        let init = rpc(&mut server, 4, "initialize", init).await;
+        let can = &init["result"]["agentCapabilities"]["sessionCapabilities"];
+        assert!(
+            can["list"].is_object() && can["delete"].is_object(),
+            "{can}"
+        );
+
+        let list = rpc(&mut server, 5, "session/list", serde_json::json!({})).await;
+        let listed = &list["result"]["sessions"];
+        assert_eq!(listed[0]["sessionId"], session);
+        assert_eq!(listed[0]["title"], "/budget-status");
+        assert_eq!(listed[0]["cwd"], serde_json::json!(repo.path()));
+
+        // The project's resume snapshot holds the last prompt of the thread that wrote it.
+        let snapshots = SessionSnapshotStore::for_repo(repo.path());
+        let mut other = PersistedTaskSession::new("another-thread", "ask");
+        other.active_goal = Some("keep me".to_string());
+        snapshots.save(&other).expect("snapshot");
+        let (unrelated, _) = new_session(&mut server, repo.path()).await;
+        let params = serde_json::json!(acp::DeleteSessionRequest::new(unrelated));
+        rpc(&mut server, 8, "session/delete", params).await;
+        assert_eq!(snapshots.load().expect("load"), Some(other));
+        let own = PersistedTaskSession::new(session.clone(), "ask");
+        snapshots.save(&own).expect("snapshot");
+
+        // A mode change must record in the thread's own project, not the daemon's start folder.
+        let elsewhere = TempDir::new().expect("other project");
+        let (moved, _) = new_session(&mut server, elsewhere.path()).await;
+        let params = serde_json::json!({"sessionId": moved, "modeId": "plan"});
+        rpc(&mut server, 9, "session/set_mode", params).await;
+        assert_eq!(snapshots.load().expect("load"), Some(own));
+        let moved_snapshot = SessionSnapshotStore::for_repo(elsewhere.path()).load();
+        assert_eq!(
+            moved_snapshot.expect("load").expect("saved").session_id,
+            moved
+        );
+
+        // A daemon that never opened the thread must find its project in the saved file.
+        let mut server =
+            mizan_server_for(data.path(), "http://127.0.0.1:9").with_thread_store(data.path());
+        let params = serde_json::json!(acp::DeleteSessionRequest::new(session.clone()));
+        let deleted = rpc(&mut server, 6, "session/delete", params).await;
+        assert!(deleted["error"].is_null(), "{deleted}");
+        assert_eq!(snapshots.load().expect("load"), None);
+        let list = rpc(&mut server, 7, "session/list", serde_json::json!({})).await;
+        assert_eq!(list["result"]["sessions"], serde_json::json!([]));
+        let saved = ThreadStore::in_data_dir(data.path()).load(&session);
+        assert_eq!(saved.expect("load"), None);
+    }
+
     #[test]
     fn the_default_model_is_listed_even_when_it_is_beyond_the_page_the_server_returned() {
         let page = MizanModelChoices {
@@ -4519,18 +5106,26 @@ mod tests {
     }
 
     #[test]
-    fn a_reported_cost_beats_the_estimate_even_when_it_is_zero() {
-        let free = MizanTurnUsage {
+    fn a_reported_zero_is_believed_only_for_a_model_that_is_free() {
+        let zero = MizanTurnUsage {
             cost_usd: Some(0.0),
             ..Default::default()
         };
         assert_eq!(
-            TurnCost::resolve(Some(&free), 0.02),
+            TurnCost::resolve(Some(&zero), 0.0),
             TurnCost {
                 usd: 0.0,
                 estimated: false
             },
             "a free model really costs nothing"
+        );
+        assert_eq!(
+            TurnCost::resolve(Some(&zero), 0.02),
+            TurnCost {
+                usd: 0.02,
+                estimated: true
+            },
+            "a priced model did not run for nothing, so the zero is a missing figure"
         );
         assert_eq!(
             TurnCost::resolve(None, 0.02),

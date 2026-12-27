@@ -2,6 +2,8 @@ use crate::cockpit::{BudgetStatusSnapshot, CockpitDaemonSnapshot};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const KEYCHAIN_PROMPT_TIMEOUT_MS: u64 = 60_000;
+
 #[derive(Debug, Clone)]
 pub struct BarqDaemonClient {
     pub binary_path: PathBuf,
@@ -94,13 +96,17 @@ impl BarqDaemonClient {
             .map_err(|error| format!("failed to parse budget-status JSON: {error}"))
     }
 
+    /// `caps` travel as in `fetch_budget_status`; without them a refresh would show the default
+    /// limits in place of the configured ones.
     pub async fn fetch_cockpit_snapshot(
         &self,
         repo_root: &Path,
+        caps: Option<barq_router::BudgetCaps>,
     ) -> Result<CockpitDaemonSnapshot, String> {
         let repo_str = repo_root.to_string_lossy();
+        let envs: Vec<(&str, String)> = caps.iter().flat_map(|caps| caps.env_pairs()).collect();
         let stdout = self
-            .run_command_bytes(&["--repo", &repo_str, "cockpit-status", "--json"])
+            .run_command_bytes_with_env(&["--repo", &repo_str, "cockpit-status", "--json"], &envs)
             .await?;
         serde_json::from_slice(&stdout)
             .map_err(|error| format!("failed to parse cockpit-status JSON: {error}"))
@@ -177,6 +183,7 @@ impl BarqDaemonClient {
             ("BARQ_MIZAN_DEFAULT_MODE", mode.to_string()),
         ];
         let stdout = self
+            .waiting_for_a_person()
             .run_command_bytes_with_env(&["mizan-status", "--json"], &envs)
             .await?;
         serde_json::from_slice(&stdout)
@@ -184,7 +191,18 @@ impl BarqDaemonClient {
     }
 
     pub async fn fetch_keychain_check(&self) -> Result<serde_json::Value, String> {
-        self.run_json_command(&["keychain-check", "--json"]).await
+        self.waiting_for_a_person()
+            .run_json_command(&["keychain-check", "--json"])
+            .await
+    }
+
+    /// Reading the key can put a Keychain prompt on screen. A person needs longer to answer it
+    /// than a command needs to run, and giving up early reads as a broken connection.
+    fn waiting_for_a_person(&self) -> Self {
+        Self {
+            timeout_ms: self.timeout_ms.max(KEYCHAIN_PROMPT_TIMEOUT_MS),
+            ..self.clone()
+        }
     }
 
     pub async fn rewind_checkpoint(
@@ -260,7 +278,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let error = client
-            .fetch_mizan_status(true, "https://example.com", "ask")
+            .fetch_budget_status(None)
             .await
             .expect_err("slow daemon must time out");
         assert!(error.contains("timed out after 200ms"), "{error}");
@@ -320,6 +338,22 @@ EOF
     }
 
     #[tokio::test]
+    async fn a_probe_that_may_wait_on_a_keychain_prompt_outlives_the_command_limit() {
+        let _turn = SCRIPT_TURN.lock().await;
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let script_path = temp_dir.path().join("prompting-daemon.sh");
+        std::fs::write(&script_path, "#!/bin/sh\nsleep 1\necho '{}'\n").expect("write script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        let mut client = BarqDaemonClient::with_binary(&script_path);
+        client.timeout_ms = 200;
+        let status = client.fetch_mizan_status(true, "https://x.test", "ask");
+        assert!(status.await.is_ok());
+        assert!(client.fetch_keychain_check().await.is_ok());
+        assert!(client.fetch_budget_status(None).await.is_err(), "no prompt");
+    }
+
+    #[tokio::test]
     async fn fetch_cockpit_snapshot_parses_daemon_json_and_hydrates_state() {
         let _turn = SCRIPT_TURN.lock().await;
         let temp_dir = TempDir::new().expect("create temp dir");
@@ -330,12 +364,12 @@ if [ "$#" -lt 4 ] || [ "$1" != "--repo" ] || [ "$3" != "cockpit-status" ] || [ "
   echo "unexpected args: $*" >&2
   exit 2
 fi
-cat <<'EOF'
+cat <<EOF
 {
   "task_spent_usd": 0.42,
-  "per_task_limit_usd": 5.0,
+  "per_task_limit_usd": $BARQ_BUDGET_TASK_USD,
   "daily_spent_usd": 3.25,
-  "daily_limit_usd": 25.0,
+  "daily_limit_usd": $BARQ_BUDGET_DAILY_USD,
   "cache_hit_ratio": 0.85,
   "thinking_tokens": 2048,
   "worktrees": [
@@ -363,8 +397,9 @@ EOF
         std::fs::set_permissions(&script_path, permissions).expect("chmod +x mock script");
 
         let client = client_for(&script_path);
+        let caps = barq_router::BudgetCaps::new(1.5, 7.5, 80).expect("caps");
         let snapshot = client
-            .fetch_cockpit_snapshot(temp_dir.path())
+            .fetch_cockpit_snapshot(temp_dir.path(), Some(caps))
             .await
             .expect("fetch snapshot from mock daemon");
 
@@ -373,6 +408,8 @@ EOF
 
         assert!((state.meter.task_spent_usd - 0.42).abs() < f64::EPSILON);
         assert!((state.meter.daily_spent_usd - 3.25).abs() < f64::EPSILON);
+        assert_eq!(state.meter.per_task_limit_usd, 1.5, "the configured caps");
+        assert_eq!(state.meter.daily_limit_usd, 7.5);
         assert!((state.meter.cache_hit_ratio - 0.85).abs() < f64::EPSILON);
         assert_eq!(state.meter.thinking_tokens, 2048);
         assert_eq!(state.worktrees.len(), 1);
