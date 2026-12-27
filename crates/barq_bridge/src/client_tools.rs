@@ -5,11 +5,9 @@
 //! reaches Barq, so nothing here relies on one.
 
 use crate::config::MizanMode;
-use crate::held_call_gate::{HeldCallGate, protect_paths_gate};
 use crate::mizan::MizanClientTool;
 use barq_sandbox::HostFilesystemLocation;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -25,30 +23,46 @@ const SHORTEST_CUT_TEXT: usize = 900;
 
 /// Names starting with a dot that are ordinary project files. Every other one is closed, at any
 /// depth: such files hold keys, or settings that make git, an editor or an agent start programs.
-const OPEN_DOT_NAMES: [&str; 18] = [
-    ".babelrc",
+const OPEN_DOT_NAMES: [&str; 13] = [
     ".browserslistrc",
     ".dockerignore",
     ".editorconfig",
-    ".eslintrc.json",
     ".gitattributes",
-    ".github",
     ".gitignore",
     ".gitkeep",
     ".htaccess",
     ".npmignore",
     ".nvmrc",
     ".prettierignore",
-    ".prettierrc",
-    ".prettierrc.json",
     ".python-version",
     ".tool-versions",
     ".well-known",
 ];
 /// Other files that hold keys. The app adds the person's own `private_files` setting.
-const SECRET_NAMES: [&str; 3] = ["secrets.yml", "secrets.json", "credentials.json"];
+const SECRET_NAMES: [&str; 5] = [
+    "secrets.yml",
+    "secrets.yaml",
+    "secrets.toml",
+    "secrets.json",
+    "credentials.json",
+];
 const SECRET_PREFIXES: [&str; 4] = ["id_rsa", "id_dsa", "id_ed25519", "id_ecdsa"];
-const SECRET_SUFFIXES: [&str; 6] = [".pem", ".key", ".cert", ".crt", ".p12", ".pfx"];
+const SECRET_SUFFIXES: [&str; 14] = [
+    ".pem",
+    ".key",
+    ".cert",
+    ".crt",
+    ".p12",
+    ".pfx",
+    ".env",
+    ".jks",
+    ".keystore",
+    ".kdbx",
+    ".ppk",
+    ".tfstate",
+    ".tfstate.backup",
+    ".tfvars",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectAction {
@@ -80,6 +94,23 @@ pub struct ProjectCall {
 impl ProjectCall {
     pub fn changes_a_file(&self) -> bool {
         self.action.changes_a_file()
+    }
+
+    /// The text before and after, for the person to judge. No text before means a new file.
+    pub fn change(&self) -> Option<(Option<String>, String)> {
+        match &self.action {
+            ProjectAction::Write { content } => {
+                // `check_kind` let only a file of a sane size through. Text in another encoding
+                // is shown with marks, never left out: that would look like a new file.
+                let before = fs::read(&self.on_disk).ok();
+                let before = before.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                Some((before, content.clone()))
+            }
+            ProjectAction::Edit { old_text, new_text } => {
+                Some((Some(old_text.clone()), new_text.clone()))
+            }
+            ProjectAction::List | ProjectAction::Read { .. } => None,
+        }
     }
 
     pub fn title(&self) -> String {
@@ -173,7 +204,6 @@ pub fn declared_tools() -> Vec<MizanClientTool> {
 pub fn plan_call(
     root: &Path,
     mode: MizanMode,
-    guard_modes: &BTreeMap<String, String>,
     name: &str,
     input: &Value,
 ) -> Result<ProjectCall, String> {
@@ -209,12 +239,6 @@ pub fn plan_call(
     }
 
     let (relative, on_disk) = place(root, requested, changes)?;
-    if changes
-        && let HeldCallGate::Block(reason) =
-            protect_paths_gate(root, &json!({"path": requested}), guard_modes)
-    {
-        return Err(reason);
-    }
     let shown = match relative.as_os_str().is_empty() {
         true => ".".to_string(),
         false => relative.to_string_lossy().into_owned(),
@@ -330,6 +354,7 @@ fn is_closed(name: &str) -> bool {
         || SECRET_NAMES.contains(&name.as_str())
         || SECRET_PREFIXES.iter().any(|start| name.starts_with(start))
         || SECRET_SUFFIXES.iter().any(|end| name.ends_with(end))
+        || (name.ends_with(".json") && name.replace('_', "-").contains("service-account"))
 }
 
 /// Characters that do not show, and spellings Windows reads as another name (`x.pem.`, `x.pem::$DATA`).
@@ -349,8 +374,8 @@ fn check_kind(action: &ProjectAction, shown: &str, on_disk: &Path) -> Result<(),
         ProjectAction::List if !is_dir => Err(format!("there is no folder '{shown}'")),
         ProjectAction::List => Ok(()),
         ProjectAction::Write { .. } if is_dir => Err(format!("'{shown}' is a folder")),
-        ProjectAction::Write { .. } => Ok(()),
-        ProjectAction::Read { .. } | ProjectAction::Edit { .. } => match found {
+        ProjectAction::Write { .. } if found.is_none() => Ok(()),
+        _ => match found {
             Some(file) if file.is_file() && file.len() > LARGEST_FILE_BYTES => {
                 Err(format!("'{shown}' is larger than 5 MB"))
             }
@@ -360,20 +385,11 @@ fn check_kind(action: &ProjectAction, shown: &str, on_disk: &Path) -> Result<(),
     }
 }
 
-pub fn list_folder(folder: &Path) -> Result<String, String> {
-    let entries = fs::read_dir(folder).map_err(|err| format!("cannot list the folder: {err}"))?;
-    let mut names: Vec<String> = entries
-        .filter_map(Result::ok)
-        .map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                true => format!("{name}/"),
-                false => name,
-            }
-        })
-        .collect();
+/// What the model gets of the app's list of a folder, one name per line.
+pub fn folder_output(listing: &str) -> String {
+    let mut names: Vec<String> = listing.lines().map(str::to_string).collect();
     if names.is_empty() {
-        return Ok("[The folder is empty]".to_string());
+        return "[The folder is empty]".to_string();
     }
     names.sort();
     let left_out = names.len().saturating_sub(LISTED_ENTRIES);
@@ -381,7 +397,7 @@ pub fn list_folder(folder: &Path) -> Result<String, String> {
     if left_out > 0 {
         names.push(format!("[{left_out} more are not shown]"));
     }
-    Ok(names.join("\n"))
+    names.join("\n")
 }
 
 /// What the model gets of a read, with a note when that is not everything.
@@ -428,7 +444,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn plan(root: &Path, name: &str, input: Value) -> Result<ProjectCall, String> {
-        plan_call(root, MizanMode::Auto, &BTreeMap::new(), name, &input)
+        plan_call(root, MizanMode::Auto, name, &input)
     }
 
     fn write(root: &Path, path: &str, content: &str) -> Result<ProjectCall, String> {
@@ -537,8 +553,19 @@ mod tests {
             ".aws/credentials",
             ".ssh/config",
             ".npmrc",
+            ".prettierrc",
+            ".eslintrc.json",
+            ".github/hooks/x.json",
+            ".github/workflows/ci.yml",
             ".env",
             ".env.local",
+            "prod.env",
+            "secrets.yaml",
+            "terraform.tfstate",
+            "prod.tfvars",
+            "release.keystore",
+            "conf/my_service-account.json",
+            "service_account_prod.json",
             "deploy.pem",
             "keys/id_rsa",
             "keys/id_dsa",
@@ -547,7 +574,12 @@ mod tests {
             put(repo.path(), path);
             assert_refused(repo.path(), path, "closed to tools");
         }
-        for path in [".gitignore", ".github/workflows/ci.yml", "src/env.rs"] {
+        for path in [
+            ".gitignore",
+            "src/env.rs",
+            "service-account.ts",
+            "docker/etc/x.conf",
+        ] {
             put(repo.path(), path);
             assert!(write(repo.path(), path, "x").is_ok(), "{path}");
         }
@@ -579,17 +611,6 @@ mod tests {
             assert!(write(repo.path(), path, "x").is_err(), "write {path}");
             let read = plan(repo.path(), "read_file", json!({"path": path}));
             assert!(read.is_err(), "read {path}");
-        }
-    }
-
-    #[test]
-    fn the_checks_hold_with_the_guard_off() {
-        let repo = TempDir::new().expect("repo");
-        let off = BTreeMap::from([("protect-paths".to_string(), "off".to_string())]);
-        for path in ["../x", ".git/hooks/pre-commit", ".barq/contract.yaml"] {
-            let input = json!({"path": path, "content": "x"});
-            let call = plan_call(repo.path(), MizanMode::Auto, &off, "write_file", &input);
-            assert!(call.is_err(), "{path}");
         }
     }
 
@@ -652,9 +673,7 @@ mod tests {
     fn plan_mode_reads_but_changes_nothing() {
         let repo = TempDir::new().expect("repo");
         fs::write(repo.path().join("a.txt"), "old").expect("write");
-        let call = |name: &str, input: Value| {
-            plan_call(repo.path(), MizanMode::Plan, &BTreeMap::new(), name, &input)
-        };
+        let call = |name: &str, input: Value| plan_call(repo.path(), MizanMode::Plan, name, &input);
         assert!(call("read_file", json!({"path": "a.txt"})).is_ok());
         assert!(call("write_file", json!({"path": "a.txt", "content": "x"})).is_err());
         let edit = json!({"path": "a.txt", "old_text": "old", "new_text": "x"});
@@ -684,20 +703,52 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_marks_folders_and_says_what_it_left_out() {
+    fn a_listing_is_sorted_and_says_what_it_left_out() {
+        assert_eq!(folder_output(""), "[The folder is empty]");
+        assert_eq!(folder_output("src/\na.txt"), "a.txt\nsrc/");
+        let names: Vec<_> = (0..LISTED_ENTRIES + 2).map(|n| format!("f{n}")).collect();
+        assert!(folder_output(&names.join("\n")).ends_with("[2 more are not shown]"));
+    }
+
+    #[test]
+    fn a_very_large_file_is_neither_read_nor_replaced() {
         let repo = TempDir::new().expect("repo");
-        assert_eq!(
-            list_folder(repo.path()).as_deref(),
-            Ok("[The folder is empty]")
-        );
-        fs::create_dir(repo.path().join("src")).expect("dir");
-        fs::write(repo.path().join("a.txt"), "").expect("write");
-        assert_eq!(list_folder(repo.path()).as_deref(), Ok("a.txt\nsrc/"));
-        for number in 0..LISTED_ENTRIES {
-            fs::write(repo.path().join(format!("f{number}")), "").expect("write");
+        let file = fs::File::create(repo.path().join("big.log")).expect("file");
+        file.set_len(LARGEST_FILE_BYTES + 1).expect("size");
+        for (name, input) in [
+            ("read_file", json!({"path": "big.log"})),
+            ("write_file", json!({"path": "big.log", "content": "x"})),
+        ] {
+            let refused = plan(repo.path(), name, input).err().expect("refused");
+            assert!(refused.contains("larger than 5 MB"), "{name}: {refused}");
         }
-        let long = list_folder(repo.path()).expect("list");
-        assert!(long.ends_with("[2 more are not shown]"));
+    }
+
+    #[test]
+    fn a_card_shows_the_text_before_and_after() {
+        let repo = TempDir::new().expect("repo");
+        let shown = |name: &str, input: Value| plan(repo.path(), name, input).expect("ok").change();
+        let text = |text: &str| text.to_string();
+        let new_file = json!({"path": "a.txt", "content": "new"});
+        assert_eq!(
+            shown("write_file", new_file.clone()),
+            Some((None, text("new")))
+        );
+        fs::write(repo.path().join("a.txt"), "old").expect("write");
+        assert_eq!(
+            shown("write_file", new_file),
+            Some((Some(text("old")), text("new")))
+        );
+        let edit = json!({"path": "a.txt", "old_text": "old", "new_text": "2"});
+        assert_eq!(
+            shown("edit_file", edit),
+            Some((Some(text("old")), text("2")))
+        );
+        assert_eq!(shown("read_file", json!({"path": "a.txt"})), None);
+        fs::write(repo.path().join("latin.txt"), b"caf\xe9").expect("write");
+        let over = json!({"path": "latin.txt", "content": "x"});
+        let (before, _) = shown("write_file", over).expect("a change");
+        assert_eq!(before.as_deref(), Some("caf\u{fffd}"));
     }
 
     #[test]

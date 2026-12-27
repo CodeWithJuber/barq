@@ -6,7 +6,7 @@
 use crate::BARQ_DAEMON_ID;
 use agent_client_protocol::v1::schema as acp;
 use gpui::{App, Entity};
-use project::{AgentId, Project, WorktreeSettings};
+use project::{AgentId, EntryKind, Project, ProjectPath, WorktreeSettings};
 use settings::Settings as _;
 use std::path::Path;
 use util::path_list::PathList;
@@ -45,23 +45,24 @@ pub(crate) fn check_request(
     changes: bool,
     cx: &App,
 ) -> Result<(), agent_client_protocol::Error> {
-    if meta.and_then(|meta| meta.get(FOR_SERVER_MODEL)) != Some(&true.into()) {
+    if !is_for_server_model(meta) {
         return Ok(());
     }
     let project = project.read(cx);
     let refusal = match project.project_path_for_absolute_path(path, cx) {
         None => "the file is not in an open folder",
         Some(path) => {
-            let global = WorktreeSettings::get_global(cx);
-            let local = WorktreeSettings::get(Some((&path).into()), cx);
-            let is_private = [global, local].iter().any(|settings| {
-                settings.is_path_private(&path.path) || settings.is_path_excluded(&path.path)
-            });
             let has_unsaved_changes = project
                 .get_open_buffer(&path, cx)
                 .is_some_and(|buffer| buffer.read(cx).is_dirty());
-            if is_private {
+            // Its list of names would look empty.
+            let is_unloaded = project.entry_for_path(&path, cx).is_some_and(|entry| {
+                matches!(entry.kind, EntryKind::UnloadedDir | EntryKind::PendingDir)
+            });
+            if is_private(&path, cx) {
                 "the project's settings keep this file private"
+            } else if is_unloaded {
+                "the editor has not loaded this folder, as with folders git ignores"
             } else if changes && has_unsaved_changes {
                 "the file has unsaved changes in the editor; the person must save it first"
             } else {
@@ -70,6 +71,50 @@ pub(crate) fn check_request(
         }
     };
     Err(agent_client_protocol::Error::invalid_request().data(serde_json::json!({REFUSAL: refusal})))
+}
+
+/// The names in a folder of the project, for a server's model: what the project panel holds, without
+/// what the person keeps private. `None` for anything else than such a request for a folder.
+pub(crate) fn list_folder(
+    meta: Option<&acp::Meta>,
+    project: &Entity<Project>,
+    path: &Path,
+    cx: &App,
+) -> Option<String> {
+    if !is_for_server_model(meta) {
+        return None;
+    }
+    let project = project.read(cx);
+    let folder = project.project_path_for_absolute_path(path, cx)?;
+    let worktree = project.worktree_for_id(folder.worktree_id, cx)?.read(cx);
+    if !worktree.entry_for_path(&folder.path)?.is_dir() {
+        return None;
+    }
+    let names = worktree.child_entries(&folder.path).filter_map(|entry| {
+        let path = (folder.worktree_id, entry.path.clone()).into();
+        if is_private(&path, cx) {
+            return None;
+        }
+        let name = entry.path.file_name()?;
+        Some(match entry.is_dir() {
+            true => format!("{name}/"),
+            false => name.to_string(),
+        })
+    });
+    Some(names.collect::<Vec<_>>().join("\n"))
+}
+
+fn is_for_server_model(meta: Option<&acp::Meta>) -> bool {
+    meta.and_then(|meta| meta.get(FOR_SERVER_MODEL)) == Some(&true.into())
+}
+
+/// By the `private_files` and `file_scan_exclusions` settings, the person's and the project's.
+fn is_private(path: &ProjectPath, cx: &App) -> bool {
+    let global = WorktreeSettings::get_global(cx);
+    let local = WorktreeSettings::get(Some(path.into()), cx);
+    [global, local].iter().any(|settings| {
+        settings.is_path_private(&path.path) || settings.is_path_excluded(&path.path)
+    })
 }
 
 #[cfg(test)]
@@ -148,6 +193,23 @@ mod tests {
             let path = Path::new(path!("/work/shop/clients.csv"));
             assert!(check_request(None, &project, path, false, cx).is_ok());
         });
+    }
+
+    #[gpui::test]
+    async fn a_folder_the_editor_has_not_loaded_is_not_called_empty(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let files = serde_json::json!({
+            ".git": {}, ".gitignore": "built", "built": {"x.js": ""}, "src": {"a.rs": ""},
+        });
+        fs.insert_tree(path!("/work/shop"), files).await;
+        let project = Project::test(fs, [Path::new(path!("/work/shop"))], cx).await;
+        let built = refusal(&project, path!("/work/shop/built"), false, cx);
+        assert!(built.is_some_and(|text| text.contains("not loaded")));
+        assert_eq!(refusal(&project, path!("/work/shop/src"), false, cx), None);
     }
 
     #[gpui::test]
