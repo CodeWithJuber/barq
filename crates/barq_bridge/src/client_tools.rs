@@ -78,7 +78,8 @@ impl ProjectAction {
     }
 }
 
-/// A call that passed every check, with the file or folder it is about.
+/// A call that passed every check, with the file or folder it is about. Two are equal only when they
+/// would do the same to the same text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectCall {
     pub action: ProjectAction,
@@ -89,28 +90,13 @@ pub struct ProjectCall {
     pub app_path: PathBuf,
     /// With every link resolved; what the checks were made on.
     pub on_disk: PathBuf,
+    /// The text before and after, for the person to judge. No text before means a new file.
+    pub change: Option<(Option<String>, String)>,
 }
 
 impl ProjectCall {
     pub fn changes_a_file(&self) -> bool {
         self.action.changes_a_file()
-    }
-
-    /// The text before and after, for the person to judge. No text before means a new file.
-    pub fn change(&self) -> Option<(Option<String>, String)> {
-        match &self.action {
-            ProjectAction::Write { content } => {
-                // `check_kind` let only a file of a sane size through. Text in another encoding
-                // is shown with marks, never left out: that would look like a new file.
-                let before = fs::read(&self.on_disk).ok();
-                let before = before.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-                Some((before, content.clone()))
-            }
-            ProjectAction::Edit { old_text, new_text } => {
-                Some((Some(old_text.clone()), new_text.clone()))
-            }
-            ProjectAction::List | ProjectAction::Read { .. } => None,
-        }
     }
 
     pub fn title(&self) -> String {
@@ -244,11 +230,25 @@ pub fn plan_call(
         false => relative.to_string_lossy().into_owned(),
     };
     check_kind(&action, &shown, &on_disk)?;
+    let change = match &action {
+        ProjectAction::Write { content } => {
+            // Text in another encoding is shown with marks, never left out: that would look like
+            // a new file.
+            let before = fs::read(&on_disk).ok();
+            let before = before.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            Some((before, content.clone()))
+        }
+        ProjectAction::Edit { old_text, new_text } => {
+            Some((Some(old_text.clone()), new_text.clone()))
+        }
+        ProjectAction::List | ProjectAction::Read { .. } => None,
+    };
     Ok(ProjectCall {
         action,
         app_path: root.join(&relative),
         shown,
         on_disk,
+        change,
     })
 }
 
@@ -727,7 +727,7 @@ mod tests {
     #[test]
     fn a_card_shows_the_text_before_and_after() {
         let repo = TempDir::new().expect("repo");
-        let shown = |name: &str, input: Value| plan(repo.path(), name, input).expect("ok").change();
+        let shown = |name: &str, input: Value| plan(repo.path(), name, input).expect("ok").change;
         let text = |text: &str| text.to_string();
         let new_file = json!({"path": "a.txt", "content": "new"});
         assert_eq!(
