@@ -47,6 +47,10 @@ pub enum MizanError {
     #[error("Mizan SSE stream protocol error: {detail}")]
     StreamProtocol { detail: String },
 
+    /// An `error` event: Mizan's own words for the person.
+    #[error("Mizan: {message}")]
+    Reported { message: String },
+
     #[error("unsupported Mizan session mode '{mode}' (expected auto, auto_edits, ask, or plan)")]
     UnsupportedMode { mode: String },
 
@@ -68,7 +72,7 @@ impl MizanError {
             Self::Unreachable { .. } => (-32045, "mizan_unreachable"),
             Self::Timeout { .. } => (-32046, "mizan_timeout"),
             Self::HttpStatus { .. } => (-32047, "mizan_http_error"),
-            Self::StreamProtocol { .. } => (-32048, "mizan_stream_error"),
+            Self::StreamProtocol { .. } | Self::Reported { .. } => (-32048, "mizan_stream_error"),
             Self::UnsupportedMode { .. } => (-32602, "unsupported_mode"),
             Self::UnsupportedModel { .. } => (-32602, "unsupported_model"),
             Self::Cancelled => (-32800, "mizan_cancelled"),
@@ -149,6 +153,27 @@ pub struct MizanChatStreamRequest {
     /// A model the person picked for this chat; absent means the server's own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_override: Option<String>,
+    /// Tools Barq runs itself, on the project open in the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_tools: Vec<MizanClientTool>,
+    /// Sent with the tools: Mizan then keeps its own server-side file tools out of this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<MizanClientWorkspace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MizanClientTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    /// Mizan runs a read-only tool without asking, in every mode.
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MizanClientWorkspace {
+    /// The project folder's name, never its path.
+    pub name: String,
 }
 
 /// One row of `GET /api/models`: a model this person may pick for a chat. A price the server
@@ -316,7 +341,17 @@ pub enum MizanSseEvent {
         title: String,
         arguments: Option<serde_json::Value>,
         decision_path: Option<String>,
+        /// How long Mizan waits for the person's answer.
+        answer_within: Duration,
+        /// Mizan asks about this call every time, so "Always allow" would be a false promise.
+        always_asks: bool,
         attestation: MizanAttestation,
+    },
+    /// Mizan's model uses one of the tools Barq declared; the run waits for the answer.
+    ClientToolCall {
+        call_id: String,
+        name: String,
+        input: serde_json::Value,
     },
     ModeChanged {
         mode: MizanMode,
@@ -335,6 +370,19 @@ pub enum MizanSseEvent {
         code: Option<String>,
     },
 }
+
+/// Ids from the stream become one segment of a URL, so they may not carry `/`, `..` or `?`.
+fn is_plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Mizan's documented wait for an approval, for a frame that does not say.
+const APPROVAL_WAIT: Duration = Duration::from_secs(600);
+/// A bound on what a frame may ask for, so a bad number cannot overflow the deadline.
+const LONGEST_APPROVAL_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub fn validate_mizan_server_url(raw: &str) -> Result<String, MizanError> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -479,6 +527,7 @@ impl MizanClient {
         let request_timeout = Duration::from_millis(config.request_timeout_ms.max(250));
         let http = reqwest::Client::builder()
             .connect_timeout(health_timeout)
+            .redirect_policy(same_origin_redirects())
             .build()
             .map_err(|err| MizanError::Unreachable {
                 endpoint: base_url.clone(),
@@ -518,6 +567,7 @@ impl MizanClient {
         let timeout = Duration::from_millis(config.health_timeout_ms.max(100));
         let http = reqwest::Client::builder()
             .connect_timeout(timeout)
+            .redirect_policy(same_origin_redirects())
             .build()
             .map_err(|err| MizanError::Unreachable {
                 endpoint: base_url.clone(),
@@ -585,27 +635,55 @@ impl MizanClient {
         })
     }
 
+    /// `decision_path` comes from the stream and the request carries the user's key, so a full
+    /// URL is followed only on the configured server.
+    fn approval_endpoint(
+        &self,
+        approval_id: &str,
+        decision_path: Option<&str>,
+    ) -> Result<String, MizanError> {
+        let refused = |url: &str, reason: &str| MizanError::InvalidServerUrl {
+            url: url.to_string(),
+            reason: reason.to_string(),
+        };
+        let raw = match decision_path {
+            Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                validate_mizan_server_url(url)?
+            }
+            Some(path) => format!("{}/{}", self.base_url, path.trim_start_matches('/')),
+            None => format!("{}/api/chat/approvals/{approval_id}", self.base_url),
+        };
+        let parse =
+            |url: &str| reqwest::Url::parse(url).map_err(|err| refused(url, &err.to_string()));
+        // Compared after parsing, which resolves any `..`.
+        let (url, base) = (parse(&raw)?, parse(&self.base_url)?);
+        let under = |folder: &str| {
+            let prefix = format!("{}/api/chat/{folder}/", base.path().trim_end_matches('/'));
+            url.path().starts_with(&prefix)
+        };
+        if url.origin() != base.origin() || !(under("approvals") || under("held")) {
+            return Err(refused(
+                &raw,
+                "an approval may only be answered on the configured server",
+            ));
+        }
+        Ok(raw)
+    }
+
+    /// Tells Mizan no one will answer this approval, so the run stops waiting for it.
+    pub async fn withdraw_approval(&self, approval_id: &str) -> Result<(), MizanError> {
+        let endpoint = self.approval_endpoint(approval_id, None)?;
+        self.send_checked(self.http.delete(&endpoint), &endpoint, self.request_timeout)
+            .await?;
+        Ok(())
+    }
+
     pub async fn submit_approval(
         &self,
         decision: &MizanApprovalDecision,
     ) -> Result<(), MizanError> {
-        let endpoint = match decision.decision_path.as_deref() {
-            Some(path) if path.starts_with("http://") || path.starts_with("https://") => {
-                validate_mizan_server_url(path)?
-            }
-            Some(path) => {
-                let normalized = if path.starts_with('/') {
-                    path.to_string()
-                } else {
-                    format!("/{path}")
-                };
-                format!("{}{}", self.base_url, normalized)
-            }
-            None => format!(
-                "{}/api/chat/approvals/{}",
-                self.base_url, decision.approval_id
-            ),
-        };
+        let endpoint =
+            self.approval_endpoint(&decision.approval_id, decision.decision_path.as_deref())?;
 
         let is_held = endpoint.contains("/held/");
         let decision_str = if !decision.approved {
@@ -618,6 +696,18 @@ impl MizanClient {
         let body = serde_json::json!({
             "decision": decision_str,
         });
+        self.post_json(&endpoint, &body, self.request_timeout).await
+    }
+
+    /// Gives Mizan the result of a tool call it sent to Barq. Each call takes one answer.
+    pub async fn answer_client_tool(
+        &self,
+        call_id: &str,
+        output: &str,
+        is_error: bool,
+    ) -> Result<(), MizanError> {
+        let endpoint = format!("{}/api/chat/client-tools/{call_id}", self.base_url);
+        let body = serde_json::json!({"output": output, "is_error": is_error});
         self.post_json(&endpoint, &body, self.request_timeout).await
     }
 
@@ -655,13 +745,15 @@ impl MizanClient {
         self.get_json(&endpoint, self.health_timeout).await
     }
 
-    async fn get_json(
+    /// Sends with the user's key and turns any answer but a success into an error.
+    async fn send_checked(
         &self,
+        request: reqwest::RequestBuilder,
         endpoint: &str,
         timeout: Duration,
-    ) -> Result<serde_json::Value, MizanError> {
-        let request_builder = apply_auth_header(self.http.get(endpoint), &self.api_key);
-        let response = tokio::time::timeout(timeout, request_builder.send())
+    ) -> Result<reqwest::Response, MizanError> {
+        let request = apply_auth_header(request, &self.api_key);
+        let response = tokio::time::timeout(timeout, request.send())
             .await
             .map_err(|_| MizanError::Timeout {
                 endpoint: endpoint.to_string(),
@@ -670,14 +762,24 @@ impl MizanClient {
             .map_err(|err| classify_reqwest_error(endpoint, timeout, err))?;
 
         let status = response.status();
-        if !status.is_success() {
-            let err_body = read_error_body(response).await;
-            return Err(MizanError::HttpStatus {
-                endpoint: endpoint.to_string(),
-                status: status.as_u16(),
-                body: err_body,
-            });
+        if status.is_success() {
+            return Ok(response);
         }
+        Err(MizanError::HttpStatus {
+            endpoint: endpoint.to_string(),
+            status: status.as_u16(),
+            body: read_error_body(response).await,
+        })
+    }
+
+    async fn get_json(
+        &self,
+        endpoint: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, MizanError> {
+        let response = self
+            .send_checked(self.http.get(endpoint), endpoint, timeout)
+            .await?;
 
         let content_type_is_html = response
             .headers()
@@ -711,29 +813,12 @@ impl MizanClient {
             detail: format!("failed to serialize request payload: {err}"),
         })?;
 
-        let request_builder = apply_auth_header(
-            self.http
-                .post(endpoint)
-                .header(reqwest::header::CONTENT_TYPE, "application/json"),
-            &self.api_key,
-        );
-        let response = tokio::time::timeout(timeout, request_builder.body(payload).send())
-            .await
-            .map_err(|_| MizanError::Timeout {
-                endpoint: endpoint.to_string(),
-                timeout_ms: timeout.as_millis() as u64,
-            })?
-            .map_err(|err| classify_reqwest_error(endpoint, timeout, err))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let err_body = read_error_body(response).await;
-            return Err(MizanError::HttpStatus {
-                endpoint: endpoint.to_string(),
-                status: status.as_u16(),
-                body: err_body,
-            });
-        }
+        let request = self
+            .http
+            .post(endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload);
+        self.send_checked(request, endpoint, timeout).await?;
         Ok(())
     }
 }
@@ -855,14 +940,45 @@ async fn execute_health_probe(
     Ok(parsed)
 }
 
+/// `X-API-Key` is not a header reqwest drops when a redirect leaves the host, so such a redirect
+/// is not followed.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let stays = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if stays && attempt.previous().len() <= 5 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// The sentence inside a JSON error body, or the body as it came.
+fn plain_error_text(body: &str) -> String {
+    let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    [
+        "/message",
+        "/detail",
+        "/error",
+        "/detail/message",
+        "/error/message",
+    ]
+    .iter()
+    .find_map(|path| parsed.pointer(path)?.as_str())
+    .unwrap_or(body)
+    .to_string()
+}
+
 async fn read_error_body(response: reqwest::Response) -> String {
     match response.bytes().await {
         Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes).trim().to_string();
-            if text.len() > 512 {
-                format!("{}...", &text[..512])
-            } else {
-                text
+            let text = plain_error_text(String::from_utf8_lossy(&bytes).trim());
+            match text.char_indices().nth(512) {
+                Some((cut, _)) => format!("{}...", &text[..cut]),
+                None => text,
             }
         }
         Err(_) => String::new(),
@@ -1025,9 +1141,9 @@ fn parse_sse_frame(raw_frame: &str) -> Result<Option<MizanSseEvent>, MizanError>
                 .or_else(|| value.get("id"))
                 .and_then(|val| val.as_str())
                 .map(str::trim)
-                .filter(|val| !val.is_empty())
+                .filter(|val| is_plain_id(val))
                 .ok_or_else(|| MizanError::StreamProtocol {
-                    detail: "approval_held frame missing approval_id".to_string(),
+                    detail: "approval_held frame has no usable approval_id".to_string(),
                 })?
                 .to_string();
             let tool_name = value
@@ -1045,6 +1161,7 @@ fn parse_sse_frame(raw_frame: &str) -> Result<Option<MizanSseEvent>, MizanError>
                 .get("title")
                 .or_else(|| value.get("reason"))
                 .and_then(|val| val.as_str())
+                .filter(|title| !title.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Mizan tool approval: {tool_name}"));
             let arguments = value
@@ -1055,6 +1172,16 @@ fn parse_sse_frame(raw_frame: &str) -> Result<Option<MizanSseEvent>, MizanError>
                 .get("decision_path")
                 .and_then(|val| val.as_str())
                 .map(str::to_string);
+            let answer_within = value
+                .get("expires_in")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(APPROVAL_WAIT, |secs| {
+                    Duration::from_secs(secs).min(LONGEST_APPROVAL_WAIT)
+                });
+            let always_asks = value
+                .get("always_asks")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             Ok(Some(MizanSseEvent::ApprovalHeld {
                 approval_id,
                 tool_call_id,
@@ -1062,6 +1189,8 @@ fn parse_sse_frame(raw_frame: &str) -> Result<Option<MizanSseEvent>, MizanError>
                 title,
                 arguments,
                 decision_path,
+                answer_within,
+                always_asks,
                 attestation,
             }))
         }
@@ -1105,6 +1234,19 @@ fn parse_sse_frame(raw_frame: &str) -> Result<Option<MizanSseEvent>, MizanError>
                 detail,
                 status: "active".to_string(),
             })))
+        }
+        "client_tool_call" => {
+            let text = |key: &str| value.get(key).and_then(|val| val.as_str());
+            let call_id = text("call_id")
+                .filter(|id| is_plain_id(id))
+                .ok_or_else(|| MizanError::StreamProtocol {
+                    detail: "client_tool_call frame has no usable call_id".to_string(),
+                })?;
+            Ok(Some(MizanSseEvent::ClientToolCall {
+                call_id: call_id.to_string(),
+                name: text("name").unwrap_or_default().to_string(),
+                input: value.get("input").cloned().unwrap_or_default(),
+            }))
         }
         "tool_start" | "tool_result" => {
             let tool_name = value
@@ -1451,6 +1593,8 @@ mod tests {
             content: "hi".to_string(),
             permission_mode: None,
             model_override: model_override.map(str::to_string),
+            client_tools: Vec::new(),
+            workspace: None,
         };
         let unpicked = serde_json::to_value(request(None)).expect("serialize");
         assert!(unpicked.get("model_override").is_none(), "{unpicked}");
@@ -1569,6 +1713,134 @@ mod tests {
         );
 
         server.await.expect("mock server done");
+    }
+
+    #[test]
+    fn an_approval_frame_says_how_long_to_wait_and_never_has_a_blank_title() {
+        let held = |fields: &str| {
+            let frame = format!(
+                "event: approval_request\ndata: {{\"approval_id\":\"a\",\"tool\":\"bash\"{fields}}}\n\n"
+            );
+            let events = SseFrameParser::default().push_bytes(frame.as_bytes());
+            match events.expect("parse").remove(0) {
+                MizanSseEvent::ApprovalHeld {
+                    title,
+                    answer_within,
+                    always_asks,
+                    ..
+                } => (title, answer_within.as_secs(), always_asks),
+                other => panic!("expected an approval, got {other:?}"),
+            }
+        };
+        let title = "Mizan tool approval: bash".to_string();
+        assert_eq!(held(""), (title.clone(), 600, false));
+        assert_eq!(
+            held(",\"reason\":\"\",\"expires_in\":45,\"always_asks\":true"),
+            (title, 45, true)
+        );
+        assert_eq!(held(",\"expires_in\":18446744073709551615").1, 86_400);
+    }
+
+    #[test]
+    fn an_approval_is_only_answered_on_the_configured_server() {
+        let mut cfg = MizanConfig::default();
+        cfg.enabled = true;
+        cfg.server_url = Some("https://mizan.example".to_string());
+        let client = MizanClient::from_config(&cfg, "mzn_test_key".to_string()).expect("client");
+        let endpoint = |path| client.approval_endpoint("a1", path);
+        let own = "https://mizan.example/api/chat/held/a1";
+        for path in ["/api/chat/held/a1", "api/chat/held/a1", own] {
+            assert_eq!(endpoint(Some(path)).expect("own server"), own);
+        }
+        assert_eq!(
+            endpoint(None).expect("default"),
+            "https://mizan.example/api/chat/approvals/a1"
+        );
+        for path in [
+            "https://attacker.example/api/chat/held/a1",
+            "https://mizan.example.attacker.example/a1",
+            "https://mizan.example:8443/a1",
+            "https://mizan.example@attacker.example/a1",
+            "//attacker.example/a1",
+            "/api/chat/held/../../auth/me",
+            "/api/chat/session-1",
+        ] {
+            assert!(endpoint(Some(path)).is_err(), "{path}");
+        }
+        for id in ["a1", "0af_9-B"] {
+            assert!(is_plain_id(id), "{id}");
+        }
+        for id in ["", "..", "../x", "a/b", "a?b", "a%2fb"] {
+            assert!(!is_plain_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_client_tool_call_carries_its_id_name_and_input() {
+        let parse = |data: &str| parse_sse_frame(&format!("event: client_tool_call\ndata: {data}"));
+        let call = parse(r#"{"call_id":"0af9","name":"read_file","input":{"path":"a.txt"}}"#);
+        assert_eq!(
+            call.expect("parse"),
+            Some(MizanSseEvent::ClientToolCall {
+                call_id: "0af9".to_string(),
+                name: "read_file".to_string(),
+                input: serde_json::json!({"path": "a.txt"}),
+            })
+        );
+        // The id goes into a URL.
+        for data in [r#"{"name":"x"}"#, r#"{"call_id":"../stop","name":"x"}"#] {
+            assert!(parse(data).is_err(), "{data}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_host_is_not_followed_with_the_key() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let own = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let elsewhere = other.local_addr().expect("addr");
+        let mut cfg = MizanConfig::default();
+        cfg.enabled = true;
+        cfg.server_url = Some(format!("http://{}", own.local_addr().expect("addr")));
+        let client = MizanClient::from_config(&cfg, "mzn_test_key".to_string()).expect("client");
+        let answer = tokio::spawn(async move {
+            let (mut socket, _) = own.accept().await.expect("accept");
+            let mut request = [0_u8; 2048];
+            let _ = socket.read(&mut request).await.expect("read");
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{elsewhere}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(reply.as_bytes()).await.expect("write");
+        });
+        let result = client.list_approvals().await;
+        answer.await.expect("server");
+        assert!(
+            matches!(result, Err(MizanError::HttpStatus { status: 302, .. })),
+            "{result:?}"
+        );
+        let visited =
+            tokio::time::timeout(std::time::Duration::from_millis(100), other.accept()).await;
+        assert!(visited.is_err(), "the other host must hear nothing");
+    }
+
+    #[test]
+    fn an_error_body_reads_as_a_sentence() {
+        for (body, text) in [
+            (r#"{"detail":"Daily limit reached"}"#, "Daily limit reached"),
+            (r#"{"error":{"message":"Bad key"}}"#, "Bad key"),
+            (
+                r#"{"detail":[{"loc":["body"]}]}"#,
+                r#"{"detail":[{"loc":["body"]}]}"#,
+            ),
+            ("plain words", "plain words"),
+            ("", ""),
+        ] {
+            assert_eq!(plain_error_text(body), text);
+        }
     }
 
     #[test]
@@ -1892,6 +2164,8 @@ mod tests {
                 content: "Reply with exactly: BARQ_OK".to_string(),
                 permission_mode: Some(MizanMode::Plan),
                 model_override: None,
+                client_tools: Vec::new(),
+                workspace: None,
             })
             .await
             .expect("live POST /api/chat/stream (plan mode)");

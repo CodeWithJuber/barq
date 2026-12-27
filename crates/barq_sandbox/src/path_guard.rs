@@ -77,6 +77,9 @@ impl HostFilesystemLocation {
 }
 
 fn canonicalize_with_nonexistent_leaf(path: &Path) -> Result<PathBuf, SandboxError> {
+    // Without a trailing `/` or `/.`: with one, a link to a file or to nothing looks missing.
+    let path = path.components().collect::<PathBuf>();
+    let path = path.as_path();
     if path.exists() {
         return Ok(fs::canonicalize(path)?);
     }
@@ -84,6 +87,13 @@ fn canonicalize_with_nonexistent_leaf(path: &Path) -> Result<PathBuf, SandboxErr
     let mut missing_segments = Vec::new();
     let mut cursor = path;
     while !cursor.exists() {
+        // A link whose target is missing: writing to it creates the target, wherever that is.
+        if cursor.symlink_metadata().is_ok() {
+            return Err(SandboxError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} is a link to something missing", cursor.display()),
+            )));
+        }
         let Some(file_name) = cursor.file_name() else {
             return Err(SandboxError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -109,4 +119,45 @@ fn canonicalize_with_nonexistent_leaf(path: &Path) -> Result<PathBuf, SandboxErr
         }
     }
     Ok(resolved)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    #[test]
+    fn a_link_to_a_missing_target_is_not_a_new_file_in_the_workspace() {
+        let workspace = TempDir::new().expect("workspace");
+        let outside = TempDir::new().expect("outside");
+        symlink(
+            outside.path().join("not-there-yet"),
+            workspace.path().join("notes.txt"),
+        )
+        .expect("link");
+        symlink(outside.path().join("no-dir"), workspace.path().join("docs")).expect("link");
+        fs::write(outside.path().join("there.txt"), "x").expect("write");
+        symlink(
+            outside.path().join("there.txt"),
+            workspace.path().join("there.txt"),
+        )
+        .expect("link");
+
+        for path in [
+            "notes.txt",
+            "notes.txt/",
+            "notes.txt/.",
+            "docs/new.md",
+            "there.txt",
+            "there.txt/",
+            "there.txt/.",
+        ] {
+            let result = HostFilesystemLocation::capture_write(workspace.path(), Path::new(path));
+            assert!(result.is_err(), "{path}: {result:?}");
+        }
+        let new_file =
+            HostFilesystemLocation::capture_write(workspace.path(), Path::new("src/new/file.rs"));
+        assert!(new_file.is_ok(), "a new file in a new folder: {new_file:?}");
+    }
 }

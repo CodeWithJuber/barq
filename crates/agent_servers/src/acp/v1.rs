@@ -1436,6 +1436,7 @@ impl AgentConnection for AcpConnection {
             Err(error) => return Task::ready(Err(error)),
         };
         let name = self.id.0.clone();
+        let barq_meta = crate::barq_files::session_meta(&self.id, &project, &work_dirs, cx);
         let mcp_servers = self.mcp_servers_for_project(&project, cx);
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
 
@@ -1443,6 +1444,7 @@ impl AgentConnection for AcpConnection {
             let (response_sender, response_received) = futures::channel::oneshot::channel();
             let (registered, registration_finished) = futures::channel::oneshot::channel();
             let mut request = directories.into_new_session_request(mcp_servers);
+            request.meta = barq_meta;
             if sends_initial_config_options {
                 // The default-application pass below still runs, so defaults the agent ignored
                 // here (for example, ones that depend on another option) get another chance.
@@ -1630,6 +1632,7 @@ impl AgentConnection for AcpConnection {
         }
 
         let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let barq_meta = crate::barq_files::session_meta(&self.id, &project, &work_dirs, cx);
         self.open_or_create_session(
             session_id,
             project,
@@ -1638,12 +1641,10 @@ impl AgentConnection for AcpConnection {
             true,
             move |connection, session_id, directories, applied| {
                 Box::pin(async move {
-                    let response = ordered_response(
-                        &connection,
-                        directories.into_load_session_request(session_id.clone(), mcp_servers),
-                        applied,
-                    )
-                    .await?;
+                    let mut request =
+                        directories.into_load_session_request(session_id.clone(), mcp_servers);
+                    request.meta = barq_meta;
+                    let response = ordered_response(&connection, request, applied).await?;
                     Ok(SessionConfigResponse {
                         modes: response.modes,
                         config_options: response.config_options,
@@ -9335,6 +9336,129 @@ exit 7
     }
 
     #[gpui::test]
+    async fn file_requests_for_a_server_model_go_through_barqs_checks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (agent_sender, agent_receiver) = futures::channel::oneshot::channel();
+        let (connection, project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent_with_handle(None, Some(agent_sender), cx).await;
+        let agent = agent_receiver.await.expect("fake agent handle");
+        let work_dirs = PathList::new(&[std::path::Path::new("/a")]);
+        let id = acp_v2::SessionId::new("files");
+        let _thread = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .load_session(id, project, work_dirs, None, cx)
+            })
+            .await
+            .expect("load session");
+        cx.background_executor.allow_parking();
+
+        let mark = acp::Meta::from_iter([("barq_for_server_model".to_string(), true.into())]);
+        for (meta, path, saved) in [
+            (Some(&mark), "/a/x.txt", true),
+            (Some(&mark), "/a/k.pem", false),
+            // Another agent does not send the mark and is not affected.
+            (None, "/a/k.pem", true),
+        ] {
+            let mut request = acp::WriteTextFileRequest::new("files", path, "text");
+            request.meta = meta.cloned();
+            let result = agent.send_request(request).block_task().await;
+            assert_eq!(result.is_ok(), saved, "{path}: {result:?}");
+            if let Err(error) = result {
+                assert!(error.data.expect("a reason")["barq_refusal"].is_string());
+            }
+        }
+        cx.run_until_parked();
+
+        let read = |path: &str, meta: Option<&acp::Meta>| {
+            let mut request = acp::ReadTextFileRequest::new("files", path);
+            request.meta = meta.cloned();
+            agent.send_request(request).block_task()
+        };
+        let listing = read("/a", Some(&mark)).await.expect("a listing");
+        assert_eq!(listing.content, "x.txt", "k.pem is private");
+        assert!(read("/a/k.pem", Some(&mark)).await.is_err());
+        assert!(read("/a", None).await.is_err(), "a folder is no text file");
+    }
+
+    #[gpui::test]
+    async fn barq_is_told_that_its_folder_is_open(cx: &mut gpui::TestAppContext) {
+        init_settings_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/", serde_json::json!({ "a": {}, "b": {} }))
+            .await;
+        let project = project::Project::test(fs, [std::path::Path::new("/a")], cx).await;
+        let mut harness = test_support::connect_fake_acp_connection(project.clone(), cx).await;
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let _agent_io_task = cx.background_spawn(
+            Agent
+                .v1()
+                .name("barq-folder-test-agent")
+                .on_receive_request(
+                    {
+                        let told = told.clone();
+                        async move |request: acp::NewSessionRequest, responder, _cx| {
+                            told.lock().expect("told").push(request.meta);
+                            responder.respond(acp::NewSessionResponse::new("new"))
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    {
+                        let told = told.clone();
+                        async move |request: acp::LoadSessionRequest, responder, _cx| {
+                            told.lock().expect("told").push(request.meta);
+                            responder.respond(acp::LoadSessionResponse::new())
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport),
+        );
+        let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
+        let _client_io_task = cx.background_spawn(connect_client_future(
+            "barq-folder-test-client",
+            client_transport,
+            harness.connection.dispatch_tx.clone(),
+            connection_tx,
+            futures::future::pending(),
+        ));
+        let connection = Rc::get_mut(&mut harness.connection).expect("the only handle");
+        connection.connection = connection_rx.await.expect("receive SDK connection");
+        connection.id = AgentId(crate::BARQ_DAEMON_ID.into());
+
+        let connection = harness.connection.clone();
+        let folder = |path: &str| PathList::new(&[std::path::PathBuf::from(path)]);
+        for path in ["/a", "/b"] {
+            cx.update(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), folder(path), cx)
+            })
+            .await
+            .expect("new session");
+        }
+        let id = acp_v2::SessionId::new("loaded");
+        cx.update(|cx| connection.load_session(id, project, folder("/a"), None, cx))
+            .await
+            .expect("load session");
+        let open: Vec<_> = told
+            .lock()
+            .expect("told")
+            .iter()
+            .map(|meta| {
+                meta.as_ref()
+                    .is_some_and(|meta| meta.contains_key("barq_folder_open"))
+            })
+            .collect();
+        assert_eq!(open, [true, false, true]);
+    }
+
+    #[gpui::test]
     async fn test_permission_rpc_cancellation_does_not_cancel_successor(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -10724,9 +10848,15 @@ fn handle_write_text_file(
         let result: Result<_, agent_client_protocol::Error> = async {
             thread
                 .update(cx, |thread, cx| {
-                    thread.write_text_file(args.path, args.content, cx)
+                    let (meta, project) = (args.meta.as_ref(), thread.project());
+                    crate::barq_files::check_request(meta, project, &args.path, true, cx)?;
+                    Ok::<_, agent_client_protocol::Error>(thread.write_text_file(
+                        args.path,
+                        args.content,
+                        cx,
+                    ))
                 })
-                .map_err(agent_client_protocol::Error::from)?
+                .map_err(agent_client_protocol::Error::from)??
                 .await?;
             Ok(())
         }
@@ -10761,9 +10891,18 @@ fn handle_read_text_file(
             .run_until_cancelled(async {
                 thread
                     .update(cx, |thread, cx| {
-                        thread.read_text_file(args.path, args.line, args.limit, false, cx)
+                        let (meta, project) = (args.meta.as_ref(), thread.project());
+                        crate::barq_files::check_request(meta, project, &args.path, false, cx)?;
+                        if let Some(names) =
+                            crate::barq_files::list_folder(meta, project, &args.path, cx)
+                        {
+                            return Ok(Task::ready(Ok(names)));
+                        }
+                        Ok::<_, agent_client_protocol::Error>(
+                            thread.read_text_file(args.path, args.line, args.limit, false, cx),
+                        )
                     })
-                    .map_err(agent_client_protocol::Error::from)?
+                    .map_err(agent_client_protocol::Error::from)??
                     .await
                     .map_err(agent_client_protocol::Error::from)
             })
