@@ -526,8 +526,14 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    /// Two tests write a script and run it straight away. If the other one forks in between, the
+    /// forked child briefly holds the script's write handle and Linux refuses to run the file
+    /// ("Text file busy", ETXTBSY; seen on CI). So they take turns, as in `barq_ui::daemon_client`.
+    static SCRIPT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn async_os_keychain_fails_loud_when_binary_missing_or_empty_readback() {
+        let _turn = SCRIPT_TURN.lock().await;
         let missing = AsyncOsKeychain::with_binary("/nonexistent/barq-keychain-cli");
         let missing_err = missing
             .store_and_verify("barq", "openai", "sk-test-123")
@@ -568,6 +574,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn async_os_keychain_detects_nonzero_exit_and_mismatch_and_verifies_roundtrip() {
+        let _turn = SCRIPT_TURN.lock().await;
         let temp_dir = tempfile::TempDir::new().expect("temp dir");
         let failing_script = temp_dir.path().join("fail_keychain.sh");
         fs::write(
