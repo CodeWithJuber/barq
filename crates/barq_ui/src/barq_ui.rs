@@ -660,8 +660,9 @@ pub fn init(cx: &mut gpui::App) {
 }
 
 /// The cost line under the agent panel. `turn` is `(usd, estimated)` for the latest turn when the
-/// agent sent one; `session_estimated` marks the total. A `~` always means an estimate, never a
-/// bill. With no turn figure the text is what the panel showed before Barq sent one.
+/// agent sent one; `session_estimated` marks the total. An estimate is marked `est.` (a `~` was
+/// read as a minus sign) and never passes for a bill. With no turn figure the text is what the
+/// panel showed before Barq sent one.
 pub fn session_cost_label(
     session_usd: f64,
     currency: &str,
@@ -669,7 +670,7 @@ pub fn session_cost_label(
     session_estimated: bool,
 ) -> String {
     let amount = |usd: f64, estimated: bool| {
-        let mark = if estimated { "~" } else { "" };
+        let mark = if estimated { "est. " } else { "" };
         if usd > 0.0 && usd < 0.0001 {
             return format!("{mark}<0.0001 {currency}");
         }
@@ -705,21 +706,21 @@ mod tests {
     fn a_cost_too_small_to_print_never_reads_as_zero() {
         assert_eq!(
             session_cost_label(0.0001, "USD", Some((0.000002, true)), false),
-            "~<0.0001 USD this turn · 0.0001 USD session"
+            "est. <0.0001 USD this turn · 0.0001 USD session"
         );
     }
 
     #[test]
-    fn an_estimate_is_marked_with_a_tilde_and_never_passes_for_a_bill() {
-        assert_eq!(session_cost_label(0.42, "USD", None, true), "~0.42 USD");
+    fn an_estimate_is_marked_and_never_passes_for_a_bill() {
+        assert_eq!(session_cost_label(0.42, "USD", None, true), "est. 0.42 USD");
         assert_eq!(
             session_cost_label(0.0021, "USD", Some((0.0008, true)), true),
-            "~0.0008 USD this turn · ~0.0021 USD session"
+            "est. 0.0008 USD this turn · est. 0.0021 USD session"
         );
     }
 
     #[test]
-    fn a_reported_turn_cost_shows_the_turn_and_the_session_without_a_tilde() {
+    fn a_reported_turn_cost_shows_the_turn_and_the_session_without_a_mark() {
         assert_eq!(
             session_cost_label(0.0084, "USD", Some((0.0042, false)), false),
             "0.0042 USD this turn · 0.0084 USD session"
@@ -730,7 +731,7 @@ mod tests {
     fn a_billed_turn_in_a_session_that_had_an_estimate_flags_only_the_total() {
         assert_eq!(
             session_cost_label(0.0063, "USD", Some((0.0042, false)), true),
-            "0.0042 USD this turn · ~0.0063 USD session"
+            "0.0042 USD this turn · est. 0.0063 USD session"
         );
     }
 
