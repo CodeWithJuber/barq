@@ -279,6 +279,8 @@ pub struct AcpServer {
     sessions: HashMap<String, AcpSessionState>,
     cancelled_sessions: HashSet<String>,
     pending_inbound: VecDeque<InboundMessage>,
+    /// The start of a line from the app whose rest had not come when its reader had to stop.
+    partial_line: Vec<u8>,
     next_session_seq: u64,
     next_outbound_request_seq: u64,
     last_attestation: Option<MizanAttestation>,
@@ -310,6 +312,7 @@ impl AcpServer {
             sessions: HashMap::new(),
             cancelled_sessions: HashSet::new(),
             pending_inbound: VecDeque::new(),
+            partial_line: Vec::new(),
             next_session_seq: 1,
             next_outbound_request_seq: 1,
             last_attestation: None,
@@ -377,21 +380,17 @@ impl AcpServer {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut line = String::new();
         loop {
             let inbound = if let Some(queued) = self.pending_inbound.pop_front() {
                 queued
             } else {
-                line.clear();
-                let bytes_read = reader.read_line(&mut line).await?;
-                if bytes_read == 0 {
+                let Some(line) = read_app_line(&mut reader, &mut self.partial_line).await? else {
                     break;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+                };
+                if line.trim_ascii().is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<InboundMessage>(trimmed) {
+                match serde_json::from_slice::<InboundMessage>(&line) {
                     Ok(parsed) => parsed,
                     Err(error) => {
                         tracing::warn!(%error, "ignoring malformed JSON-RPC line");
@@ -1245,8 +1244,6 @@ impl AcpServer {
         // File changes the person allowed once. They end with the turn.
         let mut allowed_once = Vec::<ProjectCall>::new();
 
-        // Kept across the `select!` below: an event can arrive when half a line has been read.
-        let mut line_buf = Vec::new();
         let mut stdin_eof = false;
         let mut streamed_any_chunk = false;
 
@@ -1255,7 +1252,7 @@ impl AcpServer {
             let next_step = tokio::select! {
                 // The app first: a stricter mode it already sent covers the next event.
                 biased;
-                read_res = reader.read_until(b'\n', &mut line_buf), if !stdin_eof => {
+                read_res = read_app_line(reader, &mut self.partial_line), if !stdin_eof => {
                     EitherStreamOrInbound::Inbound(read_res)
                 }
                 stream_res = stream.next_event() => EitherStreamOrInbound::Stream(stream_res),
@@ -1263,12 +1260,10 @@ impl AcpServer {
 
             match next_step {
                 EitherStreamOrInbound::Inbound(read_res) => {
-                    let bytes = read_res?;
-                    if bytes == 0 {
+                    let Some(line) = read_res? else {
                         stdin_eof = true;
                         continue;
-                    }
-                    let line = std::mem::take(&mut line_buf);
+                    };
                     if let Ok(inbound) = serde_json::from_slice::<InboundMessage>(&line) {
                         if inbound.method.as_deref() == Some("session/cancel")
                             && let Ok(cancel) = serde_json::from_value::<acp::CancelNotification>(
@@ -1939,17 +1934,16 @@ impl AcpServer {
         }
         self.pending_inbound = deferred;
 
-        let mut line = String::new();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            line.clear();
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return Ok(None);
             }
             let remaining = deadline - now;
-            let bytes = match tokio::time::timeout(remaining, reader.read_line(&mut line)).await {
-                Ok(Ok(bytes)) => bytes,
+            let read = read_app_line(reader, &mut self.partial_line);
+            let line = match tokio::time::timeout(remaining, read).await {
+                Ok(Ok(line)) => line,
                 Ok(Err(err)) => {
                     return Err(MizanError::StreamProtocol {
                         detail: format!("stdin read failed awaiting the app's answer: {err}"),
@@ -1957,16 +1951,12 @@ impl AcpServer {
                 }
                 Err(_) => return Ok(None),
             };
-            if bytes == 0 {
+            let Some(line) = line else {
                 return Err(MizanError::StreamProtocol {
                     detail: "client closed stream before answering a request".to_string(),
                 });
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(msg) = serde_json::from_str::<InboundMessage>(trimmed) else {
+            };
+            let Ok(msg) = serde_json::from_slice::<InboundMessage>(&line) else {
                 continue;
             };
             if let Some(outcome) = pick(&msg)? {
@@ -3457,7 +3447,7 @@ async fn write_request<W: AsyncWrite + Unpin, T: Serialize>(
 
 enum EitherStreamOrInbound {
     Stream(Result<Option<MizanSseEvent>, MizanError>),
-    Inbound(Result<usize, std::io::Error>),
+    Inbound(std::io::Result<Option<Vec<u8>>>),
 }
 
 enum PermissionWaitOutcome {
@@ -3511,6 +3501,16 @@ async fn give_up_approval(
 }
 
 /// Mizan's name for a tool Barq declared starts with this in an approval.
+/// Reads the app's next line; `None` at the end. Every reader of the app must share `partial`: one
+/// that is stopped half way (an event came, the time ran out) leaves the start of the line there.
+async fn read_app_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    partial: &mut Vec<u8>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let bytes = reader.read_until(b'\n', partial).await?;
+    Ok((bytes > 0 || !partial.is_empty()).then(|| std::mem::take(partial)))
+}
+
 const CLIENT_TOOL_PREFIX: &str = "client__";
 /// How long one file call may take in all. Mizan waits 120 s; a file saved after that would be one
 /// its model believes was not.
@@ -6736,6 +6736,8 @@ mod tests {
         SavesFirst,
         /// The person switches the chat to plan mode, then allows what was asked.
         SwitchesToPlan,
+        /// The same switch, but its second half comes only when the app is asked for something.
+        SwitchesInTwoHalves,
         /// An app that does not handle files for its agent.
         NoFiles,
         /// No folder is open; the app names one all the same.
@@ -6888,8 +6890,18 @@ mod tests {
         let request = serde_json::json!({
             "jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": prompt,
         });
+        let pick = serde_json::json!({
+            "jsonrpc": "2.0", "id": 9, "method": "session/set_config_option",
+            "params": {"sessionId": session_id, "configId": "mode", "value": "plan"},
+        });
+        let pick = format!("{pick}\n");
+        let (first_half, second_half) = pick.split_at(pick.len() / 2);
+        let first_half = match app {
+            MockApp::SwitchesInTwoHalves => first_half,
+            _ => "",
+        };
         client_write
-            .write_all(format!("{request}\n").as_bytes())
+            .write_all(format!("{request}\n{first_half}").as_bytes())
             .await
             .expect("write request");
 
@@ -6911,6 +6923,12 @@ mod tests {
                 }
                 Some(method) => {
                     app_requests.push(method.to_string());
+                    if app == MockApp::SwitchesInTwoHalves && app_requests.len() == 1 {
+                        client_write
+                            .write_all(second_half.as_bytes())
+                            .await
+                            .expect("write the rest");
+                    }
                     let path = PathBuf::from(parsed["params"]["path"].as_str().unwrap_or_default());
                     if method.starts_with("fs/") {
                         let meta = &parsed["params"]["_meta"];
@@ -6938,15 +6956,8 @@ mod tests {
                                 std::fs::write(project.join("a.txt"), "mine").expect("save");
                             }
                             if app == MockApp::SwitchesToPlan {
-                                let pick = serde_json::json!({
-                                    "jsonrpc": "2.0", "id": 9,
-                                    "method": "session/set_config_option",
-                                    "params": {
-                                        "sessionId": session_id, "configId": "mode", "value": "plan",
-                                    },
-                                });
                                 client_write
-                                    .write_all(format!("{pick}\n").as_bytes())
+                                    .write_all(pick.as_bytes())
                                     .await
                                     .expect("write pick");
                             }
@@ -7495,6 +7506,50 @@ mod tests {
             let shown = if questions == 1 { "old" } else { "mine" };
             assert_eq!(last["content"][0]["oldText"], shown);
         }
+    }
+
+    #[tokio::test]
+    async fn a_stricter_mode_cut_in_two_by_a_file_call_is_not_lost() {
+        let project = TempDir::new().expect("project");
+        let first = serde_json::json!({
+            "call_id": "0af8", "name": "write_file", "input": {"path": "b.txt", "content": "x"},
+        });
+        let outcome = run_file_call_after(
+            &format!("event: client_tool_call\ndata: {first}\n\n"),
+            project.path(),
+            MizanMode::Auto,
+            MockApp::SwitchesInTwoHalves,
+            "200 OK",
+            "write_file",
+            serde_json::json!({"path": "a.txt", "content": "x"}),
+        )
+        .await;
+        assert!(!outcome.answers[0].1, "the first call began in auto mode");
+        assert!(outcome.answers[1].1 && outcome.answers[1].0.contains("plan mode"));
+        assert!(!project.path().join("a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_line_cut_by_a_time_limit_is_read_whole_the_next_time() {
+        let project = TempDir::new().expect("project");
+        let mut server = quiet_server(project.path());
+        let (mut app, daemon_side) = tokio::io::duplex(1024);
+        let mut reader = BufReader::new(daemon_side);
+        let pick =
+            |msg: &InboundMessage| Ok((msg.method.as_deref() == Some("hello")).then_some(()));
+        let short = std::time::Duration::from_millis(50);
+        app.write_all(b"{\"jsonrpc\":\"2.0\",\"meth")
+            .await
+            .expect("half");
+        let first = server
+            .wait_for_client_message(short, &mut reader, pick)
+            .await;
+        assert_eq!(first.expect("no error"), None);
+        app.write_all(b"od\":\"hello\"}\n").await.expect("rest");
+        let second = server
+            .wait_for_client_message(short, &mut reader, pick)
+            .await;
+        assert_eq!(second.expect("no error"), Some(()));
     }
 
     #[tokio::test]
