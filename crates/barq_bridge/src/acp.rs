@@ -973,6 +973,7 @@ impl AcpServer {
 
         if let Some(session) = self.sessions.get_mut(session_key) {
             session.mode = mode;
+            session.allowed_changes.clear();
         } else {
             self.sessions.insert(
                 session_key.to_string(),
@@ -1310,11 +1311,11 @@ impl AcpServer {
                     }
                     MizanSseEvent::ModeChanged { mode: next_mode } => {
                         // Only the person may loosen the mode; the server may tighten it.
-                        let mut next_mode = next_mode.restricted_to(mode);
-                        if let Some(session) = self.sessions.get_mut(session_key) {
-                            next_mode = next_mode.restricted_to(session.mode);
-                            session.mode = next_mode;
-                        }
+                        let Some(session) = self.sessions.get_mut(session_key) else {
+                            continue;
+                        };
+                        let next_mode = next_mode.restricted_to(session.mode);
+                        session.mode = next_mode;
                         let notification = acp::SessionNotification::new(
                             acp_session_id.clone(),
                             acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(
@@ -1335,6 +1336,15 @@ impl AcpServer {
                         attestation,
                     } => {
                         self.record_attestation(session_key, &attestation);
+                        // Mizan asks again, so an earlier "always" for this tool no longer stands:
+                        // a No to this question must not be outweighed by it.
+                        if let Some(tool) = tool_name.strip_prefix(CLIENT_TOOL_PREFIX)
+                            && let Some(session) = self.sessions.get_mut(session_key)
+                        {
+                            session
+                                .allowed_changes
+                                .retain(|(name, call)| name != tool || call.is_some());
+                        }
                         self.record_workflow_step(
                             session_key,
                             MizanWorkflowStep {
@@ -6582,6 +6592,8 @@ mod tests {
         Stops,
         /// The person says no when Barq asks.
         Denies,
+        /// The person picks "Always allow" the first time and says no after that.
+        AllowsAlwaysThenDenies,
         /// An app that does not handle files for its agent.
         NoFiles,
         /// No folder is open; the app names one all the same.
@@ -6767,6 +6779,10 @@ mod tests {
                         (_, "session/request_permission") => {
                             let answer = match app {
                                 MockApp::Denies => "reject_once",
+                                MockApp::AllowsAlwaysThenDenies if app_requests.len() == 1 => {
+                                    "allow_always"
+                                }
+                                MockApp::AllowsAlwaysThenDenies => "reject_once",
                                 _ => "allow_once",
                             };
                             reply["result"] = serde_json::json!({
@@ -7060,6 +7076,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn always_allow_lasts_until_mizan_asks_again() {
+        let input = serde_json::json!({"path": "a.txt", "content": "x"});
+        let held = |id: &str| {
+            let request = serde_json::json!({
+                "approval_id": id, "tool": "client__write_file",
+                "input": {"path": "b.txt", "content": "y"},
+            });
+            format!("event: approval_request\ndata: {request}\n\n")
+        };
+        let twice = held("ap1") + &held("ap2");
+        for (before, questions, saved) in [(held("ap1"), 1, true), (twice, 3, false)] {
+            let project = TempDir::new().expect("project");
+            let outcome = run_file_call_after(
+                &before,
+                project.path(),
+                MizanMode::Ask,
+                MockApp::AllowsAlwaysThenDenies,
+                "200 OK",
+                "write_file",
+                input.clone(),
+            )
+            .await;
+            let asked = outcome
+                .app_requests
+                .iter()
+                .filter(|method| *method == "session/request_permission")
+                .count();
+            assert_eq!(asked, questions);
+            assert_eq!(project.path().join("a.txt").exists(), saved);
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_the_mode_ends_what_was_always_allowed() {
+        let project = TempDir::new().expect("project");
+        let mut config = BridgeConfig::default_for_repo(project.path());
+        for spec in &mut config.subprocesses {
+            spec.enabled = false;
+        }
+        let mut server = AcpServer::new(config).expect("acp server");
+        let mut state = AcpSessionState::new(project.path().to_path_buf(), MizanMode::Ask);
+        state.allowed_changes = vec![("write_file".to_string(), None)];
+        server.sessions.insert("s".to_string(), state);
+        let input = serde_json::json!({"path": "a.txt"});
+        assert!(server.was_allowed("s", "write_file", &input));
+        assert!(!server.was_allowed("s", "edit_file", &input));
+        server
+            .apply_session_mode_change("s", "ask", &mut Vec::new())
+            .await
+            .expect("mode");
+        assert!(!server.was_allowed("s", "write_file", &input));
+    }
+
+    #[tokio::test]
     async fn stopping_during_a_file_call_ends_the_turn_on_both_sides() {
         let project = TempDir::new().expect("project");
         let input = serde_json::json!({"path": "a.txt", "content": "x"});
@@ -7099,6 +7169,7 @@ mod tests {
             )],
             "the server is not told the editor's own error, which names paths"
         );
+        assert_eq!(refused.app_requests, ["fs/read_text_file"], "nothing saved");
         assert_eq!(refused.cards.last().expect("card").0, "failed");
         assert_eq!(refused.stop_reason, "end_turn");
         for status in ["409 Conflict", "404 Not Found"] {
